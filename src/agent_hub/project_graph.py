@@ -1,0 +1,516 @@
+"""Project graph, .agent-hub/ workspace state, and cache-TTL helpers.
+
+Integrates with Graphify's existing CLI and `graphify-out/` artifacts
+(`graph.json` and `GRAPH_REPORT.md`) without implementing a custom AST parser.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+from agent_hub.config import (
+    CACHE_TTL_SECONDS,
+    MANIFEST_FILENAME,
+    PROJECT_HUB_DIR,
+    detect_project_tier,
+    load_project_config,
+)
+
+CACHE_TTL_EXPIRED_MESSAGE = (
+    "CACHE_TTL_EXPIRED: Resume yerine .agent-hub/tasks.md üzerinden temiz oturum öner"
+)
+
+CLAUDE_BLOAT_LINE_THRESHOLD = 200
+CLAUDE_INDEX_MAX_LINES = 80
+DEFAULT_ARCH_MAX_CHARS = 4_000
+DEFAULT_QUERY_MAX_CHARS = 3_500
+DEFAULT_TASKS_MAX_CHARS = 3_000
+
+
+def _graphify_out_dir(root: Path) -> Path:
+    """Resolve graphify output directory, honoring GRAPHIFY_OUT env override."""
+    override = (os.environ.get("GRAPHIFY_OUT") or "").strip()
+    if override:
+        out = Path(override)
+        return out if out.is_absolute() else root / out
+    return root / "graphify-out"
+
+
+def _manifest_path(root: Path) -> Path:
+    return root / PROJECT_HUB_DIR / MANIFEST_FILENAME
+
+
+def _default_arch_md(root: Path, tier: str, source_count: int, is_game: bool) -> str:
+    kind = "game project" if is_game else "software project"
+    return (
+        f"# Architecture — {root.name}\n\n"
+        f"- Tier: `{tier}` ({source_count} source files, {kind})\n"
+        "- Graph: run `graphify` to populate `graphify-out/GRAPH_REPORT.md`.\n"
+        "- Keep this file concise (<80 lines); put deep docs in `.agent-hub/docs/`.\n"
+    )
+
+
+def _default_tasks_md() -> str:
+    return (
+        "# Tasks\n\n"
+        "## Active\n"
+        "- [ ] Populate architecture summary in `.agent-hub/arch.md`.\n\n"
+        "## Completed\n"
+    )
+
+
+def _build_claude_index(
+    root: Path,
+    legacy_rel_path: str,
+    original_lines: list[str],
+) -> str:
+    """Build a compact (<80 line) CLAUDE.md index pointing to archived docs."""
+    headings: list[str] = []
+    for line in original_lines:
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            headings.append(stripped.lstrip("#").strip())
+        if len(headings) >= 20:
+            break
+
+    lines = [
+        f"# {root.name} — Project Index",
+        "",
+        "Full legacy instructions were archived to keep context lean:",
+        f"- Legacy instructions: `{legacy_rel_path}` ({len(original_lines)} lines)",
+        "- Architecture summary: `.agent-hub/arch.md`",
+        "- Active task state: `.agent-hub/tasks.md`",
+        "- Knowledge graph report: `graphify-out/GRAPH_REPORT.md` (if generated)",
+        "",
+        "## Workflow",
+        "- Start with `hub_project(action=\"status\")` for compact project state.",
+        "- Query code structure via `hub_project(action=\"query\", query=\"...\")`.",
+        "- Read targeted line ranges instead of dumping whole large files.",
+    ]
+    if headings:
+        lines.append("")
+        lines.append("## Archived Sections")
+        for heading in headings:
+            if heading:
+                lines.append(f"- {heading}")
+
+    return "\n".join(lines[: CLAUDE_INDEX_MAX_LINES - 1]) + "\n"
+
+
+def _archive_claude_bloat(root: Path, docs_dir: Path) -> bool:
+    """Archive CLAUDE.md if it exceeds 200 lines. Never touches AGENTS.md."""
+    claude_path = root / "CLAUDE.md"
+    if not claude_path.is_file():
+        return False
+
+    content = claude_path.read_text(encoding="utf-8", errors="replace")
+    original_lines = content.splitlines()
+    if len(original_lines) <= CLAUDE_BLOAT_LINE_THRESHOLD:
+        return False
+
+    legacy_path = docs_dir / "legacy-instructions.md"
+    docs_dir.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(content, encoding="utf-8")
+
+    index_text = _build_claude_index(
+        root=root,
+        legacy_rel_path=f"{PROJECT_HUB_DIR}/docs/legacy-instructions.md",
+        original_lines=original_lines,
+    )
+    claude_path.write_text(index_text, encoding="utf-8")
+    return True
+
+
+def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[str, Any]:
+    """Initialize `.agent-hub/` directory and optional CLAUDE.md bloat archiving.
+
+    Never reads, modifies, or deletes `AGENTS.md`.
+    """
+    root_path = Path(root).expanduser().resolve()
+    hub_dir = root_path / PROJECT_HUB_DIR
+    docs_dir = hub_dir / "docs"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    docs_dir.mkdir(parents=True, exist_ok=True)
+
+    detected = detect_project_tier(root_path)
+    manifest_file = _manifest_path(root_path)
+    created: list[str] = []
+
+    manifest_data = detected.to_manifest_dict()
+    if manifest_file.is_file():
+        try:
+            existing = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                if existing.get("created_at"):
+                    manifest_data["created_at"] = existing["created_at"]
+                if existing.get("last_activity_ts") is not None:
+                    manifest_data["last_activity_ts"] = existing["last_activity_ts"]
+        except (OSError, ValueError):
+            pass
+    else:
+        created.append(f"{PROJECT_HUB_DIR}/{MANIFEST_FILENAME}")
+
+    if manifest_data.get("last_activity_ts") is None:
+        manifest_data["last_activity_ts"] = time.time()
+
+    manifest_file.write_text(
+        json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    arch_file = hub_dir / "arch.md"
+    if not arch_file.is_file():
+        arch_file.write_text(
+            _default_arch_md(
+                root=root_path,
+                tier=detected.tier,
+                source_count=detected.source_file_count,
+                is_game=detected.is_game_project,
+            ),
+            encoding="utf-8",
+        )
+        created.append(f"{PROJECT_HUB_DIR}/arch.md")
+
+    tasks_file = hub_dir / "tasks.md"
+    if not tasks_file.is_file():
+        tasks_file.write_text(_default_tasks_md(), encoding="utf-8")
+        created.append(f"{PROJECT_HUB_DIR}/tasks.md")
+
+    archived_claude_md = False
+    if archive_bloat:
+        archived_claude_md = _archive_claude_bloat(root_path, docs_dir)
+
+    return {
+        "root": str(root_path),
+        "hub_dir": str(hub_dir),
+        "tier": detected.tier,
+        "source_file_count": detected.source_file_count,
+        "is_game_project": detected.is_game_project,
+        "created": created,
+        "archived_claude_md": archived_claude_md,
+    }
+
+
+def touch_activity(root: str | Path = ".") -> None:
+    """Record current timestamp as last_activity_ts in `.agent-hub/manifest.json`."""
+    root_path = Path(root).expanduser().resolve()
+    manifest_file = _manifest_path(root_path)
+    if not manifest_file.is_file():
+        return
+    try:
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return
+        data["last_activity_ts"] = time.time()
+        manifest_file.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+    except (OSError, ValueError):
+        return
+
+
+def check_cache_ttl(root: str | Path = ".") -> tuple[bool, float | None]:
+    """Check whether project inactivity exceeds CACHE_TTL_SECONDS (45 min).
+
+    Returns `(is_expired, elapsed_seconds)`.
+    """
+    cfg = load_project_config(root)
+    if cfg.last_activity_ts is None:
+        return (False, None)
+    try:
+        elapsed = max(0.0, time.time() - float(cfg.last_activity_ts))
+    except (TypeError, ValueError):
+        return (False, None)
+    return (elapsed > CACHE_TTL_SECONDS, elapsed)
+
+
+def _cap_text(text: str, max_chars: int) -> tuple[str, int, int]:
+    raw_chars = len(text)
+    if raw_chars <= max_chars:
+        return text, raw_chars, raw_chars
+    clipped = text[:max_chars].rstrip()
+    notice = f"\n...[truncated {raw_chars - len(clipped)} chars]"
+    out = clipped + notice
+    return out, raw_chars, len(out)
+
+
+def _active_tasks_preview(tasks_path: Path, limit: int = 3) -> list[str]:
+    if not tasks_path.is_file():
+        return []
+    items: list[str] = []
+    for line in tasks_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- [ ]"):
+            items.append(stripped)
+            if len(items) >= limit:
+                break
+    return items
+
+
+def _graph_stats_line(out_dir: Path) -> str:
+    graph_path = out_dir / "graph.json"
+    if not graph_path.is_file():
+        return "Graph: not built (`graphify-out/graph.json` missing)"
+    try:
+        data = json.loads(graph_path.read_text(encoding="utf-8"))
+        nodes = data.get("nodes") or []
+        edges = data.get("links") or data.get("edges") or []
+        report_flag = "yes" if (out_dir / "GRAPH_REPORT.md").is_file() else "no"
+        return f"Graph: {len(nodes)} nodes, {len(edges)} edges (report: {report_flag})"
+    except (OSError, ValueError):
+        return "Graph: unreadable `graphify-out/graph.json`"
+
+
+def _run_graphify_cli_query(graph_path: Path, query: str) -> str | None:
+    """Delegate query to the installed `graphify` CLI when available."""
+    cli = shutil.which("graphify")
+    if not cli:
+        return None
+    try:
+        proc = subprocess.run(
+            [cli, "query", query, "--graph", str(graph_path), "--budget", "400"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    output = (proc.stdout or "").strip()
+    return output or None
+
+
+def _query_graph_json_fallback(graph_path: Path, query: str, max_matches: int = 15) -> str:
+    """Lightweight label/source/relation scan over graphify's `graph.json`."""
+    try:
+        data = json.loads(graph_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return f"Failed to read `{graph_path}`: {exc}"
+
+    nodes = data.get("nodes") or []
+    edges = data.get("links") or data.get("edges") or []
+
+    terms = [t for t in re.split(r"\W+", query.lower()) if len(t) >= 2]
+    if not terms:
+        terms = [query.lower().strip()]
+
+    node_by_id: dict[str, dict[str, Any]] = {}
+    scored: list[tuple[int, dict[str, Any]]] = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            continue
+        nid = str(node.get("id", ""))
+        if nid:
+            node_by_id[nid] = node
+        label = str(node.get("label", "")).lower()
+        src = str(node.get("source_file", "")).lower()
+        hay = f"{label} {src} {nid.lower()}"
+        score = sum(3 if t in label else (1 if t in hay else 0) for t in terms if t)
+        if score > 0:
+            scored.append((score, node))
+
+    if not scored:
+        return f"No graph matches for: {query}"
+
+    scored.sort(key=lambda item: (-item[0], str(item[1].get("label", ""))))
+    top_nodes = [n for _, n in scored[:max_matches]]
+    top_ids = {str(n.get("id", "")) for n in top_nodes}
+
+    lines = [f"Graph matches for `{query}` ({len(scored)} total, showing {len(top_nodes)}):"]
+    for node in top_nodes:
+        label = node.get("label") or node.get("id") or "unknown"
+        src = node.get("source_file") or ""
+        loc = node.get("source_location") or ""
+        where = f"{src}:{loc}" if (src and loc) else src
+        suffix = f" ({where})" if where else ""
+        lines.append(f"- `{label}`{suffix}")
+
+    rel_lines: list[str] = []
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        s_id = str(edge.get("source", ""))
+        t_id = str(edge.get("target", ""))
+        if s_id in top_ids or t_id in top_ids:
+            s_lbl = node_by_id.get(s_id, {}).get("label", s_id)
+            t_lbl = node_by_id.get(t_id, {}).get("label", t_id)
+            rel = edge.get("relation", "related")
+            rel_lines.append(f"- `{s_lbl}` --{rel}--> `{t_lbl}`")
+            if len(rel_lines) >= 12:
+                break
+
+    if rel_lines:
+        lines.append("")
+        lines.append("Relations:")
+        lines.extend(rel_lines)
+
+    return "\n".join(lines)
+
+
+def _handle_status(root: Path, tier: str, source_count: int, limits: Any) -> dict[str, Any]:
+    expired, elapsed = check_cache_ttl(root)
+    hub_dir = root / PROJECT_HUB_DIR
+    out_dir = _graphify_out_dir(root)
+    tasks_preview = _active_tasks_preview(hub_dir / "tasks.md")
+
+    lines = [
+        f"Project: {root.name} | tier={tier} | files={source_count}",
+        f"Limits: read={limits.read_max_lines}L, exec={limits.exec_max_chars}c, search={limits.search_max_chars}c",
+        _graph_stats_line(out_dir),
+    ]
+    if elapsed is not None:
+        lines.append(f"Idle: {int(elapsed // 60)}m (TTL={CACHE_TTL_SECONDS // 60}m)")
+    if tasks_preview:
+        lines.append("Active tasks:")
+        lines.extend(f"  {t}" for t in tasks_preview)
+    if expired:
+        lines.append(CACHE_TTL_EXPIRED_MESSAGE)
+
+    text = "\n".join(lines)
+    return {
+        "text": text,
+        "raw_chars": len(text),
+        "returned_chars": len(text),
+        "tier": tier,
+    }
+
+
+def _handle_arch(root: Path, tier: str) -> dict[str, Any]:
+    arch_path = root / PROJECT_HUB_DIR / "arch.md"
+    report_path = _graphify_out_dir(root) / "GRAPH_REPORT.md"
+
+    parts: list[str] = []
+    if arch_path.is_file():
+        parts.append(arch_path.read_text(encoding="utf-8", errors="replace").strip())
+    if report_path.is_file():
+        parts.append(report_path.read_text(encoding="utf-8", errors="replace").strip())
+
+    if not parts:
+        msg = "No `.agent-hub/arch.md` or `graphify-out/GRAPH_REPORT.md` found."
+        return {
+            "text": msg,
+            "raw_chars": len(msg),
+            "returned_chars": len(msg),
+            "tier": tier,
+        }
+
+    combined = "\n\n---\n\n".join(parts)
+    text, raw_chars, returned_chars = _cap_text(combined, DEFAULT_ARCH_MAX_CHARS)
+    return {
+        "text": text,
+        "raw_chars": raw_chars,
+        "returned_chars": returned_chars,
+        "tier": tier,
+    }
+
+
+def _handle_query(root: Path, tier: str, query: str | None) -> dict[str, Any]:
+    if not query or not query.strip():
+        msg = "Missing `query` parameter for action='query'."
+        return {
+            "text": msg,
+            "raw_chars": len(msg),
+            "returned_chars": len(msg),
+            "tier": tier,
+        }
+
+    graph_path = _graphify_out_dir(root) / "graph.json"
+    if not graph_path.is_file():
+        msg = (
+            f"No `graphify-out/graph.json` found under `{root}`. "
+            "Run `graphify` to build the project knowledge graph first."
+        )
+        return {
+            "text": msg,
+            "raw_chars": len(msg),
+            "returned_chars": len(msg),
+            "tier": tier,
+        }
+
+    cli_result = _run_graphify_cli_query(graph_path, query.strip())
+    raw_text = (
+        cli_result
+        if cli_result is not None
+        else _query_graph_json_fallback(graph_path, query.strip())
+    )
+    text, raw_chars, returned_chars = _cap_text(raw_text, DEFAULT_QUERY_MAX_CHARS)
+    return {
+        "text": text,
+        "raw_chars": raw_chars,
+        "returned_chars": returned_chars,
+        "tier": tier,
+    }
+
+
+def _handle_tasks(root: Path, tier: str, task_update: str | None) -> dict[str, Any]:
+    hub_dir = root / PROJECT_HUB_DIR
+    tasks_path = hub_dir / "tasks.md"
+
+    if task_update is not None and task_update.strip():
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        update = task_update.strip()
+        if not tasks_path.is_file():
+            tasks_path.write_text(_default_tasks_md() + f"\n- {update}\n", encoding="utf-8")
+        else:
+            existing = tasks_path.read_text(encoding="utf-8", errors="replace").rstrip()
+            tasks_path.write_text(f"{existing}\n{update}\n", encoding="utf-8")
+        touch_activity(root)
+
+    if not tasks_path.is_file():
+        msg = "No `.agent-hub/tasks.md` found. Run `hub init` to initialize."
+        return {
+            "text": msg,
+            "raw_chars": len(msg),
+            "returned_chars": len(msg),
+            "tier": tier,
+        }
+
+    raw_text = tasks_path.read_text(encoding="utf-8", errors="replace")
+    text, raw_chars, returned_chars = _cap_text(raw_text, DEFAULT_TASKS_MAX_CHARS)
+    return {
+        "text": text,
+        "raw_chars": raw_chars,
+        "returned_chars": returned_chars,
+        "tier": tier,
+    }
+
+
+def hub_project_action(
+    action: str,
+    query: str | None = None,
+    task_update: str | None = None,
+    project_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Dispatch `hub_project` actions: status, arch, query, tasks."""
+    root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
+    cfg = load_project_config(root)
+
+    normalized = (action or "").strip().lower()
+    if normalized == "status":
+        return _handle_status(root, cfg.tier, cfg.source_file_count, cfg.limits)
+    if normalized == "arch":
+        return _handle_arch(root, cfg.tier)
+    if normalized == "query":
+        return _handle_query(root, cfg.tier, query)
+    if normalized == "tasks":
+        return _handle_tasks(root, cfg.tier, task_update)
+
+    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks."
+    return {
+        "text": msg,
+        "raw_chars": len(msg),
+        "returned_chars": len(msg),
+        "tier": cfg.tier,
+    }
