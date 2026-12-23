@@ -31,14 +31,15 @@ def _resolve_raw_path(ref_id: str) -> Path | None:
 def save_raw(content: str, prefix: str = "raw") -> str:
     """Persist full raw text to ``get_raw_dir() / f'{ref_id}.txt'`` and return ``ref_id``."""
     safe_prefix = _sanitize_prefix(prefix)
-    digest = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()[:12]
+    normalized = content.replace("\r\n", "\n").replace("\r", "\n")
+    digest = hashlib.sha256(normalized.encode("utf-8", errors="replace")).hexdigest()[:12]
     ref_id = f"{safe_prefix}_{digest}"
 
     raw_dir = get_raw_dir()
     raw_dir.mkdir(parents=True, exist_ok=True)
     target = raw_dir / f"{ref_id}.txt"
     if not target.exists():
-        target.write_text(content, encoding="utf-8", errors="replace")
+        target.write_text(normalized, encoding="utf-8", errors="replace", newline="\n")
     return ref_id
 
 
