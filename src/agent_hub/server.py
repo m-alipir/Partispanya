@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from typing import Literal
 
@@ -12,6 +13,7 @@ except ImportError:  # pragma: no cover - mcp v1 fallback
 
 from agent_hub.cache_read import hub_read_file
 from agent_hub.config import load_project_config
+from agent_hub.decision_router import classify_task
 from agent_hub.exec_filter import run_exec, run_search
 from agent_hub.project_graph import hub_project_action, touch_activity
 from agent_hub.raw_store import read_raw
@@ -115,11 +117,25 @@ def hub_search(
 
 @mcp.tool()
 def hub_project(
-    action: Literal["status", "arch", "query", "tasks"],
+    action: Literal["status", "arch", "query", "tasks", "skills", "route"],
     query: str | None = None,
     task_update: str | None = None,
 ) -> str:
-    """Inspect or update project context (.agent-hub/ status, TTL check, arch/GRAPH_REPORT, graphify query, tasks)."""
+    """Inspect/update project context (status, TTL, arch/GRAPH_REPORT, graphify query, tasks, lazy skills, or local <30ms task routing)."""
+    if action == "route":
+        cfg = load_project_config()
+        decision = classify_task(prompt=query or "", file_count=cfg.source_file_count)
+        text = json.dumps(decision, ensure_ascii=False)
+        log_telemetry(
+            tool="hub_project",
+            raw_chars=len(query or ""),
+            returned_chars=len(text),
+            project_tier=cfg.tier,
+            model_hint=_model_hint(),
+            cache_hit=False,
+        )
+        return text
+
     result = hub_project_action(
         action=action,
         query=query,

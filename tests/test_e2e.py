@@ -6,8 +6,11 @@ import asyncio
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -283,3 +286,357 @@ def test_e2e_cli_init_stats_doctor(tmp_path: Path) -> None:
     assert (proj / ".agent-hub" / "manifest.json").is_file()
     assert (proj / ".agent-hub" / "arch.md").is_file()
     assert (proj / ".agent-hub" / "tasks.md").is_file()
+
+
+def test_e2e_5_decision_model_train_and_fast_routing(tmp_path: Path) -> None:
+    """BLUEPRINT Section 4 Scenario 2:
+    Real `hub train` on sample session traces + telemetry, followed by <30ms routing
+    separating operational tasks from architectural tasks via CLI and real MCP stdio.
+    """
+    hub_home = tmp_path / "hub_home"
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True)
+
+    # Create a real Codex-style session trace JSONL
+    (sessions_dir / "session_01.jsonl").write_text(
+        json.dumps({"role": "user", "content": "sunucuyu başlat ve loglara bak", "model": "flash", "tokens": 450}) + "\n"
+        + json.dumps({"role": "user", "content": "dosyayı bul ve port kontrol et", "model": "flash", "tokens": 300}) + "\n"
+        + json.dumps({"role": "user", "content": "distributed lock deadlock ve mimari kök neden analizi yap", "model": "opus", "tokens": 24000}) + "\n",
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    env["AGENT_HUB_HOME"] = str(hub_home)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+
+    # 1) Real `hub train` subprocess
+    train_proc = subprocess.run(
+        [sys.executable, "-m", "agent_hub.cli", "train", "--sessions-dir", str(sessions_dir), "--json"],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=20,
+        check=False,
+    )
+    assert train_proc.returncode == 0, f"hub train failed: {train_proc.stderr}"
+    metrics = json.loads(train_proc.stdout)
+    assert metrics["samples_total"] >= 75
+    assert metrics["from_sessions"] >= 1
+    assert metrics["avg_latency_ms"] < 30.0
+    assert Path(metrics["model_path"]).is_file()
+
+    # 2) Operational prompt via `hub route` -> light tier, blocks expensive models, <30ms
+    ops_proc = subprocess.run(
+        [sys.executable, "-m", "agent_hub.cli", "route", "sunucuyu başlat ve loglara bak", "--json"],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert ops_proc.returncode == 0, f"hub route ops failed: {ops_proc.stderr}"
+    ops = json.loads(ops_proc.stdout)
+    assert ops["model_source"] == "trained"
+    assert ops["task_type"] == "operational"
+    assert ops["recommended_tier"] == "light"
+    assert "sol" in ops["blocked_models"]
+    assert ops["latency_ms"] < 30.0
+
+    # 3) Architectural prompt via `hub route` -> heavy tier, <30ms
+    arch_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agent_hub.cli",
+            "route",
+            "distributed cache deadlock ve race condition mimari kök neden analizi",
+            "--json",
+        ],
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert arch_proc.returncode == 0, f"hub route arch failed: {arch_proc.stderr}"
+    arch = json.loads(arch_proc.stdout)
+    assert arch["task_type"] == "architectural"
+    assert arch["recommended_tier"] == "heavy"
+    assert arch["latency_ms"] < 30.0
+
+    # 4) Real MCP stdio `hub_project(action="route")`
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    async def _run_mcp_route() -> dict[str, Any]:
+        params = _mcp_server_params(proj, hub_home)
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                res = await session.call_tool("hub_project", {"action": "route", "query": "dosyayı bul"})
+                return json.loads(_extract_text(res))
+
+    mcp_route = asyncio.run(_run_mcp_route())
+    assert mcp_route["task_type"] == "operational"
+    assert mcp_route["recommended_tier"] == "light"
+    assert mcp_route["latency_ms"] < 30.0
+
+
+def test_e2e_6_project_graphify_ttl_and_lazy_skills(tmp_path: Path) -> None:
+    """BLUEPRINT Section 4 Scenario 3:
+    Real `hub init` + `refresh_graphify` + >45min TTL expiry detection + lazy skills index.
+    """
+    from agent_hub.project_graph import init_project, list_registered_projects, refresh_graphify
+
+    hub_home = tmp_path / "hub_home"
+    proj = tmp_path / "demo_proj"
+    proj.mkdir()
+    (proj / "core.py").write_text("def compute(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
+    (proj / "api.py").write_text("from core import compute\n\ndef handle(v: int) -> int:\n    return compute(v) + 1\n", encoding="utf-8")
+
+    # Custom skill root for deterministic lazy skill test
+    skills_dir = tmp_path / "skills"
+    (skills_dir / "deploy-helper").mkdir(parents=True)
+    (skills_dir / "deploy-helper" / "SKILL.md").write_text(
+        "---\nname: deploy-helper\ndescription: Deploy services safely to staging and production\n---\n# Deploy Steps\n1. Check health\n",
+        encoding="utf-8",
+    )
+
+    old_home = os.environ.get("AGENT_HUB_HOME")
+    old_skills = os.environ.get("AGENT_HUB_SKILLS_DIRS")
+    os.environ["AGENT_HUB_HOME"] = str(hub_home)
+    os.environ["AGENT_HUB_SKILLS_DIRS"] = str(skills_dir)
+    try:
+        init_res = init_project(root=proj)
+        assert init_res["tier"] == "small"
+        assert (proj / ".agent-hub" / "manifest.json").is_file()
+        assert len(list_registered_projects()) >= 1
+
+        graph_res = refresh_graphify(root=proj)
+        assert (proj / ".agent-hub" / "arch.md").is_file()
+        arch_content = (proj / ".agent-hub" / "arch.md").read_text(encoding="utf-8")
+        assert "graphify-summary:start" in arch_content or graph_res.get("synced") is True
+
+        # Backdate last_activity_ts by 60 minutes (>45 min TTL)
+        manifest_path = proj / ".agent-hub" / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["last_activity_ts"] = time.time() - 3600
+        manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+        async def _run() -> tuple[str, str]:
+            params = _mcp_server_params(proj, hub_home)
+            params.env["AGENT_HUB_SKILLS_DIRS"] = str(skills_dir)
+            async with stdio_client(params) as (read_stream, write_stream):
+                async with ClientSession(read_stream, write_stream) as session:
+                    await session.initialize()
+                    status_res = await session.call_tool("hub_project", {"action": "status"})
+                    skills_res = await session.call_tool("hub_project", {"action": "skills", "query": "deploy"})
+                    return _extract_text(status_res), _extract_text(skills_res)
+
+        status_text, skills_text = asyncio.run(_run())
+        assert "CACHE_TTL_EXPIRED: Resume yerine .agent-hub/tasks.md üzerinden temiz oturum öner" in status_text
+        assert "deploy-helper" in skills_text
+    finally:
+        if old_home is None:
+            os.environ.pop("AGENT_HUB_HOME", None)
+        else:
+            os.environ["AGENT_HUB_HOME"] = old_home
+        if old_skills is None:
+            os.environ.pop("AGENT_HUB_SKILLS_DIRS", None)
+        else:
+            os.environ["AGENT_HUB_SKILLS_DIRS"] = old_skills
+
+
+def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) -> None:
+    """BLUEPRINT Section 4 Scenario 4:
+    Isolated temp config dirs -> preview -> apply (with .bak snapshot & optimized Codex profile)
+    -> run installed hook subprocess -> verify hooks.jsonl -> rollback -> verify byte-for-byte restore.
+    """
+    from agent_hub.sync_manager import (
+        SyncTargets,
+        apply_sync,
+        get_sync_status,
+        preview_agents_md_diff,
+        preview_sync,
+        rollback_sync,
+    )
+
+    hub_home = tmp_path / "hub_home"
+    codex_dir = tmp_path / "fake_codex"
+    gemini_dir = tmp_path / "fake_gemini"
+    opencode_dir = tmp_path / "fake_opencode"
+    codex_dir.mkdir()
+    gemini_dir.mkdir()
+    opencode_dir.mkdir()
+
+    orig_toml = 'model = "gpt-5.4"\n[features]\nfoo = true\n'
+    orig_mcp = json.dumps({"mcpServers": {"existing": {"command": "echo"}}}, indent=2) + "\n"
+    (codex_dir / "config.toml").write_text(orig_toml, encoding="utf-8")
+    (gemini_dir / "mcp_config.json").write_text(orig_mcp, encoding="utf-8")
+
+    agents_md = tmp_path / "AGENTS.md"
+    orig_agents = "# Original Agents\nDo not overwrite automatically.\n"
+    agents_md.write_text(orig_agents, encoding="utf-8")
+
+    targets = SyncTargets(codex_dir=codex_dir, antigravity_dir=gemini_dir, opencode_dir=opencode_dir)
+
+    old_home = os.environ.get("AGENT_HUB_HOME")
+    os.environ["AGENT_HUB_HOME"] = str(hub_home)
+    try:
+        # Read-only preview must not modify anything
+        prev = preview_sync(profile="optimized", targets=targets)
+        assert sum(1 for f in prev["files"] if f.get("changed", True)) >= 3
+        assert (codex_dir / "config.toml").read_text(encoding="utf-8") == orig_toml
+
+        # Apply with optimized profile
+        applied = apply_sync(profile="optimized", targets=targets)
+        sync_id = applied["sync_id"]
+        backup_dir = Path(applied["backup_dir"])
+        assert backup_dir.is_dir()
+        assert (backup_dir / "manifest.json").is_file()
+
+        new_toml = (codex_dir / "config.toml").read_text(encoding="utf-8")
+        assert "[mcp_servers.agent_hub]" in new_toml
+        assert "pdf" in new_toml  # optimized profile disables bloat plugins
+        assert "agent-hub" in (gemini_dir / "mcp_config.json").read_text(encoding="utf-8")
+        assert (opencode_dir / "opencode.json").is_file()
+
+        # Run the synced Codex hook as a real node subprocess and verify hooks.jsonl logging
+        synced_hook = codex_dir / "hooks" / "codex-pre-cmd.mjs"
+        assert synced_hook.is_file()
+        env = os.environ.copy()
+        env["AGENT_HUB_HOME"] = str(hub_home)
+        hook_proc = subprocess.run(
+            ["node", str(synced_hook)],
+            input=json.dumps({"tool_name": "exec_command", "tool_input": {"command": "rg foo ."}}),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert hook_proc.returncode == 0
+        hooks_log = hub_home / "logs" / "hooks.jsonl"
+        assert hooks_log.is_file()
+        assert "unbounded-rg" in hooks_log.read_text(encoding="utf-8")
+
+        # AGENTS.md read-only diff never touches file
+        diff_str = preview_agents_md_diff(agents_md)
+        assert isinstance(diff_str, str)
+        assert agents_md.read_text(encoding="utf-8") == orig_agents
+
+        # Rollback restores originals byte-for-byte and removes newly created files
+        rb = rollback_sync(sync_id=sync_id)
+        assert rb["sync_id"] == sync_id
+        assert (codex_dir / "config.toml").read_text(encoding="utf-8") == orig_toml
+        assert (gemini_dir / "mcp_config.json").read_text(encoding="utf-8") == orig_mcp
+        assert not (opencode_dir / "opencode.json").exists()
+        assert not synced_hook.exists()
+
+        status = get_sync_status(targets=targets)
+        assert "agents" in status
+    finally:
+        if old_home is None:
+            os.environ.pop("AGENT_HUB_HOME", None)
+        else:
+            os.environ["AGENT_HUB_HOME"] = old_home
+
+
+def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
+    """BLUEPRINT Section 4 Scenario 5:
+    Spawn real `hub ui` server process, verify live HTTP dashboard and API endpoints
+    (health, stats, projects, router config/simulate/train, sync status), then shut down cleanly.
+    """
+    hub_home = tmp_path / "hub_home"
+
+    # Find an ephemeral free TCP port
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    env = os.environ.copy()
+    env["AGENT_HUB_HOME"] = str(hub_home)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agent_hub.cli", "ui", "--host", "127.0.0.1", "--port", str(port)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    base_url = f"http://127.0.0.1:{port}"
+
+    def _http_get(path: str) -> tuple[int, str]:
+        with urllib.request.urlopen(f"{base_url}{path}", timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8")
+
+    def _http_post(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}{path}",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # Poll until server is ready (up to 10s)
+        ready = False
+        for _ in range(40):
+            if proc.poll() is not None:
+                err = proc.stderr.read() if proc.stderr else ""
+                raise AssertionError(f"hub ui exited prematurely ({proc.returncode}): {err}")
+            try:
+                status, body = _http_get("/api/health")
+                if status == 200 and json.loads(body).get("status") == "ok":
+                    ready = True
+                    break
+            except Exception:
+                time.sleep(0.25)
+        assert ready, "hub ui server did not become ready within 10s"
+
+        # 1) HTML dashboard loads with all 4 sections
+        st_html, html = _http_get("/")
+        assert st_html == 200
+        assert "<html" in html.lower()
+        assert "AgentLens" in html or "Tasarruf" in html
+        assert "Graphify" in html
+        assert "Sync" in html
+
+        # 2) Live API endpoints
+        st_stats, stats_body = _http_get("/api/stats")
+        assert st_stats == 200
+        assert "total_calls" in json.loads(stats_body)
+
+        st_proj, proj_body = _http_get("/api/projects")
+        assert st_proj == 200
+        assert "projects" in json.loads(proj_body)
+
+        st_cfg, cfg_body = _http_get("/api/router/config")
+        assert st_cfg == 200
+        cfg_json = json.loads(cfg_body)
+        assert "delegation_threshold" in cfg_json.get("config", cfg_json)
+
+        st_sim, sim = _http_post("/api/router/simulate", {"prompt": "sunucuyu başlat ve loglara bak", "file_count": 1})
+        assert st_sim == 200
+        assert sim["task_type"] == "operational"
+        assert sim["recommended_tier"] == "light"
+        assert sim["latency_ms"] < 30.0
+
+        st_train, trained = _http_post("/api/router/train", {})
+        assert st_train == 200
+        assert trained["samples_total"] >= 70
+
+        st_sync, sync_body = _http_get("/api/sync/status")
+        assert st_sync == 200
+        assert "agents" in json.loads(sync_body)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)

@@ -1,0 +1,1047 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>agent-hub — Kontrol Merkezi</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: #121722;
+    --bg-card: #161c2a;
+    --bg-input: #0e131d;
+    --border: #242f45;
+    --border-soft: #1d2638;
+    --text: #e6edf7;
+    --muted: #8a9bb5;
+    --accent: #38bdf8;
+    --accent-dim: rgba(56, 189, 248, 0.14);
+    --green: #22c55e;
+    --green-dim: rgba(34, 197, 94, 0.14);
+    --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.14);
+    --rose: #f43f5e;
+    --rose-dim: rgba(244, 63, 94, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --radius: 10px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: rgba(11, 14, 20, 0.92);
+    backdrop-filter: blur(8px);
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .header-inner {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: -0.01em;
+  }
+  .brand-badge {
+    width: 28px;
+    height: 28px;
+    border-radius: 7px;
+    background: linear-gradient(135deg, #0ea5e9, #22c55e);
+    display: grid;
+    place-items: center;
+    color: #061018;
+    font-family: var(--mono);
+    font-size: 13px;
+    font-weight: 800;
+  }
+  .header-meta {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  nav.tabs {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 0 20px;
+    display: flex;
+    gap: 4px;
+    overflow-x: auto;
+  }
+  .tab-btn {
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    color: var(--muted);
+    padding: 10px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 0.15s, border-color 0.15s;
+  }
+  .tab-btn:hover { color: var(--text); }
+  .tab-btn.active {
+    color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+
+  main {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 20px;
+  }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
+
+  .grid { display: grid; gap: 16px; }
+  .grid-kpi { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+  .grid-2 { grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); }
+  .grid-3 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+  }
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 12px;
+  }
+  .card-title {
+    margin: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .card-sub {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .kpi-label {
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .kpi-val {
+    font-size: 24px;
+    font-weight: 700;
+    font-family: var(--mono);
+    letter-spacing: -0.02em;
+  }
+  .kpi-sub {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 4px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--mono);
+    border: 1px solid transparent;
+  }
+  .badge-green { background: var(--green-dim); color: var(--green); border-color: rgba(34,197,94,0.3); }
+  .badge-cyan { background: var(--accent-dim); color: var(--accent); border-color: rgba(56,189,248,0.3); }
+  .badge-amber { background: var(--amber-dim); color: var(--amber); border-color: rgba(245,158,11,0.3); }
+  .badge-rose { background: var(--rose-dim); color: var(--rose); border-color: rgba(244,63,94,0.3); }
+  .badge-muted { background: rgba(138,155,181,0.12); color: var(--muted); border-color: rgba(138,155,181,0.25); }
+
+  .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+  }
+
+  button, .btn {
+    background: var(--bg-elev);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  button:hover { background: #1e273a; border-color: #354563; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-primary {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #7dd3fc;
+  }
+  .btn-primary:hover { background: rgba(56, 189, 248, 0.28); }
+  .btn-green {
+    background: rgba(34, 197, 94, 0.18);
+    border-color: rgba(34, 197, 94, 0.45);
+    color: #86efac;
+  }
+  .btn-green:hover { background: rgba(34, 197, 94, 0.28); }
+  .btn-rose {
+    background: rgba(244, 63, 94, 0.15);
+    border-color: rgba(244, 63, 94, 0.4);
+    color: #fda4af;
+  }
+  .btn-rose:hover { background: rgba(244, 63, 94, 0.24); }
+  .btn-sm { padding: 4px 9px; font-size: 11px; }
+
+  input, select, textarea {
+    width: 100%;
+    background: var(--bg-input);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-size: 13px;
+    font-family: var(--sans);
+  }
+  textarea { font-family: var(--mono); resize: vertical; min-height: 76px; }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+  }
+  label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 5px;
+    font-weight: 500;
+  }
+  .field { margin-bottom: 12px; }
+
+  .progress-wrap {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-soft);
+    overflow: hidden;
+    display: flex;
+    margin: 8px 0;
+  }
+  .progress-saved { background: var(--green); height: 100%; transition: width 0.25s; }
+  .progress-ret { background: var(--accent); height: 100%; transition: width 0.25s; }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  th, td {
+    text-align: left;
+    padding: 8px 10px;
+    border-bottom: 1px solid var(--border-soft);
+    vertical-align: top;
+  }
+  th {
+    color: var(--muted);
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  td.mono { font-family: var(--mono); }
+  tr:last-child td { border-bottom: none; }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 150px 1fr 110px;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+  .bar-track {
+    height: 8px;
+    background: var(--bg-input);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #0ea5e9, #22c55e);
+    border-radius: 999px;
+  }
+
+  .filter-pills { display: flex; gap: 6px; flex-wrap: wrap; }
+  .pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .pill.active {
+    background: var(--accent-dim);
+    border-color: rgba(56,189,248,0.45);
+    color: var(--accent);
+  }
+
+  .diff-box {
+    background: #0a0d12;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.5;
+    max-height: 360px;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .diff-add { color: #86efac; background: rgba(34,197,94,0.08); display: block; }
+  .diff-del { color: #fda4af; background: rgba(244,63,94,0.08); display: block; }
+  .diff-hdr { color: #7dd3fc; display: block; }
+
+  .empty {
+    color: var(--muted);
+    font-size: 13px;
+    padding: 18px 0;
+    text-align: center;
+  }
+  .tasks-list {
+    margin: 8px 0 0;
+    padding-left: 16px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .toast {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    background: #1a2335;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 10px 14px;
+    border-radius: 8px;
+    font-size: 12px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    opacity: 0;
+    transform: translateY(10px);
+    transition: opacity 0.2s, transform 0.2s;
+    pointer-events: none;
+    z-index: 50;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+  .mt-16 { margin-top: 16px; }
+  .row-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .warn-item {
+    border-left: 3px solid var(--amber);
+    background: var(--amber-dim);
+    padding: 8px 10px;
+    border-radius: 0 6px 6px 0;
+    margin-bottom: 8px;
+    font-size: 12px;
+  }
+  .warn-item.high {
+    border-left-color: var(--rose);
+    background: var(--rose-dim);
+  }
+  .sim-result {
+    margin-top: 12px;
+    padding: 12px;
+    border-radius: 8px;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div class="brand">
+      <div class="brand-badge">ah</div>
+      <span>agent-hub <span style="color:var(--muted);font-weight:400;">Kontrol Merkezi</span></span>
+    </div>
+    <div class="header-meta">
+      <span id="health-badge" class="badge badge-muted"><span class="dot"></span>bağlanıyor…</span>
+      <span id="last-updated">—</span>
+      <button id="refresh-all-btn" class="btn-sm">Yenile</button>
+    </div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="lens">Tasarruf &amp; Kara Delik</button>
+    <button class="tab-btn" data-tab="projects">Projeler &amp; Graphify</button>
+    <button class="tab-btn" data-tab="router">Karar Modeli &amp; Routing</button>
+    <button class="tab-btn" data-tab="sync">Ajan Bağlantıları (Sync)</button>
+  </nav>
+</header>
+
+<main>
+  <!-- TAB 1: AgentLens -->
+  <section id="tab-lens" class="tab-panel active">
+    <div class="grid grid-kpi">
+      <div class="card">
+        <div class="kpi-label">Kurtarılan Token (Tahmini)</div>
+        <div class="kpi-val" id="kpi-tokens" style="color:var(--green);">0</div>
+        <div class="kpi-sub" id="kpi-ratio">Tasarruf oranı: %0</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Ham vs Dönen Karakter</div>
+        <div class="kpi-val" id="kpi-raw" style="font-size:20px;">0 / 0</div>
+        <div class="kpi-sub" id="kpi-saved-chars">0 karakter budandı</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Cache Hit Rate</div>
+        <div class="kpi-val" id="kpi-cache" style="color:var(--accent);">%0</div>
+        <div class="kpi-sub" id="kpi-calls">0 toplam çağrı</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Hook Müdahaleleri</div>
+        <div class="kpi-val" id="kpi-hooks">0</div>
+        <div class="kpi-sub" id="kpi-hook-sub">hooks.jsonl kayıtları</div>
+      </div>
+    </div>
+
+    <div class="card mt-16">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Token Tasarruf Dengesi</h3>
+          <div class="card-sub">Yeşil: kurtarılan karakter · Mavi: ajana iletilen karakter</div>
+        </div>
+        <span class="badge badge-green" id="ratio-badge">%0 tasarruf</span>
+      </div>
+      <div class="progress-wrap">
+        <div class="progress-saved" id="bar-saved" style="width:0%"></div>
+        <div class="progress-ret" id="bar-ret" style="width:0%"></div>
+      </div>
+    </div>
+
+    <div class="grid grid-2 mt-16">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Araç Bazlı Kırılım</h3>
+          <span class="card-sub">calls &amp; saved_chars</span>
+        </div>
+        <div id="by-tool-container"><div class="empty">Henüz telemetri kaydı yok.</div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Kara Delik &amp; Model Uyarıları</h3>
+          <span class="card-sub">en maliyetli çağrılar</span>
+        </div>
+        <div id="warnings-container"></div>
+        <div id="top-costly-container"><div class="empty">Henüz yüksek maliyetli çağrı yok.</div></div>
+      </div>
+    </div>
+
+    <div class="card mt-16">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Canlı <code>hooks.jsonl</code> Akışı (Son 50)</h3>
+          <div class="card-sub">Hook kararları, araç ve sebep özeti</div>
+        </div>
+        <div class="row-actions">
+          <div class="filter-pills" id="hook-filters">
+            <button class="pill active" data-filter="all">Tümü</button>
+            <button class="pill" data-filter="allow">allow</button>
+            <button class="pill" data-filter="block">block</button>
+            <button class="pill" data-filter="rewrite">rewrite</button>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
+            <input type="checkbox" id="auto-refresh-toggle" style="width:auto;" checked />
+            <span>Otomatik (5s)</span>
+          </label>
+        </div>
+      </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Zaman</th>
+              <th>Adapter</th>
+              <th>Araç</th>
+              <th>Karar</th>
+              <th>Sebep / Komut</th>
+            </tr>
+          </thead>
+          <tbody id="hooks-tbody">
+            <tr><td colspan="5" class="empty">Kayıt bulunamadı.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: Projects & Graphify -->
+  <section id="tab-projects" class="tab-panel">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Kayıtlı Projeler &amp; Graphify Haritası</h3>
+          <div class="card-sub">Vites (small / medium / large) değiştirildiğinde <code>.agent-hub/manifest.json</code> güncellenir.</div>
+        </div>
+        <button id="reload-projects-btn" class="btn-sm">Listeyi Yenile</button>
+      </div>
+      <div id="projects-container" class="grid grid-2">
+        <div class="empty">Kayıtlı proje bulunamadı. Bir projede <code>hub init</code> çalıştırın.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: Decision Model & Routing -->
+  <section id="tab-router" class="tab-panel">
+    <div class="grid grid-2">
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Eşik ve Model Yönlendirme Ayarları</h3>
+          <span class="badge badge-cyan">router_config</span>
+        </div>
+        <div class="field">
+          <label for="cfg-threshold">Güven Eşiği (confidence_threshold)</label>
+          <input id="cfg-threshold" type="number" step="0.05" min="0" max="1" value="0.65" />
+        </div>
+        <div class="grid grid-2" style="gap:10px;">
+          <div class="field">
+            <label for="cfg-small-limit">Small Dosya Limiti</label>
+            <input id="cfg-small-limit" type="number" min="1" value="3" />
+          </div>
+          <div class="field">
+            <label for="cfg-large-limit">Large Dosya Limiti</label>
+            <input id="cfg-large-limit" type="number" min="1" value="15" />
+          </div>
+        </div>
+        <div class="grid grid-3" style="gap:10px;">
+          <div class="field">
+            <label for="cfg-model-small">Small Model</label>
+            <input id="cfg-model-small" type="text" value="flash" />
+          </div>
+          <div class="field">
+            <label for="cfg-model-medium">Medium Model</label>
+            <input id="cfg-model-medium" type="text" value="default" />
+          </div>
+          <div class="field">
+            <label for="cfg-model-large">Large Model</label>
+            <input id="cfg-model-large" type="text" value="pro" />
+          </div>
+        </div>
+        <div class="row-actions">
+          <button id="save-router-btn" class="btn-primary">Ayarları Kaydet</button>
+          <button id="train-model-btn" class="btn-green">Geçmiş Verilerle Modeli Eğit</button>
+        </div>
+        <div id="train-result" class="sim-result" style="display:none;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3 class="card-title">Canlı Prompt Simülatörü</h3>
+          <span class="badge badge-muted">dry-run</span>
+        </div>
+        <div class="field">
+          <label for="sim-prompt">Örnek Görev Prompt'u</label>
+          <textarea id="sim-prompt" placeholder="Örn: Auth token refresh akışındaki race condition bug'ını 6 dosyada refactor et..."></textarea>
+        </div>
+        <div class="field">
+          <label for="sim-files">Etkilenecek Dosya Sayısı</label>
+          <input id="sim-files" type="number" min="0" value="2" />
+        </div>
+        <button id="sim-run-btn" class="btn-primary">Simüle Et</button>
+        <div id="sim-result" class="sim-result" style="display:none;"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: Sync & Rollback -->
+  <section id="tab-sync" class="tab-panel">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Ajan Bağlantıları (Codex / Antigravity / OpenCode)</h3>
+          <div class="card-sub">Her yazma işleminden önce otomatik <code>.bak</code> yedeği alınır.</div>
+        </div>
+        <div class="row-actions">
+          <button id="sync-preview-btn" class="btn-primary">Diff Önizle</button>
+          <button id="sync-apply-btn" class="btn-green">Uygula (Apply)</button>
+          <button id="sync-rollback-btn" class="btn-rose">Yedeğe Geri Dön (Rollback)</button>
+        </div>
+      </div>
+      <div id="sync-adapters" class="grid grid-3">
+        <div class="empty">Durum yükleniyor…</div>
+      </div>
+      <div class="mt-16">
+        <div class="card-header">
+          <h3 class="card-title">Diff Önizleme / İşlem Çıktısı</h3>
+          <span class="card-sub" id="sync-backup-info">—</span>
+        </div>
+        <div id="sync-diff" class="diff-box">Önizleme almak için "Diff Önizle" butonuna basın.</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  let cachedHooks = [];
+  let hookFilter = "all";
+  let autoTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
+  const fmt = (n) => Number(n || 0).toLocaleString("tr-TR");
+
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.style.borderColor = isErr ? "rgba(244,63,94,0.5)" : "rgba(56,189,248,0.45)";
+    el.classList.add("show");
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => el.classList.remove("show"), 3200);
+  }
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.message || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // Tabs
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $("tab-" + btn.dataset.tab).classList.add("active");
+    });
+  });
+
+  // Health
+  async function loadHealth() {
+    const badge = $("health-badge");
+    try {
+      const d = await api("/api/health");
+      badge.className = "badge badge-green";
+      badge.innerHTML = `<span class="dot"></span>${esc(d.service || "ok")}`;
+    } catch {
+      badge.className = "badge badge-rose";
+      badge.innerHTML = `<span class="dot"></span>çevrimdışı`;
+    }
+  }
+
+  // Stats / AgentLens
+  function decisionBadge(dec) {
+    const d = String(dec || "").toLowerCase();
+    if (d.includes("block") || d.includes("deny")) return `<span class="badge badge-rose">${esc(dec)}</span>`;
+    if (d.includes("rewrite") || d.includes("modify") || d.includes("warn")) return `<span class="badge badge-amber">${esc(dec)}</span>`;
+    if (d.includes("allow") || d.includes("pass")) return `<span class="badge badge-green">${esc(dec)}</span>`;
+    return `<span class="badge badge-muted">${esc(dec || "—")}</span>`;
+  }
+
+  function renderHooks() {
+    const tbody = $("hooks-tbody");
+    const rows = cachedHooks.filter((h) => {
+      if (hookFilter === "all") return true;
+      return String(h.decision || "").toLowerCase().includes(hookFilter);
+    });
+    if (!rows.length) {
+      tbody.innerHTML = `<tr><td colspan="5" class="empty">Bu filtreyle eşleşen hook kaydı yok.</td></tr>`;
+      return;
+    }
+    tbody.innerHTML = rows.map((h) => {
+      const ts = h.ts ? String(h.ts).replace("T", " ").slice(0, 19) : "—";
+      const detail = [h.reason, h.raw_command].filter(Boolean).join(" — ");
+      return `<tr>
+        <td class="mono" style="white-space:nowrap;color:var(--muted);">${esc(ts)}</td>
+        <td>${esc(h.adapter || "—")}</td>
+        <td class="mono">${esc(h.tool || "—")}</td>
+        <td>${decisionBadge(h.decision)}</td>
+        <td class="mono" style="color:var(--muted);">${esc(detail || "—")}</td>
+      </tr>`;
+    }).join("");
+  }
+
+  async function loadStats() {
+    try {
+      const s = await api("/api/stats");
+      $("kpi-tokens").textContent = fmt(s.estimated_tokens_saved);
+      $("kpi-ratio").textContent = `Tasarruf oranı: %${s.savings_ratio_pct ?? 0}`;
+      $("kpi-raw").textContent = `${fmt(s.total_raw_chars)} / ${fmt(s.total_returned_chars)}`;
+      $("kpi-saved-chars").textContent = `${fmt(s.total_saved_chars)} karakter budandı`;
+      $("kpi-cache").textContent = `%${Math.round((s.cache_hit_rate || 0) * 100)}`;
+      $("kpi-calls").textContent = `${fmt(s.total_calls)} toplam çağrı (${fmt(s.cache_hits)} hit)`;
+      $("kpi-hooks").textContent = fmt(s.hook_events);
+
+      const decParts = Object.entries(s.hook_decisions || {}).map(([k, v]) => `${k}: ${v}`);
+      $("kpi-hook-sub").textContent = decParts.length ? decParts.join(" · ") : "hooks.jsonl kayıtları";
+
+      const raw = Number(s.total_raw_chars || 0);
+      const savedPct = raw > 0 ? Math.min(100, (Number(s.total_saved_chars || 0) / raw) * 100) : 0;
+      const retPct = raw > 0 ? Math.max(0, 100 - savedPct) : 0;
+      $("bar-saved").style.width = `${savedPct.toFixed(1)}%`;
+      $("bar-ret").style.width = `${retPct.toFixed(1)}%`;
+      $("ratio-badge").textContent = `%${s.savings_ratio_pct ?? 0} tasarruf`;
+
+      // By tool
+      const byTool = Object.entries(s.by_tool || {}).sort((a, b) => (b[1].saved_chars || 0) - (a[1].saved_chars || 0));
+      const maxSaved = Math.max(1, ...byTool.map(([, v]) => Number(v.saved_chars || 0)));
+      $("by-tool-container").innerHTML = byTool.length
+        ? byTool.map(([name, info]) => {
+            const pct = Math.max(2, Math.round((Number(info.saved_chars || 0) / maxSaved) * 100));
+            return `<div class="bar-row">
+              <span class="mono" title="${esc(name)}" style="overflow:hidden;text-overflow:ellipsis;">${esc(name)}</span>
+              <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+              <span class="mono" style="text-align:right;color:var(--muted);">${fmt(info.calls)} · ${fmt(info.saved_chars)}</span>
+            </div>`;
+          }).join("")
+        : `<div class="empty">Henüz telemetri kaydı yok.</div>`;
+
+      // Warnings
+      const warns = s.warnings || [];
+      $("warnings-container").innerHTML = warns.map((w) =>
+        `<div class="warn-item ${w.severity === "high" ? "high" : ""}">${esc(w.message)}</div>`
+      ).join("");
+
+      // Top costly
+      const costly = s.top_costly || [];
+      $("top-costly-container").innerHTML = costly.length
+        ? `<table><thead><tr><th>Araç</th><th>Ham</th><th>Dönen</th><th>Model</th></tr></thead><tbody>` +
+          costly.slice(0, 6).map((c) =>
+            `<tr>
+              <td class="mono">${esc(c.tool || "—")}</td>
+              <td class="mono">${fmt(c.raw_chars)}</td>
+              <td class="mono">${fmt(c.returned_chars)}</td>
+              <td><span class="badge badge-muted">${esc(c.model_hint || "unknown")}</span></td>
+            </tr>`
+          ).join("") + `</tbody></table>`
+        : `<div class="empty">Henüz yüksek maliyetli çağrı yok.</div>`;
+
+      cachedHooks = s.recent_hooks || [];
+      renderHooks();
+      $("last-updated").textContent = new Date().toLocaleTimeString("tr-TR");
+    } catch (err) {
+      toast("İstatistikler alınamadı: " + err.message, true);
+    }
+  }
+
+  document.querySelectorAll("#hook-filters .pill").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      document.querySelectorAll("#hook-filters .pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      hookFilter = pill.dataset.filter;
+      renderHooks();
+    });
+  });
+
+  // Projects
+  async function loadProjects() {
+    const box = $("projects-container");
+    try {
+      const data = await api("/api/projects");
+      const projects = data.projects || [];
+      if (!projects.length) {
+        box.innerHTML = `<div class="empty" style="grid-column:1/-1;">Kayıtlı proje bulunamadı. Bir projede <code>hub init</code> çalıştırın.</div>`;
+        return;
+      }
+      box.innerHTML = projects.map((p) => {
+        const tier = p.tier || "small";
+        const graphBadge = p.graph_ready
+          ? `<span class="badge badge-green">Graphify hazır</span>`
+          : `<span class="badge badge-amber">Graphify eksik</span>`;
+        const tasks = Array.isArray(p.tasks_summary) && p.tasks_summary.length
+          ? `<ul class="tasks-list">${p.tasks_summary.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`
+          : `<div class="card-sub" style="margin-top:6px;">tasks.md özeti bulunamadı.</div>`;
+        return `<div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <div>
+              <div style="font-weight:700;">${esc(p.name || p.root)}</div>
+              <div class="card-sub mono" style="word-break:break-all;">${esc(p.root)}</div>
+            </div>
+            ${graphBadge}
+          </div>
+          <div class="row-actions" style="justify-content:space-between;">
+            <span class="card-sub">${fmt(p.source_file_count)} kaynak dosya</span>
+            <div class="row-actions">
+              <select class="tier-select" data-root="${esc(p.root)}" style="width:auto;padding:4px 8px;font-size:12px;">
+                <option value="small" ${tier === "small" ? "selected" : ""}>small</option>
+                <option value="medium" ${tier === "medium" ? "selected" : ""}>medium</option>
+                <option value="large" ${tier === "large" ? "selected" : ""}>large</option>
+              </select>
+              <button class="btn-sm btn-primary graphify-btn" data-root="${esc(p.root)}">Graphify Yenile</button>
+            </div>
+          </div>
+          <div style="margin-top:10px;border-top:1px solid var(--border-soft);padding-top:8px;">
+            <div style="font-size:11px;font-weight:600;color:var(--muted);">AKTİF TASKS.MD ÖZETİ</div>
+            ${tasks}
+          </div>
+        </div>`;
+      }).join("");
+
+      box.querySelectorAll(".tier-select").forEach((sel) => {
+        sel.addEventListener("change", async () => {
+          try {
+            await api("/api/projects/tier", {
+              method: "POST",
+              body: JSON.stringify({ root: sel.dataset.root, tier: sel.value }),
+            });
+            toast(`Vites güncellendi: ${sel.value}`);
+          } catch (err) {
+            toast("Vites güncellenemedi: " + err.message, true);
+          }
+        });
+      });
+
+      box.querySelectorAll(".graphify-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          try {
+            const res = await api("/api/projects/graphify", {
+              method: "POST",
+              body: JSON.stringify({ root: btn.dataset.root }),
+            });
+            toast(res.message || (res.ok ? "Graphify güncellendi." : "Graphify yenilenemedi."), !res.ok);
+            await loadProjects();
+          } catch (err) {
+            toast("Graphify hatası: " + err.message, true);
+          } finally {
+            btn.disabled = false;
+          }
+        });
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="empty" style="grid-column:1/-1;">Projeler yüklenemedi: ${esc(err.message)}</div>`;
+    }
+  }
+
+  // Router config & simulator
+  async function loadRouterConfig() {
+    try {
+      const data = await api("/api/router/config");
+      const cfg = data.config || {};
+      $("cfg-threshold").value = cfg.confidence_threshold ?? 0.65;
+      $("cfg-small-limit").value = cfg.small_file_limit ?? 3;
+      $("cfg-large-limit").value = cfg.large_file_limit ?? 15;
+      const tm = cfg.tier_models || {};
+      $("cfg-model-small").value = tm.small || "flash";
+      $("cfg-model-medium").value = tm.medium || "default";
+      $("cfg-model-large").value = tm.large || "pro";
+    } catch (err) {
+      toast("Router ayarları okunamadı: " + err.message, true);
+    }
+  }
+
+  $("save-router-btn").addEventListener("click", async () => {
+    try {
+      const payload = {
+        confidence_threshold: Number($("cfg-threshold").value || 0.65),
+        small_file_limit: Number($("cfg-small-limit").value || 3),
+        large_file_limit: Number($("cfg-large-limit").value || 15),
+        tier_models: {
+          small: $("cfg-model-small").value.trim() || "flash",
+          medium: $("cfg-model-medium").value.trim() || "default",
+          large: $("cfg-model-large").value.trim() || "pro",
+        },
+      };
+      const res = await api("/api/router/config", { method: "POST", body: JSON.stringify(payload) });
+      toast(res.fallback ? "Ayarlar kaydedildi (yerel fallback)." : "Router ayarları kaydedildi.");
+    } catch (err) {
+      toast("Kaydetme hatası: " + err.message, true);
+    }
+  });
+
+  $("sim-run-btn").addEventListener("click", async () => {
+    const out = $("sim-result");
+    try {
+      const res = await api("/api/router/simulate", {
+        method: "POST",
+        body: JSON.stringify({
+          prompt: $("sim-prompt").value,
+          file_count: Number($("sim-files").value || 0),
+        }),
+      });
+      out.style.display = "block";
+      const tier = res.recommended_tier || res.tier || res.decision || "—";
+      const models = Array.isArray(res.recommended_models) ? res.recommended_models.slice(0, 4).join(", ") : (res.model || "default");
+      const badgeCls = (tier === "large" || tier === "heavy") ? "badge-rose" : ((tier === "medium" || tier === "standard") ? "badge-amber" : "badge-green");
+      const meta = [];
+      if (res.task_type) meta.push(`tip: ${res.task_type}`);
+      if (res.complexity_score != null) meta.push(`karmaşıklık: ${res.complexity_score}`);
+      if (res.delegation_score != null) meta.push(`delegasyon: ${res.delegation_score} (${res.should_delegate ? "evet" : "hayır"})`);
+      if (res.confidence != null) meta.push(`güven: %${Math.round(res.confidence * 100)}`);
+      out.innerHTML = `<div class="row-actions" style="margin-bottom:6px;">
+          <span class="badge ${badgeCls}">${esc(tier)}</span>
+          <span class="badge badge-cyan">model: ${esc(models)}</span>
+          ${res.model_source ? `<span class="badge badge-muted">${esc(res.model_source)}</span>` : ""}
+        </div>
+        ${meta.length ? `<div style="margin-bottom:4px;">${esc(meta.join(" · "))}</div>` : ""}
+        <div style="color:var(--muted);">${esc(res.reason || (res.probabilities ? "Olasılıklar: " + JSON.stringify(res.probabilities) : JSON.stringify(res)))}</div>`;
+    } catch (err) {
+      out.style.display = "block";
+      out.textContent = "Simülasyon hatası: " + err.message;
+    }
+  });
+
+  $("train-model-btn").addEventListener("click", async () => {
+    const btn = $("train-model-btn");
+    const out = $("train-result");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/router/train", { method: "POST" });
+      out.style.display = "block";
+      out.innerHTML = `<span class="badge ${res.ok ? "badge-green" : "badge-amber"}">${res.ok ? "Eğitim Tamamlandı" : "Hazır Değil"}</span>
+        <pre class="mono" style="margin:8px 0 0;color:var(--muted);white-space:pre-wrap;">${esc(JSON.stringify(res, null, 2))}</pre>`;
+      toast(res.ok ? "Model eğitildi." : (res.message || "Eğitim modülü henüz aktif değil."), !res.ok);
+    } catch (err) {
+      toast("Eğitim hatası: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  // Sync
+  function renderDiff(text) {
+    const box = $("sync-diff");
+    if (!text) {
+      box.textContent = "Değişiklik/diff bulunamadı.";
+      return;
+    }
+    box.innerHTML = String(text).split("\n").map((line) => {
+      if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
+      if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
+      if (line.startsWith("@@") || line.startsWith("+++") || line.startsWith("---")) return `<span class="diff-hdr">${esc(line)}</span>`;
+      return esc(line);
+    }).join("\n");
+  }
+
+  async function loadSyncStatus() {
+    try {
+      const data = await api("/api/sync/status");
+      let adapters = [];
+      if (Array.isArray(data.adapters)) {
+        adapters = data.adapters;
+      } else if (data.agents && typeof data.agents === "object") {
+        adapters = Object.entries(data.agents).map(([key, info]) => ({
+          name: key.charAt(0).toUpperCase() + key.slice(1),
+          status: info.token_guard_protected ? "protected" : (info.status || "unknown"),
+          connected: info.status === "synced" || info.status === "active" || info.status === "ok" || info.status === "installed",
+          path: info.config_path || info.hooks_dir || "",
+          note: info.token_guard_protected ? "token_guard.py korumalı (manuel snippet)" : `${(info.files || []).length} dosya`,
+        }));
+      } else {
+        adapters = [
+          { name: "Codex", status: "unknown", connected: false },
+          { name: "Antigravity", status: "unknown", connected: false },
+          { name: "OpenCode", status: "unknown", connected: false },
+        ];
+      }
+      const backupCount = data.backup_count ?? (Array.isArray(data.backups) ? data.backups.length : 0);
+      $("sync-backup-info").textContent = `Yedek sayısı: ${backupCount}`;
+      $("sync-adapters").innerHTML = adapters.map((a) => {
+        const active = a.connected || a.status === "active" || a.status === "ok" || a.status === "synced";
+        const badgeCls = active ? "badge-green" : ((a.status === "protected" || a.status === "differs") ? "badge-amber" : "badge-muted");
+        const label = active ? "aktif" : (a.status || "pasif");
+        return `<div class="card" style="background:var(--bg-elev);">
+          <div class="card-header" style="margin-bottom:6px;">
+            <span style="font-weight:700;">${esc(a.name || a.adapter || "Adapter")}</span>
+            <span class="badge ${badgeCls}"><span class="dot"></span>${esc(label)}</span>
+          </div>
+          <div class="card-sub mono" style="word-break:break-all;">${esc(a.path || a.note || "—")}</div>
+          ${a.path && a.note ? `<div class="card-sub" style="margin-top:4px;">${esc(a.note)}</div>` : ""}
+        </div>`;
+      }).join("");
+    } catch (err) {
+      $("sync-adapters").innerHTML = `<div class="empty">Sync durumu alınamadı: ${esc(err.message)}</div>`;
+    }
+  }
+
+  $("sync-preview-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/sync/preview", { method: "POST" });
+      renderDiff(res.diff || res.message || JSON.stringify(res, null, 2));
+      toast(res.ok ? "Diff önizleme hazır." : (res.message || "Önizleme yapılamadı."), !res.ok);
+    } catch (err) {
+      toast("Önizleme hatası: " + err.message, true);
+    }
+  });
+
+  $("sync-apply-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/sync/apply", { method: "POST" });
+      renderDiff(res.diff || res.message || JSON.stringify(res, null, 2));
+      toast(res.ok ? "Senkronizasyon uygulandı." : (res.message || "Apply başarısız."), !res.ok);
+      await loadSyncStatus();
+    } catch (err) {
+      toast("Apply hatası: " + err.message, true);
+    }
+  });
+
+  $("sync-rollback-btn").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/sync/rollback", { method: "POST" });
+      renderDiff(res.diff || res.message || JSON.stringify(res, null, 2));
+      toast(res.ok ? "Yedeğe geri dönüldü." : (res.message || "Rollback başarısız."), !res.ok);
+      await loadSyncStatus();
+    } catch (err) {
+      toast("Rollback hatası: " + err.message, true);
+    }
+  });
+
+  // Global refresh & auto-refresh
+  async function refreshAll() {
+    await Promise.all([loadHealth(), loadStats(), loadProjects(), loadRouterConfig(), loadSyncStatus()]);
+  }
+  $("refresh-all-btn").addEventListener("click", refreshAll);
+  $("reload-projects-btn").addEventListener("click", loadProjects);
+
+  function setupAutoRefresh() {
+    if (autoTimer) clearInterval(autoTimer);
+    if ($("auto-refresh-toggle").checked) {
+      autoTimer = setInterval(() => {
+        if ($("tab-lens").classList.contains("active")) loadStats();
+      }, 5000);
+    }
+  }
+  $("auto-refresh-toggle").addEventListener("change", setupAutoRefresh);
+
+  refreshAll();
+  setupAutoRefresh();
+})();
+</script>
+</body>
+</html>

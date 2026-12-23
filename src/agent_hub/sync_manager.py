@@ -1,0 +1,664 @@
+"""Safe live config sync, unified diff preview, timestamped backups, and rollback (`hub sync`).
+
+Design guarantees:
+- All target paths are injectable via `SyncTargets` (or dict) so tests/E2E runs
+  never touch the user's real `~/.codex`, `~/.gemini`, or `~/.config/opencode`.
+- `preview_sync` and `preview_agents_md_diff` are strictly read-only (zero disk writes).
+- `apply_sync` writes `.bak` copies + `manifest.json` under `get_backups_dir() / <sync_id>/`
+  BEFORE modifying any target file.
+- `rollback_sync` restores backed-up files byte-for-byte and removes files that did
+  not exist prior to the sync.
+- Antigravity's `token_guard.py` is system-protected and is NEVER overwritten; a manual
+  snippet with the bundled template path and `hooks.json` fragment is returned instead.
+- `AGENTS.md` is NEVER modified; only read-only unified diff preview is provided.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import re
+import sys
+import tomllib
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+from agent_hub.config import get_backups_dir, get_hub_home
+
+SUPPORTED_AGENTS: tuple[str, ...] = ("codex", "antigravity", "opencode")
+SUPPORTED_PROFILES: tuple[str, ...] = ("standard", "optimized")
+OPTIMIZED_DISABLED_PLUGINS: tuple[str, ...] = ("pdf", "spreadsheets", "presentations")
+
+_CODEX_OPT_BEGIN = "# >>> agent-hub optimized plugins >>>"
+_CODEX_OPT_END = "# <<< agent-hub optimized plugins <<<"
+_CODEX_MCP_HEADER_RE = re.compile(r"(?m)^\[mcp_servers\.agent_hub\]\s*$")
+_TOML_SECTION_HEADER_RE = re.compile(r"(?m)^\[[^\r\n]+\]\s*$")
+_CODEX_OPT_BLOCK_RE = re.compile(
+    rf"(?ms)\n?{re.escape(_CODEX_OPT_BEGIN)}.*?{re.escape(_CODEX_OPT_END)}\n?"
+)
+
+_DEFAULT_AGENTS_MD_SNIPPET = """## Partispanya (agent-hub) Kuralları
+- Büyük dosya okumalarında (`>=300` satır) tam okuma yerine `hub_read_file` veya satır aralıklı okuma kullan.
+- Uzun derleme/test çıktılarında `hub_exec` / `hub_search` kullan; eksik satır gerekirse `hub_raw` ile al.
+- Global `AGENTS.md` değişikliklerini kullanıcı onayı olmadan uygulama.
+"""
+
+
+@dataclass(frozen=True)
+class SyncTargets:
+    """Injectable target directories for sync operations."""
+
+    codex_dir: Path
+    antigravity_dir: Path
+    opencode_dir: Path
+    adapters_dir: Path | None = None
+    python_executable: str | None = None
+
+    @classmethod
+    def default(cls) -> "SyncTargets":
+        home = Path.home()
+        return cls(
+            codex_dir=home / ".codex",
+            antigravity_dir=home / ".gemini",
+            opencode_dir=home / ".config" / "opencode",
+            adapters_dir=_default_adapters_dir(),
+            python_executable=sys.executable,
+        )
+
+    @property
+    def resolved_adapters_dir(self) -> Path:
+        return self.adapters_dir if self.adapters_dir is not None else _default_adapters_dir()
+
+    @property
+    def resolved_python(self) -> str:
+        return self.python_executable or sys.executable
+
+    @property
+    def codex_config_path(self) -> Path:
+        return self.codex_dir / "config.toml"
+
+    @property
+    def codex_hooks_dir(self) -> Path:
+        return self.codex_dir / "hooks"
+
+    @property
+    def antigravity_mcp_config_path(self) -> Path:
+        return self.antigravity_dir / "mcp_config.json"
+
+    @property
+    def antigravity_template_path(self) -> Path:
+        return self.resolved_adapters_dir / "antigravity" / "token_guard.py"
+
+    @property
+    def opencode_config_path(self) -> Path:
+        return self.opencode_dir / "opencode.json"
+
+
+@dataclass(frozen=True)
+class _PlannedWrite:
+    agent: str
+    target_path: Path
+    new_bytes: bytes
+    is_binary: bool = False
+
+
+def _default_adapters_dir() -> Path:
+    """Locate the bundled adapters/ directory relative to this package or CWD."""
+    pkg_root = Path(__file__).resolve().parents[2]
+    candidate = pkg_root / "adapters"
+    if candidate.is_dir():
+        return candidate
+    return Path.cwd() / "adapters"
+
+
+def _coerce_targets(targets: SyncTargets | Mapping[str, Any] | None) -> SyncTargets:
+    if targets is None:
+        return SyncTargets.default()
+    if isinstance(targets, SyncTargets):
+        return targets
+    defaults = SyncTargets.default()
+    return SyncTargets(
+        codex_dir=Path(targets["codex_dir"]) if "codex_dir" in targets else defaults.codex_dir,
+        antigravity_dir=(
+            Path(targets["antigravity_dir"])
+            if "antigravity_dir" in targets
+            else defaults.antigravity_dir
+        ),
+        opencode_dir=(
+            Path(targets["opencode_dir"]) if "opencode_dir" in targets else defaults.opencode_dir
+        ),
+        adapters_dir=(
+            Path(targets["adapters_dir"])
+            if targets.get("adapters_dir") is not None
+            else defaults.adapters_dir
+        ),
+        python_executable=targets.get("python_executable") or defaults.python_executable,
+    )
+
+
+def _normalize_agents(include_agents: Sequence[str] | None) -> list[str]:
+    if include_agents is None:
+        return list(SUPPORTED_AGENTS)
+    selected: list[str] = []
+    for raw in include_agents:
+        name = raw.strip().lower()
+        if name not in SUPPORTED_AGENTS:
+            raise ValueError(
+                f"Unsupported agent: {raw!r}. Expected one of {list(SUPPORTED_AGENTS)}."
+            )
+        if name not in selected:
+            selected.append(name)
+    return selected
+
+
+def _normalize_profile(profile: str) -> str:
+    norm = profile.strip().lower()
+    if norm not in SUPPORTED_PROFILES:
+        raise ValueError(
+            f"Unsupported profile: {profile!r}. Expected one of {list(SUPPORTED_PROFILES)}."
+        )
+    return norm
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _toml_str(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _build_antigravity_manual_snippet(targets: SyncTargets) -> dict[str, Any]:
+    template_path = targets.antigravity_template_path
+    py_cmd = targets.resolved_python
+    hooks_fragment = {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "run_command|read_file",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": f'"{py_cmd}" "{template_path}"',
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    return {
+        "protected": True,
+        "reason": (
+            "Antigravity token_guard.py is system-protected and will not be overwritten "
+            "automatically. Copy the template manually and merge the hooks.json fragment."
+        ),
+        "template_path": str(template_path),
+        "hooks_json": hooks_fragment,
+    }
+
+
+def _render_codex_mcp_section(python_executable: str) -> str:
+    return (
+        "[mcp_servers.agent_hub]\n"
+        f"command = {_toml_str(python_executable)}\n"
+        'args = ["-m", "agent_hub.server"]\n'
+    )
+
+
+def _render_codex_optimized_block() -> str:
+    lines = [_CODEX_OPT_BEGIN]
+    for plugin in OPTIMIZED_DISABLED_PLUGINS:
+        lines.append(f'[plugins.{_toml_str(plugin)}]')
+        lines.append("enabled = false")
+        lines.append("")
+    lines.append(_CODEX_OPT_END)
+    return "\n".join(lines) + "\n"
+
+
+def _update_codex_toml(existing: str, profile: str, python_executable: str) -> str:
+    mcp_section = _render_codex_mcp_section(python_executable)
+    text = existing.replace("\r\n", "\n")
+
+    # Strip any existing managed optimized-plugins block first so section slicing
+    # for [mcp_servers.agent_hub] never splits its begin/end markers.
+    text = _CODEX_OPT_BLOCK_RE.sub("\n", text)
+
+    match = _CODEX_MCP_HEADER_RE.search(text)
+    if match:
+        start = match.start()
+        next_header = _TOML_SECTION_HEADER_RE.search(text, pos=match.end())
+        end = next_header.start() if next_header else len(text)
+        prefix = text[:start]
+        suffix = text[end:]
+        sep = "\n" if suffix and not suffix.startswith("\n") else ""
+        text = f"{prefix}{mcp_section}{sep}{suffix}"
+    else:
+        if text and not text.endswith("\n"):
+            text += "\n"
+        if text and not text.endswith("\n\n"):
+            text += "\n"
+        text += mcp_section
+
+    if profile == "optimized":
+        opt_block = _render_codex_optimized_block()
+        text = text.rstrip("\n") + "\n\n" + opt_block
+
+    text = text.rstrip("\n") + "\n"
+    # Validate TOML syntax before ever returning/writing.
+    tomllib.loads(text)
+    return text
+
+
+def _load_json_object(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    raw = path.read_text(encoding="utf-8")
+    if not raw.strip():
+        return {}
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}.")
+    return data
+
+
+def _update_antigravity_mcp_json(existing_path: Path, python_executable: str) -> str:
+    data = _load_json_object(existing_path)
+    servers = data.get("mcpServers")
+    if servers is None:
+        servers = {}
+    elif not isinstance(servers, dict):
+        raise ValueError(
+            f"Expected 'mcpServers' to be an object in {existing_path}, got {type(servers).__name__}."
+        )
+    servers["agent-hub"] = {
+        "command": python_executable,
+        "args": ["-m", "agent_hub.server"],
+    }
+    data["mcpServers"] = servers
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _update_opencode_json(existing_path: Path, python_executable: str) -> str:
+    data = _load_json_object(existing_path)
+    mcp_cfg = data.get("mcp")
+    if mcp_cfg is None:
+        mcp_cfg = {}
+    elif not isinstance(mcp_cfg, dict):
+        raise ValueError(
+            f"Expected 'mcp' to be an object in {existing_path}, got {type(mcp_cfg).__name__}."
+        )
+    mcp_cfg["agent-hub"] = {
+        "type": "local",
+        "command": [python_executable, "-m", "agent_hub.server"],
+        "enabled": True,
+    }
+    data["mcp"] = mcp_cfg
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
+def _plan_writes(
+    targets: SyncTargets,
+    profile: str,
+    agents: Sequence[str],
+) -> list[_PlannedWrite]:
+    planned: list[_PlannedWrite] = []
+    py_exe = targets.resolved_python
+
+    if "codex" in agents:
+        cfg_path = targets.codex_config_path
+        existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+        updated = _update_codex_toml(existing, profile=profile, python_executable=py_exe)
+        planned.append(
+            _PlannedWrite(
+                agent="codex",
+                target_path=cfg_path,
+                new_bytes=updated.encode("utf-8"),
+            )
+        )
+        adapters_codex = targets.resolved_adapters_dir / "codex"
+        for filename in ("codex-pre-cmd.mjs", "guard-rules.mjs"):
+            src = adapters_codex / filename
+            if not src.is_file():
+                raise FileNotFoundError(f"Missing Codex adapter template: {src}")
+            planned.append(
+                _PlannedWrite(
+                    agent="codex",
+                    target_path=targets.codex_hooks_dir / filename,
+                    new_bytes=src.read_bytes(),
+                )
+            )
+
+    if "antigravity" in agents:
+        ag_path = targets.antigravity_mcp_config_path
+        updated = _update_antigravity_mcp_json(ag_path, python_executable=py_exe)
+        planned.append(
+            _PlannedWrite(
+                agent="antigravity",
+                target_path=ag_path,
+                new_bytes=updated.encode("utf-8"),
+            )
+        )
+
+    if "opencode" in agents:
+        oc_path = targets.opencode_config_path
+        updated = _update_opencode_json(oc_path, python_executable=py_exe)
+        planned.append(
+            _PlannedWrite(
+                agent="opencode",
+                target_path=oc_path,
+                new_bytes=updated.encode("utf-8"),
+            )
+        )
+
+    return planned
+
+
+def _unified_diff(target_path: Path, old_bytes: bytes | None, new_bytes: bytes) -> str:
+    old_text = (
+        old_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+        if old_bytes is not None
+        else []
+    )
+    new_text = new_bytes.decode("utf-8", errors="replace").splitlines(keepends=True)
+    diff = difflib.unified_diff(
+        old_text,
+        new_text,
+        fromfile=f"{target_path} (before)" if old_bytes is not None else f"{target_path} (new)",
+        tofile=f"{target_path} (after)",
+        n=3,
+    )
+    return "".join(diff)
+
+
+def _generate_sync_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return f"{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def list_backups() -> list[dict[str, Any]]:
+    """Return metadata for all available sync backups, newest first."""
+    backups_dir = get_backups_dir()
+    if not backups_dir.is_dir():
+        return []
+
+    results: list[dict[str, Any]] = []
+    for entry in backups_dir.iterdir():
+        if not entry.is_dir():
+            continue
+        manifest_path = entry / "manifest.json"
+        if not manifest_path.is_file():
+            continue
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        entries = data.get("entries") or []
+        results.append(
+            {
+                "sync_id": data.get("sync_id", entry.name),
+                "created_at": data.get("created_at"),
+                "profile": data.get("profile"),
+                "agents": data.get("agents", []),
+                "file_count": len(entries),
+                "backup_dir": str(entry),
+            }
+        )
+
+    results.sort(key=lambda item: (item.get("created_at") or "", item["sync_id"]), reverse=True)
+    return results
+
+
+def _agent_status(agent: str, targets: SyncTargets, profile: str) -> dict[str, Any]:
+    planned = _plan_writes(targets, profile=profile, agents=[agent])
+    any_installed = False
+    all_match = True
+    file_states: list[dict[str, Any]] = []
+
+    for write in planned:
+        exists = write.target_path.is_file()
+        if exists:
+            any_installed = True
+            current = write.target_path.read_bytes()
+            matches = current == write.new_bytes
+        else:
+            matches = False
+        if not matches:
+            all_match = False
+        file_states.append(
+            {
+                "path": str(write.target_path),
+                "exists": exists,
+                "status": "active" if matches else ("differs" if exists else "not_installed"),
+            }
+        )
+
+    if all_match and planned:
+        overall = "active"
+    elif not any_installed:
+        overall = "not_installed"
+    else:
+        overall = "differs"
+
+    info: dict[str, Any] = {
+        "status": overall,
+        "files": file_states,
+    }
+    if agent == "codex":
+        info["config_path"] = str(targets.codex_config_path)
+        info["hooks_dir"] = str(targets.codex_hooks_dir)
+    elif agent == "antigravity":
+        info["config_path"] = str(targets.antigravity_mcp_config_path)
+        info["token_guard_protected"] = True
+        info["manual_snippet"] = _build_antigravity_manual_snippet(targets)
+    elif agent == "opencode":
+        info["config_path"] = str(targets.opencode_config_path)
+    return info
+
+
+def get_sync_status(
+    targets: SyncTargets | Mapping[str, Any] | None = None,
+    profile: str = "standard",
+) -> dict[str, Any]:
+    """Inspect live sync status for codex, antigravity, and opencode without writing."""
+    resolved = _coerce_targets(targets)
+    norm_profile = _normalize_profile(profile)
+    agents_status: dict[str, Any] = {}
+    for agent in SUPPORTED_AGENTS:
+        agents_status[agent] = _agent_status(agent, resolved, norm_profile)
+
+    return {
+        "hub_home": str(get_hub_home()),
+        "profile": norm_profile,
+        "agents": agents_status,
+        "antigravity_template_path": str(resolved.antigravity_template_path),
+        "antigravity_manual_snippet": _build_antigravity_manual_snippet(resolved),
+        "backups": list_backups(),
+    }
+
+
+def preview_sync(
+    profile: str = "standard",
+    targets: SyncTargets | Mapping[str, Any] | None = None,
+    include_agents: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Generate unified diff previews for all target files without writing to disk."""
+    norm_profile = _normalize_profile(profile)
+    resolved = _coerce_targets(targets)
+    agents = _normalize_agents(include_agents)
+    planned = _plan_writes(resolved, profile=norm_profile, agents=agents)
+
+    files: list[dict[str, Any]] = []
+    for write in planned:
+        existed = write.target_path.is_file()
+        old_bytes = write.target_path.read_bytes() if existed else None
+        changed = old_bytes != write.new_bytes
+        diff_text = _unified_diff(write.target_path, old_bytes, write.new_bytes) if changed else ""
+        files.append(
+            {
+                "agent": write.agent,
+                "path": str(write.target_path),
+                "action": "unchanged" if not changed else ("update" if existed else "create"),
+                "changed": changed,
+                "diff": diff_text,
+            }
+        )
+
+    return {
+        "profile": norm_profile,
+        "agents": agents,
+        "has_changes": any(item["changed"] for item in files),
+        "files": files,
+        "antigravity_manual_snippet": (
+            _build_antigravity_manual_snippet(resolved) if "antigravity" in agents else None
+        ),
+    }
+
+
+def apply_sync(
+    profile: str = "standard",
+    targets: SyncTargets | Mapping[str, Any] | None = None,
+    include_agents: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Backup target files FIRST, then apply planned sync updates."""
+    norm_profile = _normalize_profile(profile)
+    resolved = _coerce_targets(targets)
+    agents = _normalize_agents(include_agents)
+    planned = _plan_writes(resolved, profile=norm_profile, agents=agents)
+
+    sync_id = _generate_sync_id()
+    backup_dir = get_backups_dir() / sync_id
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    # Phase 1: Write all .bak snapshots and manifest.json BEFORE any target write.
+    manifest_entries: list[dict[str, Any]] = []
+    for idx, write in enumerate(planned):
+        existed = write.target_path.is_file()
+        if existed:
+            old_bytes = write.target_path.read_bytes()
+            backup_relpath: str | None = f"{idx:03d}_{write.target_path.name}.bak"
+            (backup_dir / backup_relpath).write_bytes(old_bytes)
+            sha_before: str | None = _sha256_bytes(old_bytes)
+        else:
+            backup_relpath = None
+            sha_before = None
+
+        manifest_entries.append(
+            {
+                "agent": write.agent,
+                "target_path": str(write.target_path),
+                "existed": existed,
+                "backup_relpath": backup_relpath,
+                "sha256_before": sha_before,
+                "sha256_after": _sha256_bytes(write.new_bytes),
+            }
+        )
+
+    manifest = {
+        "sync_id": sync_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "profile": norm_profile,
+        "agents": agents,
+        "entries": manifest_entries,
+    }
+    (backup_dir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # Phase 2: Apply writes to target paths.
+    applied_files: list[str] = []
+    for write in planned:
+        write.target_path.parent.mkdir(parents=True, exist_ok=True)
+        write.target_path.write_bytes(write.new_bytes)
+        applied_files.append(str(write.target_path))
+
+    return {
+        "sync_id": sync_id,
+        "profile": norm_profile,
+        "agents": agents,
+        "backup_dir": str(backup_dir),
+        "applied_files": applied_files,
+        "antigravity_manual_snippet": (
+            _build_antigravity_manual_snippet(resolved) if "antigravity" in agents else None
+        ),
+    }
+
+
+def rollback_sync(sync_id: str | None = None) -> dict[str, Any]:
+    """Restore files byte-for-byte from the latest or specified sync backup."""
+    backups = list_backups()
+    if not backups:
+        raise FileNotFoundError("No sync backups found to roll back.")
+
+    if sync_id is None:
+        chosen = backups[0]
+    else:
+        matches = [b for b in backups if b["sync_id"] == sync_id]
+        if not matches:
+            raise FileNotFoundError(f"Backup sync_id not found: {sync_id!r}")
+        chosen = matches[0]
+
+    backup_dir = Path(chosen["backup_dir"])
+    manifest_path = backup_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    restored_files: list[str] = []
+    removed_files: list[str] = []
+    for entry in manifest.get("entries") or []:
+        target = Path(entry["target_path"])
+        if entry.get("existed"):
+            rel = entry.get("backup_relpath")
+            if not rel:
+                raise ValueError(f"Corrupt manifest entry missing backup_relpath: {entry}")
+            bak_path = backup_dir / rel
+            if not bak_path.is_file():
+                raise FileNotFoundError(f"Missing backup snapshot file: {bak_path}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(bak_path.read_bytes())
+            restored_files.append(str(target))
+        else:
+            if target.exists():
+                target.unlink()
+                removed_files.append(str(target))
+
+    return {
+        "sync_id": manifest.get("sync_id", chosen["sync_id"]),
+        "backup_dir": str(backup_dir),
+        "restored_files": restored_files,
+        "removed_files": removed_files,
+    }
+
+
+def preview_agents_md_diff(
+    agents_md_path: str | Path,
+    proposed_snippet: str | None = None,
+) -> str:
+    """Return a read-only unified diff preview for AGENTS.md without ever writing to it."""
+    path = Path(agents_md_path)
+    snippet = (proposed_snippet if proposed_snippet is not None else _DEFAULT_AGENTS_MD_SNIPPET).strip(
+        "\n"
+    )
+    old_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if snippet in old_text:
+        return "[UP TO DATE]"
+
+    new_text = old_text.replace("\r\n", "\n")
+    if new_text and not new_text.endswith("\n"):
+        new_text += "\n"
+    if new_text:
+        new_text += "\n"
+    new_text += snippet + "\n"
+
+    diff = difflib.unified_diff(
+        old_text.splitlines(keepends=True),
+        new_text.splitlines(keepends=True),
+        fromfile=str(path),
+        tofile=f"{path} (proposed)",
+        n=3,
+    )
+    return "".join(diff)

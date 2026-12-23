@@ -1,0 +1,324 @@
+"""Lazy skill index, keyword matcher, and bounded single-skill loader.
+
+Never loads full SKILL.md bodies when listing or matching skills.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from pathlib import Path
+from typing import Any, Iterable
+
+from agent_hub.config import normalize_path
+
+SKILLS_DIRS_ENV = "AGENT_HUB_SKILLS_DIRS"
+DEFAULT_SKILL_ROOTS: tuple[Path, ...] = (
+    Path(r"C:\Users\Mali\Documents\agent-skills\skills"),
+    Path("~/.agents/skills"),
+    Path("~/.gemini/config/skills"),
+)
+
+_FRONTMATTER_SCAN_MAX_LINES = 60
+_DEFAULT_BODY_MAX_LINES = 120
+
+
+def _resolve_skill_roots(extra_dirs: Iterable[str | Path] | None = None) -> list[Path]:
+    """Build ordered, deduplicated list of existing skill root directories."""
+    candidates: list[Path] = []
+
+    env_raw = os.environ.get(SKILLS_DIRS_ENV, "")
+    if env_raw.strip():
+        for part in env_raw.split(";"):
+            cleaned = part.strip()
+            if cleaned:
+                candidates.append(Path(cleaned).expanduser())
+
+    if extra_dirs:
+        for item in extra_dirs:
+            if item is None:
+                continue
+            cleaned = str(item).strip()
+            if cleaned:
+                candidates.append(Path(cleaned).expanduser())
+
+    candidates.extend(p.expanduser() for p in DEFAULT_SKILL_ROOTS)
+
+    seen: set[str] = set()
+    resolved: list[Path] = []
+    for path in candidates:
+        try:
+            real = path.resolve()
+        except OSError:
+            continue
+        if not real.is_dir():
+            continue
+        key = normalize_path(real)
+        if key in seen:
+            continue
+        seen.add(key)
+        resolved.append(real)
+    return resolved
+
+
+def _strip_quotes(value: str) -> str:
+    val = value.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+        return val[1:-1].strip()
+    return val
+
+
+def _parse_skill_header(skill_md: Path) -> tuple[str, str]:
+    """Read only the header/frontmatter of SKILL.md to extract (name, description)."""
+    fallback_name = skill_md.parent.name
+    name = ""
+    description = ""
+
+    head_lines: list[str] = []
+    try:
+        with skill_md.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= _FRONTMATTER_SCAN_MAX_LINES:
+                    break
+                head_lines.append(line.rstrip("\r\n"))
+    except OSError:
+        return fallback_name, ""
+
+    if not head_lines:
+        return fallback_name, ""
+
+    body_start = 0
+    if head_lines[0].strip() == "---":
+        end_idx = None
+        for idx in range(1, len(head_lines)):
+            if head_lines[idx].strip() == "---":
+                end_idx = idx
+                break
+        if end_idx is not None:
+            fm_lines = head_lines[1:end_idx]
+            body_start = end_idx + 1
+            i = 0
+            while i < len(fm_lines):
+                line = fm_lines[i]
+                stripped = line.strip()
+                if ":" in stripped and not line.startswith((" ", "\t")):
+                    key, raw_val = stripped.split(":", 1)
+                    key = key.strip().lower()
+                    val = raw_val.strip()
+                    if key == "name" and val:
+                        name = _strip_quotes(val)
+                    elif key == "description":
+                        if val in {">", "|", ">-", "|-", ">+", "|+"}:
+                            collected: list[str] = []
+                            j = i + 1
+                            while j < len(fm_lines) and (
+                                fm_lines[j].startswith((" ", "\t")) or not fm_lines[j].strip()
+                            ):
+                                piece = fm_lines[j].strip()
+                                if piece:
+                                    collected.append(piece)
+                                j += 1
+                            description = " ".join(collected)
+                            i = j - 1
+                        else:
+                            description = _strip_quotes(val)
+                i += 1
+
+    if not description:
+        for line in head_lines[body_start:]:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                description = stripped.lstrip("#").strip()
+                if description:
+                    break
+            else:
+                description = stripped
+                break
+
+    if not name:
+        name = fallback_name
+
+    return name, description
+
+
+def _iter_skill_files(root: Path) -> list[Path]:
+    """Find SKILL.md files under a root directory (direct or nested)."""
+    found: list[Path] = []
+    try:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames if not d.startswith(".") and d != "node_modules"
+            )
+            if "SKILL.md" in filenames:
+                found.append(Path(dirpath) / "SKILL.md")
+    except OSError:
+        return []
+    return found
+
+
+def list_skills_index(extra_dirs: Iterable[str | Path] | None = None) -> list[dict[str, str]]:
+    """Return lazy index entries (`name`, `description`, `path`) for all discoverable skills.
+
+    Reads only YAML frontmatter / first line of each SKILL.md.
+    """
+    roots = _resolve_skill_roots(extra_dirs)
+    seen_names: set[str] = set()
+    entries: list[dict[str, str]] = []
+
+    for root in roots:
+        for skill_md in _iter_skill_files(root):
+            name, description = _parse_skill_header(skill_md)
+            key = name.strip().lower()
+            if not key or key in seen_names:
+                continue
+            seen_names.add(key)
+            entries.append(
+                {
+                    "name": name,
+                    "description": description,
+                    "path": str(skill_md.resolve()),
+                }
+            )
+
+    entries.sort(key=lambda item: item["name"].lower())
+    return entries
+
+
+def _tokenize(text: str) -> list[str]:
+    return [tok for tok in re.split(r"[^a-z0-9]+", text.lower()) if len(tok) >= 2]
+
+
+def match_skills(
+    query: str,
+    limit: int = 3,
+    extra_dirs: Iterable[str | Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Match skills by keyword overlap against `name` and `description`."""
+    cleaned = (query or "").strip().lower()
+    if not cleaned or limit <= 0:
+        return []
+
+    tokens = _tokenize(cleaned)
+    if not tokens:
+        tokens = [cleaned]
+
+    index = list_skills_index(extra_dirs)
+    scored: list[tuple[int, dict[str, str]]] = []
+
+    for entry in index:
+        name_l = entry["name"].lower()
+        desc_l = entry["description"].lower()
+        name_tokens = set(_tokenize(name_l))
+        desc_tokens = set(_tokenize(desc_l))
+
+        score = 0
+        if cleaned == name_l:
+            score += 20
+        elif cleaned in name_l:
+            score += 10
+        elif cleaned in desc_l:
+            score += 5
+
+        for tok in tokens:
+            if tok in name_tokens:
+                score += 6
+            elif tok in name_l:
+                score += 4
+            if tok in desc_tokens:
+                score += 3
+            elif tok in desc_l:
+                score += 1
+
+        if score > 0:
+            scored.append((score, entry))
+
+    scored.sort(key=lambda pair: (-pair[0], pair[1]["name"].lower()))
+    results: list[dict[str, Any]] = []
+    for score, entry in scored[:limit]:
+        results.append(
+            {
+                "name": entry["name"],
+                "description": entry["description"],
+                "path": entry["path"],
+                "score": score,
+            }
+        )
+    return results
+
+
+def load_skill_body(
+    name: str,
+    max_lines: int = _DEFAULT_BODY_MAX_LINES,
+    extra_dirs: Iterable[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Lazily load the body of a single requested skill, capped at `max_lines`."""
+    target = (name or "").strip().lower()
+    cap = max(1, int(max_lines))
+
+    if not target:
+        return {
+            "found": False,
+            "name": name,
+            "description": "",
+            "path": None,
+            "body": "",
+            "total_lines": 0,
+            "returned_lines": 0,
+            "truncated": False,
+            "error": "Empty skill name.",
+        }
+
+    matched_entry: dict[str, str] | None = None
+    for entry in list_skills_index(extra_dirs):
+        if entry["name"].lower() == target or Path(entry["path"]).parent.name.lower() == target:
+            matched_entry = entry
+            break
+
+    if matched_entry is None:
+        return {
+            "found": False,
+            "name": name,
+            "description": "",
+            "path": None,
+            "body": "",
+            "total_lines": 0,
+            "returned_lines": 0,
+            "truncated": False,
+            "error": f"Skill not found: {name}",
+        }
+
+    skill_path = Path(matched_entry["path"])
+    try:
+        lines = skill_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return {
+            "found": False,
+            "name": matched_entry["name"],
+            "description": matched_entry["description"],
+            "path": str(skill_path),
+            "body": "",
+            "total_lines": 0,
+            "returned_lines": 0,
+            "truncated": False,
+            "error": f"Failed to read skill file: {exc}",
+        }
+
+    total_lines = len(lines)
+    truncated = total_lines > cap
+    sliced = lines[:cap]
+    body = "\n".join(sliced)
+    if truncated:
+        body += f"\n...[truncated: showing {cap}/{total_lines} lines]"
+
+    return {
+        "found": True,
+        "name": matched_entry["name"],
+        "description": matched_entry["description"],
+        "path": str(skill_path),
+        "body": body,
+        "total_lines": total_lines,
+        "returned_lines": len(sliced),
+        "truncated": truncated,
+    }

@@ -1,4 +1,4 @@
-"""Partispanya (agent-hub) CLI: `hub init`, `hub stats`, `hub doctor`."""
+"""Partispanya (agent-hub) CLI: `hub init`, `hub stats`, `hub doctor`, `hub train`, `hub route`, `hub sync`, `hub ui`."""
 
 from __future__ import annotations
 
@@ -19,8 +19,16 @@ from agent_hub.config import (
     get_telemetry_log_path,
     load_project_config,
 )
+from agent_hub.decision_router import classify_task
 from agent_hub.project_graph import init_project
+from agent_hub.sync_manager import (
+    apply_sync,
+    get_sync_status,
+    preview_sync,
+    rollback_sync,
+)
 from agent_hub.telemetry import summarize_telemetry
+from agent_hub.trainer import train_decision_model
 
 
 def _repo_adapters_dir() -> Path:
@@ -155,14 +163,79 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  {fname:28s}: {status}")
 
     print(f"\nAntigravity hook template: {ag_template} ({'OK' if ag_template.is_file() else 'MISSING'})")
-    print("Note: Global ~/.codex, ~/.gemini, and AGENTS.md are never modified unless --install is explicitly passed.")
+    print("Note: Global ~/.codex, ~/.gemini, and AGENTS.md are never modified unless explicitly requested.")
+    return 0
+
+
+def _cmd_train(args: argparse.Namespace) -> int:
+    metrics = train_decision_model(
+        sessions_dir=args.sessions_dir,
+        telemetry_path=args.telemetry,
+    )
+    if args.json:
+        print(json.dumps(metrics, indent=2, ensure_ascii=False))
+        return 0
+
+    print("Decision Model Trained")
+    print("-" * 40)
+    print(f"  Samples total   : {metrics.get('samples_total', 0)} (seeds={metrics.get('from_seeds', 0)}, sessions={metrics.get('from_sessions', 0)}, telemetry={metrics.get('from_telemetry', 0)})")
+    print(f"  CV accuracy     : {float(metrics.get('accuracy', 0.0)) * 100:.1f}%")
+    print(f"  Avg latency     : {metrics.get('avg_latency_ms', 0.0):.3f} ms")
+    print(f"  Model path      : {metrics.get('model_path', '')}")
+    return 0
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    decision = classify_task(
+        prompt=args.prompt,
+        file_count=args.file_count,
+    )
+    if args.json:
+        print(json.dumps(decision, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Task Type       : {decision['task_type']} ({decision['model_source']})")
+    print(f"Recommended Tier: {decision['recommended_tier']} -> {decision['recommended_models']}")
+    if decision.get("blocked_models"):
+        print(f"Blocked Models  : {decision['blocked_models']}")
+    print(f"Delegation      : {decision['delegation_score']}% (delegate={decision['should_delegate']})")
+    print(f"Complexity      : {decision['complexity_score']}% | Latency: {decision['latency_ms']:.3f} ms")
+    print(f"Probabilities   : {decision['probabilities']}")
+    return 0
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    include_agents = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else None
+
+    if args.rollback is not None:
+        sync_id = args.rollback if args.rollback != "__LATEST__" else None
+        result = rollback_sync(sync_id=sync_id)
+    elif args.apply:
+        result = apply_sync(profile=args.profile, include_agents=include_agents)
+    elif args.preview:
+        result = preview_sync(profile=args.profile, include_agents=include_agents)
+    else:
+        result = get_sync_status(profile=args.profile)
+
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    print(json.dumps(result, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_ui(args: argparse.Namespace) -> int:
+    from agent_hub.ui_server import start_ui_server
+
+    start_ui_server(host=args.host, port=args.port, open_browser=args.open)
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hub",
-        description="Partispanya (agent-hub) CLI — token-bleed control, project scaffolding, and diagnostics.",
+        description="Partispanya (agent-hub) CLI — token-bleed control, decision router, sync, and UI.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -186,6 +259,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--install", action="store_true", help="Explicitly copy Codex hook templates into ~/.codex/hooks/.")
     p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON.")
     p_doc.set_defaults(func=_cmd_doctor)
+
+    p_train = sub.add_parser("train", help="Train local decision model from sessions, telemetry, and seed corpus.")
+    p_train.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
+    p_train.add_argument("--telemetry", default=None, help="Optional telemetry.jsonl path.")
+    p_train.add_argument("--json", action="store_true", help="Output training metrics as JSON.")
+    p_train.set_defaults(func=_cmd_train)
+
+    p_route = sub.add_parser("route", help="Simulate local <30ms task classification and model routing.")
+    p_route.add_argument("prompt", help="Task prompt to classify.")
+    p_route.add_argument("--file-count", type=int, default=0, help="Optional target file count hint.")
+    p_route.add_argument("--json", action="store_true", help="Output routing decision as JSON.")
+    p_route.set_defaults(func=_cmd_route)
+
+    p_sync = sub.add_parser("sync", help="Safely preview, apply (with .bak backups), or rollback agent configs.")
+    sync_mode = p_sync.add_mutually_exclusive_group()
+    sync_mode.add_argument("--status", action="store_true", help="Show live sync health (default, read-only).")
+    sync_mode.add_argument("--preview", action="store_true", help="Show unified diffs without modifying files.")
+    sync_mode.add_argument("--apply", action="store_true", help="Create .bak snapshot and apply agent configs.")
+    sync_mode.add_argument(
+        "--rollback",
+        nargs="?",
+        const="__LATEST__",
+        default=None,
+        help="Restore latest or specified sync_id backup byte-for-byte.",
+    )
+    p_sync.add_argument("--profile", choices=["standard", "optimized"], default="standard", help="Config profile.")
+    p_sync.add_argument("--agents", default=None, help="Comma-separated agent list (codex,antigravity,opencode).")
+    p_sync.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_sync.set_defaults(func=_cmd_sync)
+
+    p_ui = sub.add_parser("ui", help="Start the local lightweight Agent Hub dashboard server.")
+    p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
+    p_ui.add_argument("--open", action="store_true", help="Open browser automatically.")
+    p_ui.set_defaults(func=_cmd_ui)
 
     return parser
 

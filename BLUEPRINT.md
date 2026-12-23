@@ -1,126 +1,86 @@
-# Partispanya (`agent-hub`) — Mimari ve Uygulama Blueprint'i
+# Partispanya (`agent-hub`) — Tam Kapsamlı Sistem Mimari ve Uygulama Dokümanı
 
-> **Hedef:** Codex, Antigravity ve Qwen/OpenCode ajanlarının önüne geçen; kaba token kanamalarını deterministik olarak kesen, proje/görev yapısını standartlaştıran ve prompt cache bütünlüğünü bozmayan **tekil yerel MCP Sunucusu + CLI + Hook Köprüsü**.
-
----
-
-## 1. Kapsam ve Kesin Sınırlar (Anti-Goals)
-
-**Yapılacaklar (MVP Çekirdeği):**
-1. **Sabit 5 Araçlı MCP Sunucusu:** `hub_read`, `hub_exec`, `hub_search`, `hub_project`, `hub_raw`.
-2. **Proje Ölçeği & Otomatik Vites (`hub init`):** Proje büyüklüğüne göre (`small` / `medium` / `large`) okuma ve çıktı tavanlarını otomatik ayarlayan `.agent-hub/` iskeleti.
-3. **Path-Normalized Read/Diff Cache:** Aynı oturumda değişmeyen dosyaya ~15 token referans, değişen dosyaya yalnızca unified `diff` dönen katman.
-4. **Deterministik Çıktı Kırpıcı + `rtk` Köprüsü:** Terminal, test, `git` ve `rg` çıktılarını sıkıştıran, ham veriyi diskte `ref_id` ile saklayan katman.
-5. **Graphify Entegrasyonu:** Körlemesine kod taraması yerine yerel `graphify` (`graph.json` / `GRAPH_REPORT.md`) sorgusuyla yapısal bağlam getiren köprü.
-6. **Hook & Config Onarıcı (`hub doctor`):** Codex ve Antigravity hook şemalarını düzelten, gerçek `hooks.jsonl` logu üreten ve ileride eğitilecek **Decision Model** için `telemetry.jsonl` biriktiren adaptörler.
-
-**Kesin Yasaklar (Over-Engineering Koruması):**
-- **Sohbet geçmişine (history) müdahale YASAK:** API prompt cache indirimini (%90) bozmamak için sistem prompt'u, araç şemaları ve geçmiş turlar değiştirilmez; yalnızca **yeni araç çıktıları** içeri girmeden budanır.
-- **Faz 1'de ML/ONNX model (`ctxprune`, `headroom`, custom classifier) kurulumu YASAK:** Önce deterministik kurallar + telemetri kaydı kurulacak; ML sınıflandırıcı yalnızca biriken `telemetry.jsonl` verisiyle Faz 2'de eğitilecek.
-- **Web/Electron arayüzü YASAK:** Görünürlük yalnızca `hub stats` ve `hub doctor` CLI komutlarıyla sağlanacak.
-- **Erken adım sayısında (örn. 25. adım) zorunlu oturum kesme YASAK:** Yeni oturum uyarısı yalnızca **cache TTL dolduğunda** (son işlemden >45 dk geçtiğinde) verilecek.
+> **Vizyon:** Codex, Antigravity ve Qwen/OpenCode gibi tüm kodlama ajanlarını **tek bir çatı altında** toplayan; gereksiz token kanamalarını kesen, görevleri doğru boyuttaki modele/alt ajana yönlendiren, her projede mimari/görev düzenini otomatik kuran ve görsel bir kontrol panelinden yönetilen **uçtan uca yerel sistem**.
 
 ---
 
-## 2. Zorunlu Açık Kaynak Referans Kuralı (Sıfırdan Uydurma Yasağı)
+## 0. Mevcut Durum ve Çalışma Prensibi (Yarım Bırakma Yasağı)
 
-Geliştirmeye başlamadan önce kök dizinde `.gitignore` içine `_references/` eklenmeli ve aşağıdaki repolar `_references/` altına `--depth 1` ile çekilerek ilgili mekanizmalar **birebir incelenip uyarlanmalıdır** (sıfırdan rastgele regex/mimari uydurmak yasaktır):
-
-| Referans Repo (Tam URL) | Alınacak / Sarmalanacak Tam Mekanizma |
-| :--- | :--- |
-| `https://github.com/rtk-ai/rtk` | Sistemde `rtk` binary varsa `hub_exec` komutları doğrudan `rtk` üzerinden geçirilir. Yoksa `rtk`'nın `git diff/status`, test runner ve build log gruplama/ANSI temizleme kuralları port edilir; `bypass` kaçış bayrağı korunur. |
-| `https://github.com/ooples/token-optimizer-mcp` | SQLite/bellek tabanlı oturum önbelleği, dosya değişikliklerinde tam metin yerine `diff` dönme mantığı ve ~150 token'lık mikro proje özeti yapısı birebir temel alınır. |
-| `https://github.com/ojuschugh1/sqz` | Değişmeyen dosya okumalarında gövde yerine kısa referans etiketi (`[CACHE_HIT §ref:<hash>§ — unchanged since step <n>]`) dönme kontratı alınır. |
-| `https://github.com/Graphify-Labs/graphify` (`graphifyy`) | Sıfırdan AST parser yazılmaz. `graphify` CLI (`graphify-out/graph.json` ve `GRAPH_REPORT.md`) doğrudan çağrılır ve `hub_project(action="arch" \| "query")` içinden sunulur. |
-| `https://github.com/CefBoud/dynamiccontextloading` | MCP şema şişkinliğini önlemek için dışarıya yalnızca sabit 5 çekirdek araç açılır; alt aksiyonlar parametreyle yönlendirilir. |
+- **Şu an repoda ne var:** Faz 1 veri gümrüğü çekirdeği (`src/agent_hub/` altındaki temel 5 MCP aracı, path-normalized read/diff cache, çıktı kırpıcı, `raw_store` ve `adapters/` şablonları) zaten yazıldı ve ilk testleri geçti. **Çalışan çekirdeği silip baştan yazma; doğrudan üstüne inşa et.**
+- **Teslim Kriteri:** Sadece bir alt modül yazıp durmak yok. Aşağıdaki **5 katmanın tamamı** (Veri Gümrüğü + Eğitilebilir Karar/Yönlendirme Motoru + Proje/Graphify/Skill Hafızası + Güvenli Canlı Kurulum/Sync + Görsel Kontrol Paneli) çalışır halde birleşmeden ve uçtan uca gerçek testlerle doğrulanmadan sistem bitmiş sayılmaz.
+- **Paralel Çalışma:** Birbirinden bağımsız katmanları paralel sub-agent'lara bölerek geliştir; dosya çakışmasını önlemek için her alt ajana net modül sorumluluğu ver.
 
 ---
 
-## 3. Teknik Yığın ve Dizin Mimarisi
+## 1. Açık Kaynak ve Dış Sistemlerden Alınacaklar (Tekerleği Yeniden İcat Etme)
 
-- **Dil & Çalışma Zamanı:** Python 3.11+ (`uv` veya `pip`, resmi `mcp` SDK / FastMCP, standart kütüphane `sqlite3`, `hashlib`, `difflib`, `pathlib`). Hook adaptörleri `<20ms` açılış süresi için sıfır bağımlılıklı (`codex-pre-cmd.mjs` saf Node ESM, `token_guard.py` saf Python stdlib) kalır.
+`_references/` klasöründeki (ve gerektiğinde eklenecek) açık kaynak projelerin çalışan mantığını kullanmak zorunludur; sıfırdan zayıf kopyalar uydurma:
 
-```text
-Partispanya/
-├── pyproject.toml
-├── BLUEPRINT.md
-├── _references/                 # git-ignored; klonlanan açık kaynak referanslar
-├── src/agent_hub/
-│   ├── server.py                # Sabit 5 araçlı MCP stdio sunucusu
-│   ├── cli.py                   # `hub init`, `hub stats`, `hub doctor` komutları
-│   ├── config.py                # Proje ölçeği algılama ve otomatik vites limitleri
-│   ├── cache_read.py            # Windows path normalizasyonu + SHA-256 hash/diff cache
-│   ├── exec_filter.py           # `rtk` köprüsü + deterministik satır/byte kırpma + binary guard
-│   ├── project_graph.py         # `.agent-hub/` yönetimi + Graphify sorgu sarmalayıcısı + TTL kontrolü
-│   ├── raw_store.py             # Kırpılan ham çıktıların diskteki geçici deposu (`hub_raw`)
-│   └── telemetry.py             # `hooks.jsonl` ve Decision Model eğitim verisi (`telemetry.jsonl`)
-├── adapters/
-│   ├── codex/                   # `codex-pre-cmd.mjs` ve `guard-rules.mjs` şablonları
-│   └── antigravity/             # Protojson `overwrite` destekli `token_guard.py` şablonu
-└── tests/
-    └── test_e2e.py              # Gerçek stdio MCP ve hook stdin/stdout entegrasyon testleri
-```
+- **Çıktı Sıkıştırma (`rtk-ai/rtk`):** Küçük çıktılara dokunma; dev `git`, test, build ve `rg` çıktılarını sıkıştır. Ajan eksik detay ararsa ham veriye (`hub_raw` / bypass) ulaşabilsin, kör kalmasın.
+- **Tekrar Okuma & Diff (`ooples/token-optimizer-mcp` & `ojuschugh1/sqz`):** Windows yol farklarını (`\` vs `/`) tekilleştir. Değişmeyen dosyayı tekrar yükleme (~15 token referans dön); değişen dosyada tüm metin yerine sadece `diff` ver.
+- **Kod Bağlantı Haritası (`Graphify-Labs/graphify`):** Sıfırdan AST parser yazma; yerel `graphify` (`graph.json` ve `GRAPH_REPORT.md`) çıktısını bağla ki ajanlar sebep-sonuç ve bağımlılık bulmak için tüm projeyi baştan okumasın.
+- **Gizli Menü / Lazy Loading (`CefBoud/dynamiccontextloading`):** Ajana baştan onlarca araç ve skill şeması yükleyip daha ilk mesajda 30K–50K token yakma. Çekirdek menüyü dar ve sabit tut; detay araçları ve yerel skill'leri (`C:\Users\Mali\Documents\agent-skills\skills` vb.) yalnızca görev gerektirdiğinde çağır.
+- **Gürültü Budama & Karar Sınıflandırma (`riceharvest/ctxprune` & `RouteLLM` mantığı):** Deterministik kuralların yetmediği dev yapılandırılmamış çıktılarda ve model/görev yönlendirmesinde hafif yerel sınıflandırma/budama mantığını kullan.
 
 ---
 
-## 4. Çekirdek Mekanik Kontratlar
+## 2. Tamamlanacak Sistem Katmanları (Nasıl Çalışmalı?)
 
-### 4.0 Sabit 5 MCP Araç İmzası (`server.py`)
-- `hub_read(path: str, start_line: int | None = None, end_line: int | None = None, session_id: str = "default", force_full: bool = False)`
-- `hub_exec(command: str, cwd: str | None = None, bypass_filter: bool = False)`
-- `hub_search(pattern: str, path: str = ".", max_matches: int = 60)`
-- `hub_project(action: Literal["status", "arch", "query", "tasks"], query: str | None = None, task_update: str | None = None)`
-- `hub_raw(ref_id: str, start_line: int = 1, end_line: int = 120)`
+### Katman A — Eğitilebilir Karar Modeli (Decision Model) ve Model/Sub-Agent Yönlendirici
+Kullanıcının en büyük 3 operasyonel sorununu (*"ben demedim diye ana model işe kendi dalıyor"*, *"basit araştırmaya bile en pahalı modeli verip token yakıyor"*, *"sistem tutarsız davranıyor"*) çözen yerel karar katmanı:
+1. **Nasıl Çalışacak:** Görev metnine, hedef dosya/klasör kapsamına ve geçmiş metriklere bakıp **milisaniyeler içinde yüzdelik olasılık (`0–100%`)** üreten yerel bir karar motoru kur:
+   - **Alt Ajan (Delegasyon) Skoru:** Görev çok adımlı veya geniş tarama gerektiriyorsa (`%75+`), kullanıcı prompt'ta açıkça "sub-agent kullan" yazmayı unutsa bile ana modelin tek başına dalmasını engelleyip otomatik temiz zarflı (stateless handoff) alt görev planına yönlendir.
+   - **Model Seviyesi (Tier) Kilidi:** Görev tipine göre model tavanını kilitle:
+     - *Operasyonel / Angarya* (sunucu başlatma, log bakma, meta restore, dosya arama, handoff özeti yazma) -> Ağır/pahalı modelleri (`sol`, `terra`, `astra` vb.) **kesin engelle**; shell, yerel LLM veya en hafif `flash`/`luna` katmanına zorla.
+     - *Standart Geliştirme* -> Orta seviye kodlama modeli.
+     - *Kritik Mimari / Karmaşık Hata* -> Yalnızca yüksek zorluk yüzdesinde veya açık kullanıcı onayında büyük modele izin ver.
+2. **Eğitilebilir Yapı (`hub train`):**
+   - İlk günden çalışması için hafif özellik tabanlı / hazır yerel sınıflandırıcıyla başla (soğuk başlangıçta çökmesin).
+   - Yanına **gerçek eğitim hattı (`hub train`)** kur: Makinedeki geçmiş oturum kayıtlarını (`~/.codex/sessions`, `telemetry.jsonl` vb. gerçek tüketim izlerini) okuyup görev-model-token verisi çıkarsın ve kullanıcının kendi çalışma huyuna göre bu küçük karar modelini yerelde dakikalar içinde eğitebilsin / güncelleyebilsin.
+3. **Dikkat Edilecekler:** Karar motoru **sıfır API token'ı** harcamalı ve `<30ms` altında yerelde çalışmalı; hangi modeli seçeceğine karar vermek için gidip buluttaki büyük LLM'e soru sorma.
 
-### 4.1 Otomatik Proje Vitesi (`.agent-hub/manifest.json`)
-`hub init` kaynak dosya sayısına ve proje işaretçilerine (`.csproj`/`Assets`/`ProjectSettings` -> oyun/büyük motor) bakarak profili seçer:
-- **`small`** (<50 kaynak dosya): `hub_read` tavanı `120` satır | `hub_exec` & `hub_search` tavanı `4.000` kr.
-- **`medium`** (50–500 dosya): `hub_read` tavanı `180` satır | `hub_exec` & `hub_search` tavanı `8.000` kr.
-- **`large`** (>500 dosya veya Oyun projesi): `hub_read` tavanı `260` satır | `hub_exec` & `hub_search` tavanı `14.000` kr.
-- **Emniyet Sübabı:** Tavanı aşan her çıktı kırpılır, tam metin `~/.agent-hub/raw/<ref_id>.txt` altına yazılır ve çıktının sonuna `[TRUNCATED: <shown>/<total> lines. Need exact missing lines? Call hub_raw(ref_id="<ref_id>", start_line=..., end_line=...)]` eklenir.
+### Katman B — Esnek Proje Vitesi ve Sıfır Tekrarlı Proje/Görev Hafızası
+Kullanıcının *"her projede mimariyi, görev takibini ve belgelerin nereye konacağını baştan anlatmak zorunda kalıyorum"* ve *"katı limit yüzünden zırt pırt yeni sohbete geç diyor"* sorunlarının çözümü:
+1. **Otomatik Proje Vitesi:** Küçük bir Python betiğinde kemeri sıkı tutarken, büyük bir oyun/motor projesinde (örn. Unity/C# projeleri) okuma ve çıktı limitlerini otomatik genişlet. Ajanı kör edip aynı hatada 5 tur döndürme; sadece kaba patlamaları (100K görsel/binary dump, 60KB `rg`, tam dosya okuma tekrarı) kes.
+2. **Standart `.agent-hub/` İskeleti:** Bağlanan her projede mimari özet (`arch.md` — `Graphify` ile beslenen), aktif görev/adım takibi (`tasks.md`), kararlar ve doküman klasörü (`docs/`) tek standart yerde dursun. Ajan her projede nereye bakacağını ve belgeyi nereye kaydedeceğini sormadan bilsin.
+3. **Kural Diyeti & Akıllı Oturum Sürekliliği (TTL Koruması):**
+   - 40–50KB'lık dev `CLAUDE.md` gibi dosyaları her alt ajana tekrar tekrar okutma; detayları `.agent-hub/docs/` altına arşivleyip kökte <80 satırlık sabit indeks bırak.
+   - Sabit adım sayısında (örn. 25. adımda) zorla "yeni sohbete geç" diyerek kullanıcıyı bölme ve 900K token'lık handoff vergisi çıkarma! İçeri çöp girmediği için tek sohbet zaten çok daha uzun dayanacak; yeni oturumu **yalnızca önbellek süresi (cache TTL, örn. >45–60 dk beklemiş oturum)** dolmuşsa öner ki bayat oturumu `resume` edip her adımda 100K+ `cache write` cezası yazmasın.
 
-### 4.2 Path-Normalized Read & Diff (`hub_read`)
-- Windows yol farklarını (`core\multitask.py` vs `core/multitask.py`) tekilleştirmek için her yol `os.path.normcase(os.path.realpath(path))` ile kanonikleştirilir.
-- Aynı `session_id` içinde dosya SHA-256 özeti değişmediyse içerik basılmaz, ~15 token referans döner (`force_full=True` verilmedikçe). Dosya değiştiyse önceki okunan kopyaya göre sadece unified `diff` döner.
-- Binary/görsel uzantılar (`.png`, `.jpg`, `.ogg`, `.mp4`, `.ts`, `.dll`, `.pdf`) metin olarak okunamaz; boyut + metadata özeti döner.
+### Katman C — Güvenli Canlı Bağlantı ve Tek Merkezden Senkronizasyon (`hub sync`)
+Sistemin "garajda yatan kod" olarak kalmaması için tüm ajanlara bağlayan kurulum/yönetim katmanı:
+1. **Nasıl Çalışacak:** Codex (`~/.codex/config.toml` ve `hooks`), Antigravity (`~/.gemini/config/mcp_config.json` ve `hooks.json`) ve Qwen/OpenCode ayarlarını tek merkezden bağlayan, durumunu kontrol eden ve istendiğinde tek komutla/tuşla eski haline döndüren (`backup` + `apply` + `rollback`) güvenli senkronizasyon motoru kur.
+2. **Config Hijyeni:** Codex tarafında 1. adımda 180K+ token yükleyen gereksiz açık pluginleri (kodlama dışı `pdf`, `spreadsheets`, `presentations` vb.) ve varsayılan ağır model seçimini temizleyen "Optimize Kodlama Profili" sun.
+3. **Dikkat Edilecekler:**
+   - **Asla yedek (`.bak`) almadan** kullanıcının global config dosyalarının üstüne yazma.
+   - Mevcut `AGENTS.md` dosyalarında değişiklik gerekiyorsa otomatik ezme; önce kullanıcıya diff/özet gösterip onaylı uygulama akışı sun.
+   - Antigravity `hooks/token_guard.py` sistem korumalıysa zorla bypass etmeye çalışma; arayüzden/CLI'dan tek tıkla kopyalanacak hazır çıktıyı ve canlı doğrulama testini ver.
 
-### 4.3 Standart Proje & Görev İskeleti (`hub init` & `hub_project`)
-Her projede mimariyi, görev takibini ve belge yerini tekrar anlatma sorununu bitirmek için `hub init`:
-1. `.agent-hub/` altında `manifest.json`, `arch.md`, `tasks.md` ve `docs/` klasörünü oluşturur.
-2. Kök dizinde `>200` satırlık şişkin `CLAUDE.md` gibi dosyalar varsa (kullanıcı onayıyla / `--archive-bloat` bayrağıyla) `.agent-hub/docs/legacy-instructions.md` altına taşır ve yerine **<80 satırlık sabit indeks şablonu** üretir *(Not: Mevcut `AGENTS.md` dosyalarına kullanıcıdan açık onay alınmadan dokunulmaz)*.
-3. **Cache TTL Koruması:** Son komuttan bu yana `>45 dakika` geçmişse `hub_project(action="status")` ajana `"CACHE_TTL_EXPIRED: Resume yerine .agent-hub/tasks.md üzerinden temiz oturum öner"` sinyali döner.
-
-### 4.4 Hook Adaptörleri (`adapters/`) — Audit Bulgularının Mekanik Çözümü
-1. **Codex (`codex-pre-cmd.mjs` + `guard-rules.mjs`):**
-   - Mevcut yerel dosyaları (`C:\Users\Mali\.codex\hooks\codex-pre-cmd.mjs` ve `C:\Users\Mali\.codex\hooks\guard-rules.mjs`) salt-okunur inceleyip kurallarını koruyarak `adapters/codex/` altında genişletir.
-   - Her çağrıyı (`allow` ve `deny` dahil) `~/.agent-hub/logs/hooks.jsonl` dosyasına yazar (`0 kayıt` sorunu çözülür).
-   - `extractCommand` hem `tool_input.command`/`cmd` hem de `unified_exec` interaktif `write_stdin` (`chars`) alanını okur.
-   - Yeni engeller: (a) Satır sınırı (`Select-Object -First` / `-TotalCount` / `-Tail`) olmayan tekil `Get-Content`/`cat`/`type` (>16KB dosyalarda), (b) `-m` veya `Select-Object -First` sınırı olmayan ham `rg`, (c) `curl`/`Invoke-WebRequest` ile medya/stream (`.ts`, `.mp4`, `.ogg`, `.png`) çıktısını doğrudan stdout'a basmak.
-2. **Antigravity (`token_guard.py` şablonu):**
-   - Resmi şema referansı: `C:\Users\Mali\.gemini\antigravity\builtin\skills\agy-customizations\docs\hooks.md` *(Not: `C:\Users\Mali\.gemini\config\hooks\token_guard.py` sistem koruması nedeniyle ajan okumasına kapalıdır; okumayı denemeden doğrudan resmi kontrata göre `adapters/antigravity/token_guard.py` içinde üret)*.
-   - Antigravity'nin katı **protojson camelCase** şemasına uyar: `stdin`'den `toolCall.name` ve `toolCall.args` (`CommandLine`, `Path`, `StartLine`, `EndLine`) okur.
-   - `stdout`'a yabancı key basmaz (`fail-open` hatasını önler). Satır aralığı verilmeyen büyük `read_file` çağrılarında `deny` verip retry yakmak yerine `{"decision": "allow", "overwrite": {"StartLine": 1, "EndLine": <vites_tavanı>}}` döner.
-
-### 4.5 Gelecekteki Decision Model İçin Veri Kaydı (`telemetry.jsonl`)
-Her `hub_*` ve hook çağrısı `~/.agent-hub/logs/telemetry.jsonl` içine şu şemayla satır ekler:
-`{"ts", "project_tier", "tool", "raw_chars", "returned_chars", "saved_chars", "model_hint", "cache_hit"}`. Bu veri Faz 2'de küçük karar/routing modelini eğitmek için kullanılacaktır.
+### Katman D — Görsel Kontrol Merkezi (`hub ui` — Tek Çatı Uygulama Ekranı)
+Kullanıcının klasör klasör gezip JSON/TOML/hook kurcalamak yerine bütün sistemi tek yerden göreceği ve yöneteceği temiz, hızlı yerel arayüz:
+1. **Nasıl Çalışacak:** Ağır ve hantal 500MB Electron paketlerine girmeden, yerel çalışan hafif ve modern bir web/uygulama arayüzü (`hub ui` komutuyla açılan yerel sunucu + temiz modern dashboard) kur.
+2. **Ekranda Olması Gereken 4 Ana Bölüm:**
+   - **Tasarruf & Kara Delik Analizi (AgentLens Görünümü):** Toplam harcanan vs kurtarılan token, en çok şişen komutlar/dosyalar, hangi hook'un neyi yakaladığı (`hooks.jsonl` canlı akışı) ve yanlış/pahalı model uyarıları.
+   - **Projeler & Graphify Haritası:** Kayıtlı projeler, her projenin aktif vitesi (`small` / `medium` / `large` — ekrandan değiştirilebilir), `Graphify` durum/yenileme butonu ve aktif `tasks.md` özeti.
+   - **Karar Modeli & Routing Ayarları:** Hangi iş tipine hangi model katmanının gideceği, yüzdelik eşik (threshold) ayarları, karar simülatörü (*"şu prompt'u yazsam hangi modele/alt ajana gider?"* testi) ve tek tuşla **"Geçmiş Verilerle Modeli Eğit"** butonu + eğitim metrikleri.
+   - **Ajan Bağlantıları (`Sync & Rollback`):** Codex, Antigravity ve OpenCode bağlantılarının canlı sağlık durumu (aktif/pasif), tek tuşla kurulum/güncelleme, diff önizleme ve tek tuşla yedeğe geri dönme.
+3. **Dikkat Edilecekler:** Arayüz kapalıyken arka planda RAM/CPU tüketen hantal servis bırakma. Ajanların hızını düşürmemek için ajanlar doğrudan hızlı MCP/hook katmanıyla konuşsun; arayüz aynı yerel SQLite/`jsonl` veritabanını okuyup ayarları güncellesin.
 
 ---
 
-## 5. Neon İçin Paralel Sub-Agent İş Paketleri (Çakışmasız Uygulama Sırası)
+## 3. Kesinlikle Yapılmaması Gerekenler (Kritik Tuzaklar)
 
-1. **Faz 0 — Ana Ajan (Neon, Sıralı):**
-   - `.gitignore` ve `pyproject.toml` oluştur; `_references/` içine `rtk-ai/rtk`, `ooples/token-optimizer-mcp`, `ojuschugh1/sqz`, `Graphify-Labs/graphify` repolarını `--depth 1` ile çek.
-   - Ortak veri tiplerini `src/agent_hub/config.py` içinde sabitle.
-2. **Faz 1 — 4 Paralel Sub-Agent (İzole Dosya Sahipliği):**
-   - **Worker 1 (`cache_read.py` + `raw_store.py`):** `_references/token-optimizer-mcp` ve `_references/sqz` incelenerek Windows path-normalized SHA-256 cache, diff üretimi, vites tavanı kırpma ve `hub_raw` geri okuma modülü.
-   - **Worker 2 (`exec_filter.py`):** `_references/rtk` incelenerek `rtk` binary köprüsü + fallback deterministik log/`rg` sıkıştırıcı + binary stdout engeli.
-   - **Worker 3 (`project_graph.py` + `telemetry.py`):** `.agent-hub/` iskelet kurucu (`hub init`), `_references/graphify` CLI sorgu sarmalayıcısı, 45 dk TTL kontrolü ve `hooks.jsonl` / `telemetry.jsonl` yazıcısı.
-   - **Worker 4 (`adapters/codex/*` + `adapters/antigravity/*`):** Mevcut `~/.codex/hooks/` kurallarını bozmadan genişleten yeni `codex-pre-cmd.mjs`/`guard-rules.mjs` ve Antigravity protojson `overwrite` uyumlu `token_guard.py` şablonları *(global dizinlere doğrudan yazma; `adapters/` altında üret ve `hub doctor` ile kurulum/diff komutu sun)*.
-3. **Faz 2 — Ana Ajan (Entegrasyon + Gerçek E2E Doğrulama):**
-   - `server.py` (5 sabit MCP aracı) ve `cli.py` (`hub init`, `hub stats`, `hub doctor`) birleştirmesini yap.
-   - **Zorunlu E2E Kabul Testleri (`tests/test_e2e.py` — sadece mock ile teslim yasak):**
-     1. Gerçek MCP stdio üzerinden bir dosyayı önce `sub\sample.py`, sonra `sub/sample.py` yoluyla oku; 2. çağrının `<120` karakterlik `CACHE_HIT` döndüğünü doğrula.
-     2. Dosyada 1 satır değiştirip tekrar `hub_read` çağır; tüm dosya yerine yalnızca unified `diff` döndüğünü doğrula.
-     3. 1.500 satırlık test çıktısını `hub_exec` üzerinden geçir; vites tavanında kırpıldığını ve dönen `ref_id` ile `hub_raw` çağrıldığında hedef satırların eksiksiz geldiğini doğrula.
-     4. `adapters/codex/codex-pre-cmd.mjs` ve `adapters/antigravity/token_guard.py` dosyalarına gerçek subprocess `stdin` JSON'ları gönder; `hooks.jsonl` kaydının oluştuğunu, Codex'te limitsiz büyük okumanın `deny` döndüğünü, Antigravity'de limitsiz `read_file`'ın geçerli protojson `overwrite` döndüğünü doğrula.
+1. **API Prompt Cache'i Bozma:** Büyük modellerde (OpenAI, Anthropic, Gemini) sohbetin başındaki sabit kısım %90 indirimli okunur. Her turda sistem kurallarını, araç isimlerini veya eski sohbet mesajlarını dinamik olarak değiştirip bu önbelleği patlatma! Üst kısım çivi gibi sabit kalsın; tüm budama **yeni gelen araç çıktılarında** yapılsın.
+2. **Güncellemelerde Patlayacak İç Hacks'lerden Kaçın:** Sohbet geçmişini (encrypted compaction bloklarını vb.) dışarıdan kesip biçmeye kalkma; standart **MCP + resmi Hook kontratları** üzerinden çalış ki araçlara güncelleme geldiğinde sistem çökmesin.
+3. **Ajanları Kör Etme:** Her kırpılan çıktıda mutlaka `ref_id` ile tam/hedef satırlara ulaşma kapısı bırak. Çok sıkıp ajanı hatada kısır döngüye sokmak tasarruf değil, iki kat zarardır.
+
+---
+
+## 4. Doğrulama ve Bitirme Ölçütleri (E2E Kanıt Zorunluluğu)
+
+Sadece izole mock testleriyle "bitti" demek yasaktır. Teslimden önce şu 5 gerçek senaryoyu uçtan uca çalıştırıp doğrula:
+1. **Veri Gümrüğü:** Gerçek MCP çağrılarıyla Windows ters/düz slash tekrar okumalarının tekilleştiği, diff modunun çalıştığı ve büyük komut çıktılarının kırpılıp `hub_raw` ile geri çekilebildiği.
+2. **Karar Modeli & Eğitim:** `hub train` komutunun gerçek örnek/geçmiş oturum verisiyle modeli eğittiği ve karar motorunun basit operasyonel isteklerle ("sunucuyu başlat", "dosyayı bul") ağır mimari istekleri `<30ms` altında doğru yüzdeliklerle ayırdığı.
+3. **Proje & Graphify Akışı:** Bir test projesinde `hub init` + `graphify` entegrasyonunun `.agent-hub/` yapısını ve mimari özeti sorunsuz ürettiği, TTL aşımını yakaladığı.
+4. **Sync & Backup Güvenliği:** İzole/geçici config dizinleri üzerinde `apply` ve `rollback` işleminin yedek alarak hatasız çalıştığı ve hook'ların gerçekten `hooks.jsonl`'e kayıt düşürdüğü.
+5. **Görsel Arayüz (`hub ui`):** Sunucunun gerçekten ayağa kalktığı, API uçlarının ve arayüz ekranlarının canlı telemetri/ayar verisiyle hatasız açıldığı.

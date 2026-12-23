@@ -1,0 +1,660 @@
+"""Zero-token local task classifier, delegation scorer, and model router."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+from agent_hub.config import get_models_dir
+
+ROUTER_CONFIG_FILENAME = "router_config.json"
+DECISION_MODEL_FILENAME = "decision_model.json"
+
+CLASSES: tuple[str, ...] = ("operational", "standard", "architectural")
+OPERATIONAL_BLOCKED_DEFAULT: list[str] = ["sol", "terra", "astra", "opus", "o3"]
+
+DEFAULT_ROUTER_CONFIG: dict[str, Any] = {
+    "version": 1,
+    "delegation_threshold": 75,
+    "heavy_model_threshold": 75,
+    "tier_models": {
+        "light": ["hydrogen", "flash", "flash_lite", "haiku", "gpt-4o-mini"],
+        "medium": ["helium", "sonnet", "gpt-4.1", "qwen3-coder"],
+        "heavy": ["neon", "carbon", "opus", "o3", "sol", "terra", "astra"],
+    },
+    "operational_blocked_models": list(OPERATIONAL_BLOCKED_DEFAULT),
+}
+
+_TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
+_TOKEN_RE = re.compile(r"[a-zA-Z0-9çğıöşüÇĞİÖŞÜ_]+", re.UNICODE)
+
+# Cached trained model keyed by (resolved_path, mtime_ns)
+_MODEL_CACHE: dict[str, Any] = {"key": None, "data": None}
+
+# Deterministic keyword/phrase tables for cold-start and safety locks
+_OPERATIONAL_PHRASES: tuple[tuple[str, float], ...] = (
+    ("sunucuyu baslat", 4.5),
+    ("sunucu baslat", 4.2),
+    ("start server", 4.0),
+    ("run server", 3.6),
+    ("dev server", 3.5),
+    ("loglara bak", 4.5),
+    ("loglari kontrol", 4.0),
+    ("check logs", 4.0),
+    ("show logs", 3.8),
+    ("tail logs", 3.8),
+    ("dosyayi bul", 4.5),
+    ("dosya bul", 4.2),
+    ("find file", 4.0),
+    ("locate file", 4.0),
+    ("meta restore", 4.8),
+    ("restore meta", 4.8),
+    ("handoff ozeti", 4.6),
+    ("handoff summary", 4.6),
+    ("devir notu", 3.8),
+    ("git status", 3.8),
+    ("git diff", 3.2),
+    ("git log", 3.2),
+    ("durumu kontrol", 3.5),
+    ("check status", 3.5),
+    ("restart server", 4.0),
+    ("sunucuyu yeniden baslat", 4.2),
+    ("portu kontrol", 3.5),
+    ("check port", 3.5),
+    ("list files", 3.5),
+    ("dosyalari listele", 3.5),
+    ("env kontrol", 3.2),
+    ("health check", 3.6),
+    ("paket kur", 3.2),
+    ("install package", 3.2),
+    ("build al", 3.0),
+    ("kisa ozet", 3.4),
+    ("dosyayi oku", 3.8),
+    ("satir say", 3.5),
+    ("temizle", 2.4),
+)
+
+_OPERATIONAL_WORDS: dict[str, float] = {
+    "log": 1.8,
+    "logs": 1.8,
+    "loglar": 2.0,
+    "loglara": 2.2,
+    "sunucu": 2.0,
+    "sunucuyu": 2.2,
+    "server": 1.8,
+    "baslat": 2.2,
+    "start": 1.6,
+    "restart": 2.0,
+    "status": 1.8,
+    "durum": 1.6,
+    "bul": 1.6,
+    "locate": 1.8,
+    "meta": 1.9,
+    "restore": 2.2,
+    "handoff": 2.3,
+    "ozet": 1.8,
+    "ozeti": 2.1,
+    "summary": 1.8,
+    "listele": 1.8,
+    "ls": 1.8,
+    "pwd": 2.0,
+    "cat": 1.6,
+    "ping": 1.8,
+    "port": 1.5,
+    "tail": 1.8,
+    "grep": 1.4,
+}
+
+_ARCHITECTURAL_PHRASES: tuple[tuple[str, float], ...] = (
+    ("race condition", 4.8),
+    ("memory leak", 4.6),
+    ("bellek sizintisi", 4.6),
+    ("deadlock", 4.6),
+    ("state machine", 4.4),
+    ("root cause", 4.2),
+    ("kok neden", 4.2),
+    ("derin bug", 4.5),
+    ("deep bug", 4.5),
+    ("mimari tasarim", 4.8),
+    ("mimari karar", 4.6),
+    ("mimari refactor", 4.6),
+    ("architecture design", 4.8),
+    ("system architecture", 4.8),
+    ("distributed lock", 4.6),
+    ("distributed system", 4.5),
+    ("event sourcing", 4.4),
+    ("data migration", 4.0),
+    ("schema migration", 4.0),
+    ("breaking change", 3.6),
+    ("concurrency bug", 4.6),
+    ("thread safety", 4.2),
+    ("security audit", 4.0),
+    ("guvenlik acigi", 4.0),
+    ("performance bottleneck", 4.0),
+    ("performans darbogazi", 4.0),
+    ("cross cutting", 3.8),
+    ("backward compatibility", 3.4),
+)
+
+_ARCHITECTURAL_WORDS: dict[str, float] = {
+    "mimari": 3.0,
+    "mimarisi": 3.0,
+    "architecture": 3.0,
+    "architectural": 3.2,
+    "deadlock": 3.4,
+    "concurrency": 2.8,
+    "async": 1.4,
+    "distributed": 2.8,
+    "migration": 2.5,
+    "schema": 2.0,
+    "consensus": 3.0,
+    "idempotent": 2.6,
+    "idempotency": 2.6,
+    "sharding": 3.0,
+    "transaction": 2.1,
+    "rollback": 1.8,
+    "kernel": 2.6,
+    "compiler": 2.6,
+    "protocol": 2.2,
+    "encryption": 2.5,
+    "auth": 1.8,
+    "oauth": 2.2,
+    "bottleneck": 2.4,
+    "profiler": 2.0,
+    "leak": 2.2,
+    "crash": 1.9,
+    "corrupt": 2.4,
+    "regression": 2.0,
+    "pipeline": 1.7,
+    "orchestrator": 2.4,
+    "scheduler": 2.1,
+}
+
+_STANDARD_PHRASES: tuple[tuple[str, float], ...] = (
+    ("unit test", 2.8),
+    ("test yaz", 2.8),
+    ("bug fix", 2.6),
+    ("hata duzelt", 2.6),
+    ("endpoint ekle", 2.8),
+    ("add endpoint", 2.8),
+    ("ozellik ekle", 2.6),
+    ("add feature", 2.6),
+    ("ui guncelle", 2.5),
+    ("update ui", 2.5),
+    ("fonksiyon ekle", 2.5),
+    ("dokuman guncelle", 2.2),
+    ("update docs", 2.2),
+    ("pr incele", 2.4),
+    ("code review", 2.4),
+    ("kod incele", 2.4),
+)
+
+_STANDARD_WORDS: dict[str, float] = {
+    "ekle": 1.8,
+    "add": 1.5,
+    "update": 1.5,
+    "guncelle": 1.8,
+    "fix": 1.6,
+    "duzelt": 1.8,
+    "test": 1.7,
+    "tests": 1.7,
+    "endpoint": 1.9,
+    "route": 1.6,
+    "component": 1.7,
+    "bilesen": 1.7,
+    "helper": 1.6,
+    "util": 1.5,
+    "button": 1.5,
+    "form": 1.4,
+    "modal": 1.5,
+    "css": 1.6,
+    "style": 1.5,
+    "validation": 1.8,
+    "parser": 1.8,
+    "config": 1.3,
+    "doc": 1.5,
+    "readme": 1.6,
+    "refactor": 1.8,
+    "feature": 1.8,
+    "ozellik": 1.8,
+}
+
+_DELEGATION_PHRASES: tuple[tuple[str, int], ...] = (
+    ("genis tarama", 38),
+    ("broad scan", 38),
+    ("tum repoda", 36),
+    ("tum repo", 34),
+    ("entire repo", 36),
+    ("whole repo", 36),
+    ("whole codebase", 36),
+    ("tum dosyalar", 32),
+    ("tum dosyalari", 34),
+    ("all files", 32),
+    ("across the codebase", 36),
+    ("across all", 32),
+    ("cok adimli", 32),
+    ("multi step", 30),
+    ("multi-step", 30),
+    ("paralel", 26),
+    ("parallel", 26),
+    ("batch", 26),
+    ("toplu", 26),
+    ("boilerplate", 28),
+    ("tara ve", 24),
+    ("scan all", 34),
+    ("audit all", 34),
+    ("every module", 30),
+    ("tum moduller", 32),
+    ("her modulde", 30),
+    ("migrate all", 34),
+    ("rename across", 32),
+    ("tum referans", 32),
+    ("subagent", 30),
+    ("alt ajan", 30),
+)
+
+
+def _fold_tr(text: str) -> str:
+    return text.translate(_TR_FOLD).lower()
+
+
+def _normalize_text(text: str) -> str:
+    return " ".join(_TOKEN_RE.findall(_fold_tr(text)))
+
+
+def tokenize(text: str) -> list[str]:
+    """Extract normalized unigram and bigram features for NB classification."""
+    raw = _fold_tr(text or "")
+    words = [w for w in _TOKEN_RE.findall(raw) if len(w) > 1 or w.isdigit()]
+    if not words:
+        return []
+    feats = list(words)
+    for i in range(len(words) - 1):
+        feats.append(f"{words[i]}_{words[i + 1]}")
+    return feats
+
+
+def get_router_config_path() -> Path:
+    return get_models_dir() / ROUTER_CONFIG_FILENAME
+
+
+def get_decision_model_path() -> Path:
+    return get_models_dir() / DECISION_MODEL_FILENAME
+
+
+def _clamp_int(value: Any, default: int, lo: int = 0, hi: int = 100) -> int:
+    try:
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, parsed))
+
+
+def _merge_router_config(raw: dict[str, Any] | None) -> dict[str, Any]:
+    src = raw if isinstance(raw, dict) else {}
+    tier_models_default = DEFAULT_ROUTER_CONFIG["tier_models"]
+    raw_tiers = src.get("tier_models") if isinstance(src.get("tier_models"), dict) else {}
+    merged_tiers: dict[str, list[str]] = {}
+    for tier, default_list in tier_models_default.items():
+        candidate = raw_tiers.get(tier)
+        if isinstance(candidate, list) and candidate:
+            merged_tiers[tier] = [str(m).strip() for m in candidate if str(m).strip()]
+        else:
+            merged_tiers[tier] = list(default_list)
+
+    raw_blocked = src.get("operational_blocked_models")
+    if isinstance(raw_blocked, list):
+        blocked = [str(m).strip() for m in raw_blocked if str(m).strip()]
+    else:
+        blocked = list(OPERATIONAL_BLOCKED_DEFAULT)
+
+    return {
+        "version": 1,
+        "delegation_threshold": _clamp_int(
+            src.get("delegation_threshold"),
+            DEFAULT_ROUTER_CONFIG["delegation_threshold"],
+        ),
+        "heavy_model_threshold": _clamp_int(
+            src.get("heavy_model_threshold"),
+            DEFAULT_ROUTER_CONFIG["heavy_model_threshold"],
+        ),
+        "tier_models": merged_tiers,
+        "operational_blocked_models": blocked,
+    }
+
+
+def load_router_config() -> dict[str, Any]:
+    """Load router_config.json from models dir, falling back to defaults."""
+    path = get_router_config_path()
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return _merge_router_config(data)
+        except (OSError, ValueError, TypeError):
+            pass
+    return _merge_router_config(None)
+
+
+def save_router_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Persist validated router configuration to models/router_config.json."""
+    merged = _merge_router_config(cfg)
+    path = get_router_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return merged
+
+
+def _load_trained_model() -> dict[str, Any] | None:
+    path = get_decision_model_path()
+    if not path.is_file():
+        _MODEL_CACHE["key"] = None
+        _MODEL_CACHE["data"] = None
+        return None
+    try:
+        stat = path.stat()
+        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+        if _MODEL_CACHE["key"] == key and _MODEL_CACHE["data"] is not None:
+            return _MODEL_CACHE["data"]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and data.get("algorithm") == "multinomial_nb"
+            and isinstance(data.get("log_priors"), dict)
+            and isinstance(data.get("log_likelihoods"), dict)
+        ):
+            _MODEL_CACHE["key"] = key
+            _MODEL_CACHE["data"] = data
+            return data
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _softmax_probs(scores: dict[str, float]) -> dict[str, float]:
+    max_s = max(scores.values())
+    exps = {k: math.exp(max(-60.0, min(0.0, v - max_s))) for k, v in scores.items()}
+    total = sum(exps.values()) or 1.0
+    return {k: v / total for k, v in exps.items()}
+
+
+def _to_percent_dict(probs: dict[str, float]) -> dict[str, int]:
+    """Convert unit probabilities to integer percentages summing to 100."""
+    raw = {c: max(0.0, probs.get(c, 0.0)) * 100.0 for c in CLASSES}
+    floored = {c: int(math.floor(raw[c])) for c in CLASSES}
+    remainder = 100 - sum(floored.values())
+    order = sorted(CLASSES, key=lambda c: raw[c] - floored[c], reverse=True)
+    for i in range(max(0, remainder)):
+        floored[order[i % len(CLASSES)]] += 1
+    return floored
+
+
+def _score_cold_start(norm_text: str, words: list[str]) -> tuple[dict[str, float], float, float]:
+    """Return (raw_scores, operational_guard_strength, architectural_signal_strength)."""
+    scores: dict[str, float] = {
+        "operational": 0.4,
+        "standard": 1.2,
+        "architectural": 0.3,
+    }
+    op_guard = 0.0
+    arch_signal = 0.0
+
+    for phrase, weight in _OPERATIONAL_PHRASES:
+        if phrase in norm_text:
+            scores["operational"] += weight
+            op_guard += weight
+
+    for phrase, weight in _ARCHITECTURAL_PHRASES:
+        if phrase in norm_text:
+            scores["architectural"] += weight
+            arch_signal += weight
+
+    for phrase, weight in _STANDARD_PHRASES:
+        if phrase in norm_text:
+            scores["standard"] += weight
+
+    seen: set[str] = set()
+    for w in words:
+        if w in seen:
+            continue
+        seen.add(w)
+        if w in _OPERATIONAL_WORDS:
+            scores["operational"] += _OPERATIONAL_WORDS[w]
+            op_guard += _OPERATIONAL_WORDS[w] * 0.65
+        if w in _ARCHITECTURAL_WORDS:
+            scores["architectural"] += _ARCHITECTURAL_WORDS[w]
+            arch_signal += _ARCHITECTURAL_WORDS[w] * 0.8
+        if w in _STANDARD_WORDS:
+            scores["standard"] += _STANDARD_WORDS[w]
+
+    # Very short prompts without architectural hints lean slightly operational/standard.
+    if len(words) <= 5 and arch_signal == 0.0 and op_guard > 0.0:
+        scores["operational"] += 1.5
+
+    return scores, op_guard, arch_signal
+
+
+def _predict_nb(model: dict[str, Any], features: list[str]) -> dict[str, float]:
+    log_priors: dict[str, float] = model["log_priors"]
+    log_likelihoods: dict[str, dict[str, float]] = model["log_likelihoods"]
+    default_ll: dict[str, float] = model.get("default_log_likelihood", {})
+
+    scores: dict[str, float] = {}
+    for cls in CLASSES:
+        total = float(log_priors.get(cls, math.log(1.0 / len(CLASSES))))
+        cls_ll = log_likelihoods.get(cls, {})
+        fallback = float(default_ll.get(cls, -8.5))
+        for feat in features:
+            total += float(cls_ll.get(feat, fallback))
+        scores[cls] = total
+    return _softmax_probs(scores)
+
+
+def _compute_delegation_score(
+    norm_text: str,
+    word_count: int,
+    path_count: int,
+    file_count: int,
+    task_type: str,
+) -> int:
+    score = 12
+    matched_delegation = False
+    for phrase, pts in _DELEGATION_PHRASES:
+        if phrase in norm_text:
+            score += pts
+            matched_delegation = True
+
+    if file_count >= 50:
+        score += 55
+    elif file_count >= 20:
+        score += 45
+    elif file_count >= 10:
+        score += 36
+    elif file_count >= 5:
+        score += 20
+    elif file_count >= 2:
+        score += 8
+
+    if path_count >= 8:
+        score += 35
+    elif path_count >= 4:
+        score += 22
+    elif path_count >= 2:
+        score += 10
+
+    # Multi-step connectors ("sonra", "ardindan", "ayrica", "1.", "2.", "3.")
+    step_markers = sum(
+        1 for marker in (" sonra ", " ardindan ", " ayrica ", " then ", " also ", " finally ")
+        if marker in f" {norm_text} "
+    )
+    if step_markers >= 2:
+        score += 22
+    elif step_markers == 1:
+        score += 10
+
+    if word_count >= 35:
+        score += 14
+    elif word_count >= 20:
+        score += 8
+
+    if task_type == "operational" and not matched_delegation and file_count < 10 and path_count < 4:
+        score = min(score, 40)
+
+    if task_type == "architectural":
+        score = max(score, 52)
+
+    return max(0, min(100, int(score)))
+
+
+def _compute_complexity_score(
+    task_type: str,
+    probs: dict[str, float],
+    delegation_score: int,
+    arch_signal: float,
+    file_count: int,
+    word_count: int,
+    heavy_threshold: int,
+) -> int:
+    base = (
+        probs.get("operational", 0.0) * 18.0
+        + probs.get("standard", 0.0) * 52.0
+        + probs.get("architectural", 0.0) * 88.0
+    )
+    bonus = 0.0
+    if arch_signal >= 4.0:
+        bonus += 14.0
+    elif arch_signal >= 2.5:
+        bonus += 8.0
+    if file_count >= 20:
+        bonus += 10.0
+    elif file_count >= 10:
+        bonus += 6.0
+    if word_count >= 30:
+        bonus += 6.0
+    if delegation_score >= 75:
+        bonus += 8.0
+
+    score = int(round(base + bonus))
+    if task_type == "operational" and arch_signal < 3.0 and file_count < 10:
+        score = min(score, 35)
+    elif task_type == "architectural":
+        score = max(score, heavy_threshold)
+    return max(0, min(100, score))
+
+
+def classify_task(
+    prompt: str,
+    target_paths: list[str] | None = None,
+    file_count: int = 0,
+) -> dict[str, Any]:
+    """Classify a task locally with zero API calls in <30ms."""
+    started = time.perf_counter()
+    cfg = load_router_config()
+    text = prompt or ""
+    norm_text = _normalize_text(text)
+    words = norm_text.split() if norm_text else []
+    features = tokenize(text)
+    paths = [p for p in (target_paths or []) if p]
+    effective_file_count = max(int(file_count or 0), len(paths))
+
+    rule_scores, op_guard, arch_signal = _score_cold_start(norm_text, words)
+    rule_probs = _softmax_probs(rule_scores)
+
+    trained_model = _load_trained_model()
+    if trained_model is not None and features:
+        nb_probs = _predict_nb(trained_model, features)
+        model_source = "trained"
+        # Blend NB probability with lightweight operational/architectural safety priors.
+        probs = {
+            c: 0.72 * nb_probs.get(c, 0.0) + 0.28 * rule_probs.get(c, 0.0)
+            for c in CLASSES
+        }
+        # Operational protection lock: prevent heavy models on clear operational tasks.
+        if op_guard >= 3.5 and arch_signal < 3.0 and effective_file_count < 10:
+            probs["operational"] = max(probs["operational"], 0.72)
+            probs["architectural"] = min(probs["architectural"], 0.08)
+            norm_sum = sum(probs.values()) or 1.0
+            probs = {c: v / norm_sum for c, v in probs.items()}
+        elif arch_signal >= 4.0 and op_guard < 3.5:
+            probs["architectural"] = max(probs["architectural"], 0.68)
+            norm_sum = sum(probs.values()) or 1.0
+            probs = {c: v / norm_sum for c, v in probs.items()}
+    else:
+        model_source = "cold_start"
+        probs = rule_probs
+
+    task_type = max(CLASSES, key=lambda c: probs.get(c, 0.0))
+
+    delegation_score = _compute_delegation_score(
+        norm_text=norm_text,
+        word_count=len(words),
+        path_count=len(paths),
+        file_count=effective_file_count,
+        task_type=task_type,
+    )
+    delegation_threshold = int(cfg["delegation_threshold"])
+    heavy_threshold = int(cfg["heavy_model_threshold"])
+    should_delegate = delegation_score >= delegation_threshold
+
+    complexity_score = _compute_complexity_score(
+        task_type=task_type,
+        probs=probs,
+        delegation_score=delegation_score,
+        arch_signal=arch_signal,
+        file_count=effective_file_count,
+        word_count=len(words),
+        heavy_threshold=heavy_threshold,
+    )
+
+    if task_type == "operational" and complexity_score < 50:
+        recommended_tier = "light"
+    elif task_type == "architectural" or complexity_score >= heavy_threshold:
+        recommended_tier = "heavy"
+    else:
+        recommended_tier = "medium"
+
+    tier_models: dict[str, list[str]] = cfg["tier_models"]
+    recommended_models = list(tier_models.get(recommended_tier, tier_models["medium"]))
+
+    if task_type == "operational" or recommended_tier == "light":
+        blocked_models = list(cfg["operational_blocked_models"])
+    else:
+        blocked_models = []
+
+    handoff_plan: dict[str, Any] | None = None
+    if should_delegate:
+        handoff_plan = {
+            "mode": "parallel_subagents" if effective_file_count >= 10 or len(paths) >= 4 else "single_subagent",
+            "recommended_tier": recommended_tier,
+            "recommended_models": recommended_models[:3],
+            "file_count": effective_file_count,
+            "target_paths": paths[:10],
+            "steps": [
+                "Partition scope into independent, stateless briefs (<=15 lines each).",
+                "Require summary-only results (changed files + verification outcome).",
+                "Run final integration verification in the primary agent.",
+            ],
+        }
+
+    latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
+
+    return {
+        "task_type": task_type,
+        "delegation_score": delegation_score,
+        "should_delegate": should_delegate,
+        "complexity_score": complexity_score,
+        "recommended_tier": recommended_tier,
+        "recommended_models": recommended_models,
+        "blocked_models": blocked_models,
+        "probabilities": _to_percent_dict(probs),
+        "handoff_plan": handoff_plan,
+        "latency_ms": latency_ms,
+        "model_source": model_source,
+    }

@@ -229,6 +229,47 @@ def get_cache_db_path() -> Path:
     return get_hub_home() / "cache.sqlite3"
 
 
+def get_models_dir() -> Path:
+    """Directory storing trained decision model weights and router config."""
+    return get_hub_home() / "models"
+
+
+def get_backups_dir() -> Path:
+    """Directory storing timestamped .bak snapshots for hub sync / rollback."""
+    return get_hub_home() / "backups"
+
+
+def get_registry_path() -> Path:
+    """Path to the registered projects index JSON."""
+    return get_hub_home() / "projects.json"
+
+
+def set_project_tier(root: str | Path, tier: TierName) -> ProjectConfig:
+    """Persist an explicit project tier override into .agent-hub/manifest.json."""
+    if tier not in TIER_PRESETS:
+        raise ValueError(f"Unsupported tier: {tier!r}. Expected one of {list(TIER_PRESETS)}.")
+    root_path = Path(root).expanduser().resolve()
+    current = load_project_config(root_path)
+    updated = ProjectConfig(
+        root=root_path,
+        tier=tier,
+        limits=TIER_PRESETS[tier],
+        source_file_count=current.source_file_count,
+        is_game_project=current.is_game_project,
+        created_at=current.created_at or datetime.now(timezone.utc).isoformat(),
+        last_activity_ts=current.last_activity_ts,
+    )
+    hub_dir = root_path / PROJECT_HUB_DIR
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = hub_dir / MANIFEST_FILENAME
+    manifest_path.write_text(
+        json.dumps(updated.to_manifest_dict(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return updated
+
+
 def normalize_path(path: str | Path) -> str:
     """Canonicalize Windows/POSIX paths for deduplicated session caching."""
     return os.path.normcase(os.path.realpath(str(path)))

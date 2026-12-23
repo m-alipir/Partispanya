@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import time
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,11 @@ from agent_hub.config import (
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
     detect_project_tier,
+    get_registry_path,
     load_project_config,
+    normalize_path,
 )
+from agent_hub.skill_loader import list_skills_index, match_skills
 
 CACHE_TTL_EXPIRED_MESSAGE = (
     "CACHE_TTL_EXPIRED: Resume yerine .agent-hub/tasks.md üzerinden temiz oturum öner"
@@ -32,6 +36,11 @@ CLAUDE_INDEX_MAX_LINES = 80
 DEFAULT_ARCH_MAX_CHARS = 4_000
 DEFAULT_QUERY_MAX_CHARS = 3_500
 DEFAULT_TASKS_MAX_CHARS = 3_000
+DEFAULT_SKILLS_MAX_CHARS = 3_500
+
+GRAPHIFY_BLOCK_START = "<!-- graphify-summary:start -->"
+GRAPHIFY_BLOCK_END = "<!-- graphify-summary:end -->"
+GRAPHIFY_UPDATE_TIMEOUT_SECONDS = 60
 
 
 def _graphify_out_dir(root: Path) -> Path:
@@ -187,6 +196,8 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
     if archive_bloat:
         archived_claude_md = _archive_claude_bloat(root_path, docs_dir)
 
+    register_project(root_path)
+
     return {
         "root": str(root_path),
         "hub_dir": str(hub_dir),
@@ -195,6 +206,198 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
         "is_game_project": detected.is_game_project,
         "created": created,
         "archived_claude_md": archived_claude_md,
+    }
+
+
+def _load_registry_entries() -> list[dict[str, Any]]:
+    registry_path = get_registry_path()
+    if not registry_path.is_file():
+        return []
+    try:
+        raw = json.loads(registry_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict):
+        items = raw.get("projects")
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict)]
+    return []
+
+
+def _save_registry_entries(entries: list[dict[str, Any]]) -> None:
+    registry_path = get_registry_path()
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 1, "projects": entries}
+    registry_path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def register_project(root: str | Path = ".") -> dict[str, Any]:
+    """Register or update a project entry in the global `projects.json` registry."""
+    root_path = Path(root).expanduser().resolve()
+    cfg = load_project_config(root_path)
+    out_dir = _graphify_out_dir(root_path)
+    tasks_path = root_path / PROJECT_HUB_DIR / "tasks.md"
+
+    entry: dict[str, Any] = {
+        "root": str(root_path),
+        "name": root_path.name,
+        "tier": cfg.tier,
+        "limits": asdict(cfg.limits),
+        "has_graphify": (out_dir / "graph.json").is_file(),
+        "tasks_preview": _active_tasks_preview(tasks_path),
+        "last_activity_ts": cfg.last_activity_ts if cfg.last_activity_ts is not None else time.time(),
+    }
+
+    target_key = normalize_path(root_path)
+    entries = _load_registry_entries()
+    replaced = False
+    for idx, existing in enumerate(entries):
+        existing_root = existing.get("root")
+        if isinstance(existing_root, str) and normalize_path(existing_root) == target_key:
+            entries[idx] = entry
+            replaced = True
+            break
+    if not replaced:
+        entries.append(entry)
+
+    _save_registry_entries(entries)
+    return entry
+
+
+def list_registered_projects() -> list[dict[str, Any]]:
+    """Return registered projects sorted by most recent activity first."""
+    entries = _load_registry_entries()
+    entries.sort(
+        key=lambda item: float(item.get("last_activity_ts") or 0.0),
+        reverse=True,
+    )
+    return entries
+
+
+def _build_graphify_summary_block(
+    out_dir: Path,
+    node_count: int,
+    edge_count: int,
+    report_text: str,
+) -> str:
+    lines = [
+        GRAPHIFY_BLOCK_START,
+        "## Graphify Summary",
+        f"- Nodes: {node_count} | Edges: {edge_count}",
+        f"- Output: `{out_dir.name}/graph.json`",
+    ]
+    if report_text.strip():
+        report_lines = [ln.rstrip() for ln in report_text.strip().splitlines()]
+        excerpt = "\n".join(report_lines[:45]).strip()
+        excerpt, _, _ = _cap_text(excerpt, 2_000)
+        lines.append("")
+        lines.append(excerpt)
+    lines.append(GRAPHIFY_BLOCK_END)
+    return "\n".join(lines)
+
+
+def _sync_arch_md_with_block(arch_path: Path, root: Path, block: str) -> None:
+    arch_path.parent.mkdir(parents=True, exist_ok=True)
+    if arch_path.is_file():
+        existing = arch_path.read_text(encoding="utf-8", errors="replace")
+        pattern = re.compile(
+            re.escape(GRAPHIFY_BLOCK_START) + r".*?" + re.escape(GRAPHIFY_BLOCK_END),
+            re.DOTALL,
+        )
+        if pattern.search(existing):
+            updated = pattern.sub(lambda _m: block, existing)
+        else:
+            updated = existing.rstrip() + "\n\n" + block + "\n"
+    else:
+        cfg = load_project_config(root)
+        base = _default_arch_md(root, cfg.tier, cfg.source_file_count, cfg.is_game_project)
+        updated = base.rstrip() + "\n\n" + block + "\n"
+    arch_path.write_text(updated, encoding="utf-8", newline="\n")
+
+
+def refresh_graphify(root: str | Path = ".") -> dict[str, Any]:
+    """Run installed `graphify update` safely (if available) and sync `.agent-hub/arch.md`."""
+    root_path = Path(root).expanduser().resolve()
+    out_dir = _graphify_out_dir(root_path)
+    graph_path = out_dir / "graph.json"
+    report_path = out_dir / "GRAPH_REPORT.md"
+    arch_path = root_path / PROJECT_HUB_DIR / "arch.md"
+
+    cli = shutil.which("graphify")
+    cli_ran = False
+    cli_returncode: int | None = None
+    error: str | None = None
+
+    if cli:
+        try:
+            proc = subprocess.run(
+                [cli, "update", str(root_path)],
+                cwd=str(root_path),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=GRAPHIFY_UPDATE_TIMEOUT_SECONDS,
+                check=False,
+            )
+            cli_ran = True
+            cli_returncode = proc.returncode
+            if proc.returncode != 0:
+                stderr = (proc.stderr or proc.stdout or "").strip()
+                error = stderr[:300] if stderr else f"graphify exited with code {proc.returncode}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            error = f"graphify invocation failed: {exc}"
+
+    has_graph = graph_path.is_file()
+    has_report = report_path.is_file()
+    node_count = 0
+    edge_count = 0
+    report_text = ""
+
+    if has_graph:
+        try:
+            data = json.loads(graph_path.read_text(encoding="utf-8"))
+            node_count = len(data.get("nodes") or [])
+            edge_count = len(data.get("links") or data.get("edges") or [])
+        except (OSError, ValueError) as exc:
+            error = error or f"unreadable graph.json: {exc}"
+
+    if has_report:
+        try:
+            report_text = report_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            report_text = ""
+
+    arch_updated = False
+    if has_graph or has_report:
+        block = _build_graphify_summary_block(
+            out_dir=out_dir,
+            node_count=node_count,
+            edge_count=edge_count,
+            report_text=report_text,
+        )
+        _sync_arch_md_with_block(arch_path, root_path, block)
+        arch_updated = True
+        touch_activity(root_path)
+
+    return {
+        "root": str(root_path),
+        "graphify_cli": cli,
+        "cli_ran": cli_ran,
+        "cli_returncode": cli_returncode,
+        "has_graph": has_graph,
+        "has_report": has_report,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "arch_updated": arch_updated,
+        "arch_path": str(arch_path),
+        "error": error,
     }
 
 
@@ -487,13 +690,56 @@ def _handle_tasks(root: Path, tier: str, task_update: str | None) -> dict[str, A
     }
 
 
+def _handle_skills(tier: str, query: str | None) -> dict[str, Any]:
+    if query and query.strip():
+        matches = match_skills(query.strip(), limit=5)
+        if not matches:
+            msg = f"No skills matched query: {query.strip()}"
+            return {
+                "text": msg,
+                "raw_chars": len(msg),
+                "returned_chars": len(msg),
+                "tier": tier,
+            }
+        lines = [f"Matched skills for `{query.strip()}` ({len(matches)}):"]
+        for item in matches:
+            desc = (item.get("description") or "").strip()
+            short_desc = desc[:140] + ("..." if len(desc) > 140 else "")
+            lines.append(f"- `{item['name']}` (score={item['score']}): {short_desc}")
+        raw_text = "\n".join(lines)
+    else:
+        skills = list_skills_index()
+        if not skills:
+            msg = "No skills found in configured skill directories."
+            return {
+                "text": msg,
+                "raw_chars": len(msg),
+                "returned_chars": len(msg),
+                "tier": tier,
+            }
+        lines = [f"Available skills ({len(skills)}):"]
+        for item in skills:
+            desc = (item.get("description") or "").strip()
+            short_desc = desc[:100] + ("..." if len(desc) > 100 else "")
+            lines.append(f"- `{item['name']}`: {short_desc}")
+        raw_text = "\n".join(lines)
+
+    text, raw_chars, returned_chars = _cap_text(raw_text, DEFAULT_SKILLS_MAX_CHARS)
+    return {
+        "text": text,
+        "raw_chars": raw_chars,
+        "returned_chars": returned_chars,
+        "tier": tier,
+    }
+
+
 def hub_project_action(
     action: str,
     query: str | None = None,
     task_update: str | None = None,
     project_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Dispatch `hub_project` actions: status, arch, query, tasks."""
+    """Dispatch `hub_project` actions: status, arch, query, tasks, skills."""
     root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
     cfg = load_project_config(root)
 
@@ -506,8 +752,10 @@ def hub_project_action(
         return _handle_query(root, cfg.tier, query)
     if normalized == "tasks":
         return _handle_tasks(root, cfg.tier, task_update)
+    if normalized == "skills":
+        return _handle_skills(cfg.tier, query)
 
-    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks."
+    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks, skills."
     return {
         "text": msg,
         "raw_chars": len(msg),
