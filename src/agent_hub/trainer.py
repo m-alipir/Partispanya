@@ -17,6 +17,11 @@ from agent_hub.decision_router import (
     classify_task,
     tokenize,
 )
+from agent_hub.semantic_embedder import (
+    DEFAULT_EMBEDDING_MODEL,
+    embed_texts,
+    encode_matrix_b64,
+)
 
 # Balanced Turkish/English seed dataset for reliable baseline classification.
 BUILTIN_SEEDS: list[tuple[str, str]] = [
@@ -375,6 +380,9 @@ _SYSTEM_BOILERPLATE_PREFIXES = (
     "<system_message>",
     "<turn_aborted>",
     "<collaboration_mode>",
+    "<skill>",
+    "<codex_internal_context>",
+    "<user_instructions>",
     "# agents.md",
     "# global antigravity",
     "you are ",
@@ -382,6 +390,204 @@ _SYSTEM_BOILERPLATE_PREFIXES = (
     "<user_rules>",
     "<identity>",
 )
+
+_SYSTEM_XML_TAGS = (
+    "<skill>",
+    "</skill>",
+    "<codex_internal_context>",
+    "</codex_internal_context>",
+    "<instructions>",
+    "</instructions>",
+    "<environment_context>",
+    "</environment_context>",
+    "<user_instructions>",
+    "<system_message>",
+    "# agents.md instructions",
+)
+
+
+def _contains_system_xml(text: str) -> bool:
+    low = (text or "").lower()
+    return any(tag in low for tag in _SYSTEM_XML_TAGS)
+
+
+def _softmax_2d(logits: Any) -> Any:
+    import numpy as np
+
+    shifted = logits - np.max(logits, axis=1, keepdims=True)
+    exps = np.exp(np.clip(shifted, -50.0, 0.0))
+    return exps / np.sum(exps, axis=1, keepdims=True)
+
+
+def _fit_semantic_arrays(
+    X: Any,
+    labels: list[str],
+    weights: list[float],
+    classes: tuple[str, ...],
+    ridge_lambda: float = 2.0,
+    k: int = 7,
+) -> dict[str, Any]:
+    """Fit pure-numpy hybrid (Closed-form Weighted L2 Ridge + Weighted Cosine k-NN + Centroids)."""
+    import numpy as np
+
+    n, d = X.shape
+    c = len(classes)
+    cls_to_idx = {cls: i for i, cls in enumerate(classes)}
+    y_idx = np.array([cls_to_idx[lbl] for lbl in labels], dtype=np.int64)
+    w_arr = np.array([max(0.05, float(w)) for w in weights], dtype=np.float32)
+    sw = w_arr / max(float(np.mean(w_arr)), 1e-6)
+
+    # One-hot targets
+    Y = np.zeros((n, c), dtype=np.float32)
+    Y[np.arange(n), y_idx] = 1.0
+
+    # 1) Closed-form Weighted L2 Ridge Classifier: (X^T diag(w) X + lambda I) W = X^T diag(w) Y
+    X64 = X.astype(np.float64)
+    Y64 = Y.astype(np.float64)
+    sw64 = sw.astype(np.float64)
+    XtW = X64.T * sw64
+    A = XtW @ X64 + float(ridge_lambda) * np.eye(d, dtype=np.float64)
+    B = XtW @ Y64
+    W = np.linalg.solve(A, B).astype(np.float32)
+    b = np.zeros((c,), dtype=np.float32)
+
+    # 2) Weighted L2-normalized Class Centroids
+    centroids = np.zeros((c, d), dtype=np.float32)
+    for ci in range(c):
+        mask = y_idx == ci
+        if np.any(mask):
+            cw = w_arr[mask].reshape(-1, 1)
+            vec = np.sum(X[mask] * cw, axis=0)
+            norm = float(np.linalg.norm(vec))
+            centroids[ci] = vec / norm if norm > 1e-12 else vec
+
+    return {
+        "classes": list(classes),
+        "W": W,
+        "b": b,
+        "centroids": centroids,
+        "exemplar_X": X.astype(np.float32),
+        "exemplar_y": y_idx,
+        "exemplar_w": np.log1p(w_arr).astype(np.float32),
+        "k": min(k, max(1, n)),
+        "knn_temp": 0.05,
+        "centroid_temp": 0.07,
+        "blend": [0.80, 0.15, 0.05],
+    }
+
+
+def _predict_semantic_arrays(head: dict[str, Any], q_vec: Any) -> Any:
+    """Return class probability vector for a single L2-normalized query embedding."""
+    import numpy as np
+
+    c = len(head["classes"])
+    # 1) Ridge (temperature-scaled softmax)
+    logits = (q_vec @ head["W"] + head["b"]) / 0.15
+    logits = logits - float(np.max(logits))
+    exp_l = np.exp(np.clip(logits, -50.0, 0.0))
+    log_probs = exp_l / max(float(np.sum(exp_l)), 1e-12)
+
+    # 2) Weighted Cosine k-NN
+    sims = head["exemplar_X"] @ q_vec
+    k = min(int(head["k"]), sims.shape[0])
+    if k < sims.shape[0]:
+        top_idx = np.argpartition(sims, -k)[-k:]
+    else:
+        top_idx = np.arange(sims.shape[0])
+    top_sims = sims[top_idx]
+    top_y = head["exemplar_y"][top_idx]
+    top_w = head["exemplar_w"][top_idx]
+    temp = float(head["knn_temp"])
+    scaled = np.exp(np.clip((top_sims - float(np.max(top_sims))) / max(temp, 1e-4), -50.0, 0.0)) * top_w
+    knn_scores = np.zeros((c,), dtype=np.float32)
+    for idx_val, score_val in zip(top_y, scaled):
+        knn_scores[int(idx_val)] += float(score_val)
+    knn_sum = float(np.sum(knn_scores))
+    knn_probs = knn_scores / knn_sum if knn_sum > 1e-12 else np.full((c,), 1.0 / c, dtype=np.float32)
+
+    # 3) Class Centroids
+    cen_sims = (head["centroids"] @ q_vec) / max(float(head["centroid_temp"]), 1e-4)
+    cen_sims = cen_sims - float(np.max(cen_sims))
+    exp_c = np.exp(np.clip(cen_sims, -50.0, 0.0))
+    cen_probs = exp_c / max(float(np.sum(exp_c)), 1e-12)
+
+    w_log, w_knn, w_cen = head["blend"]
+    probs = w_log * log_probs + w_knn * knn_probs + w_cen * cen_probs
+    total = float(np.sum(probs))
+    return probs / total if total > 1e-12 else np.full((c,), 1.0 / c, dtype=np.float32)
+
+
+def _serialize_semantic_head(head: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "classes": list(head["classes"]),
+        "W": encode_matrix_b64(head["W"]),
+        "b": [round(float(x), 6) for x in head["b"].tolist()],
+        "centroids": encode_matrix_b64(head["centroids"]),
+        "exemplar_X": encode_matrix_b64(head["exemplar_X"]),
+        "exemplar_y": [int(x) for x in head["exemplar_y"].tolist()],
+        "exemplar_w": [round(float(x), 4) for x in head["exemplar_w"].tolist()],
+        "k": int(head["k"]),
+        "knn_temp": float(head["knn_temp"]),
+        "centroid_temp": float(head["centroid_temp"]),
+        "blend": list(head["blend"]),
+    }
+
+
+def _evaluate_semantic_cv(
+    X: Any,
+    labels: list[str],
+    weights: list[float],
+    classes: tuple[str, ...] = CLASSES,
+    n_folds: int = 5,
+    aux_X: Any | None = None,
+    aux_labels: list[str] | None = None,
+    aux_weights: list[float] | None = None,
+) -> float:
+    """Deterministic 5-fold stratified CV accuracy on L2-normalized embeddings (aux added to train folds only)."""
+    import numpy as np
+
+    n = len(labels)
+    if n < 10:
+        head = _fit_semantic_arrays(X, labels, weights, classes)
+        correct = sum(
+            1 for i in range(n)
+            if classes[int(np.argmax(_predict_semantic_arrays(head, X[i])))] == labels[i]
+        )
+        return round(correct / max(n, 1), 4)
+
+    by_cls: dict[str, list[int]] = defaultdict(list)
+    for idx, lbl in enumerate(labels):
+        by_cls[lbl].append(idx)
+
+    folds: list[list[int]] = [[] for _ in range(n_folds)]
+    for cls in classes:
+        for pos, idx in enumerate(by_cls[cls]):
+            folds[pos % n_folds].append(idx)
+
+    correct = 0
+    total = 0
+    for f_idx in range(n_folds):
+        val_idx = folds[f_idx]
+        if not val_idx:
+            continue
+        train_idx: list[int] = []
+        for other in range(n_folds):
+            if other != f_idx:
+                train_idx.extend(folds[other])
+        X_tr = X[train_idx]
+        y_tr = [labels[i] for i in train_idx]
+        w_tr = [weights[i] for i in train_idx]
+        if aux_X is not None and aux_labels and aux_weights:
+            X_tr = np.vstack([X_tr, aux_X])
+            y_tr = y_tr + list(aux_labels)
+            w_tr = w_tr + list(aux_weights)
+        fold_head = _fit_semantic_arrays(X_tr, y_tr, w_tr, classes)
+        for vi in val_idx:
+            pred = classes[int(np.argmax(_predict_semantic_arrays(fold_head, X[vi])))]
+            if pred == labels[vi]:
+                correct += 1
+            total += 1
+    return round(correct / max(total, 1), 4)
 
 
 def _infer_seed_delegation(text: str, label: str) -> str:
@@ -411,7 +617,7 @@ def _load_gold_samples(
             if not isinstance(obj, dict):
                 continue
             prompt = str(obj.get("prompt") or "").strip()
-            if not prompt:
+            if not prompt or _contains_system_xml(prompt):
                 continue
             category = str(obj.get("category") or obj.get("label") or "").strip().lower()
             weight = float(obj.get("weight", 3.0) or 3.0)
@@ -441,7 +647,7 @@ def _clean_user_prompt(raw: str, max_chars: int = 500) -> str | None:
     low = text.lower()
     if any(low.startswith(pref) for pref in _SYSTEM_BOILERPLATE_PREFIXES):
         return None
-    if "<environment_context>" in low or "# agents.md instructions" in low:
+    if _contains_system_xml(text):
         return None
     # Collapse whitespace
     cleaned = " ".join(text.split())
@@ -576,8 +782,9 @@ def train_decision_model(
     telemetry_path: str | Path | None = None,
     gold_file: str | Path | None = None,
     extra_samples: list[Any] | None = None,
+    embedding_model: str = DEFAULT_EMBEDDING_MODEL,
 ) -> dict[str, Any]:
-    """Train weighted unigram+bigram Multinomial NB decision + delegation models."""
+    """Train ONNX Semantic Router (fastembed + numpy hybrid) with NB fallback."""
     resolved_sessions = (
         Path(sessions_dir).expanduser()
         if sessions_dir is not None
@@ -594,51 +801,124 @@ def train_decision_model(
         else get_models_dir() / GOLD_TRAINING_FILENAME
     )
 
-    seed_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in BUILTIN_SEEDS]
-    session_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in _load_session_samples(resolved_sessions)]
-    telemetry_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in _load_telemetry_samples(resolved_telemetry)]
-    parsed_extra: list[tuple[str, str, float]] = [(t, c, 1.5) for t, c in _parse_extra_samples(extra_samples)]
     gold_cat_samples, gold_del_samples = _load_gold_samples(resolved_gold)
+    has_gold = len(gold_cat_samples) > 0
 
+    # When gold_training.jsonl is present, disable weak heuristic session/telemetry labelers
+    # so they cannot inject contradictory labels for the same user prompts.
+    if has_gold:
+        seed_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in BUILTIN_SEEDS]
+        session_samples: list[tuple[str, str, float]] = []
+        telemetry_samples: list[tuple[str, str, float]] = []
+    else:
+        seed_samples = [(t, c, 1.0) for t, c in BUILTIN_SEEDS]
+        session_samples = [(t, c, 1.0) for t, c in _load_session_samples(resolved_sessions)]
+        telemetry_samples = [(t, c, 1.0) for t, c in _load_telemetry_samples(resolved_telemetry)]
+
+    parsed_extra: list[tuple[str, str, float]] = [(t, c, 1.5) for t, c in _parse_extra_samples(extra_samples)]
     all_samples = seed_samples + session_samples + telemetry_samples + parsed_extra + gold_cat_samples
-    fitted = _fit_nb(all_samples, classes=CLASSES)
-    accuracy = _evaluate_accuracy(all_samples, fitted)
 
-    # Train binary delegation classifier from seeds + gold labels
     seed_del_samples: list[tuple[str, str, float]] = [
-        (t, _infer_seed_delegation(t, c), 1.0) for t, c, _ in seed_samples
+        (t, _infer_seed_delegation(t, c), 0.5 if has_gold else 1.0) for t, c, _ in seed_samples
     ]
     all_del_samples = seed_del_samples + gold_del_samples
-    delegation_model = _fit_nb(all_del_samples, classes=("delegate", "single"))
 
     trained_at = datetime.now(timezone.utc).isoformat()
     model_path = get_models_dir() / DECISION_MODEL_FILENAME
     model_path.parent.mkdir(parents=True, exist_ok=True)
 
-    payload: dict[str, Any] = {
-        "version": 2,
-        "algorithm": "multinomial_nb_unigram_bigram",
-        "trained_at": trained_at,
-        "classes": list(CLASSES),
-        **fitted,
-        "delegation_model": delegation_model,
-        "metrics": {
-            "samples_total": len(all_samples),
-            "from_sessions": len(session_samples),
-            "from_telemetry": len(telemetry_samples),
-            "from_seeds": len(seed_samples),
-            "from_gold": len(gold_cat_samples),
-            "from_extra": len(parsed_extra),
-            "accuracy": accuracy,
-        },
-    }
+    # Attempt ONNX Semantic Router (fastembed + numpy); fall back to NB if offline/unavailable.
+    all_texts = [t for t, _, _ in all_samples]
+    X_all = embed_texts(all_texts, model_name=embedding_model, use_cache=True)
+
+    if X_all is not None:
+        all_labels = [c for _, c, _ in all_samples]
+        all_weights = [w for _, _, w in all_samples]
+        cat_head = _fit_semantic_arrays(X_all, all_labels, all_weights, classes=CLASSES)
+
+        # Honest 5-fold stratified CV on gold_training.jsonl when available (aux seeds in train folds only)
+        if len(gold_cat_samples) >= 10:
+            gold_offset = len(all_samples) - len(gold_cat_samples)
+            X_cv = X_all[gold_offset:]
+            y_cv = [c for _, c, _ in gold_cat_samples]
+            w_cv = [1.0 for _ in gold_cat_samples]
+            X_aux = X_all[: len(seed_samples)] if seed_samples else None
+            y_aux = [c for _, c, _ in seed_samples] if seed_samples else None
+            w_aux = [1.0 for _ in seed_samples] if seed_samples else None
+            cv_accuracy = _evaluate_semantic_cv(
+                X_cv,
+                y_cv,
+                w_cv,
+                classes=CLASSES,
+                aux_X=X_aux,
+                aux_labels=y_aux,
+                aux_weights=w_aux,
+            )
+        else:
+            cv_accuracy = _evaluate_semantic_cv(X_all, all_labels, all_weights, classes=CLASSES)
+
+        del_texts = [t for t, _, _ in all_del_samples]
+        X_del = embed_texts(del_texts, model_name=embedding_model, use_cache=True)
+        delegation_head_payload: dict[str, Any] | None = None
+        if X_del is not None and len(all_del_samples) >= 2:
+            del_labels = [c for _, c, _ in all_del_samples]
+            del_weights = [w for _, _, w in all_del_samples]
+            del_head = _fit_semantic_arrays(X_del, del_labels, del_weights, classes=("delegate", "single"))
+            delegation_head_payload = _serialize_semantic_head(del_head)
+
+        algorithm = "semantic_router_onnx"
+        accuracy = cv_accuracy
+        payload: dict[str, Any] = {
+            "version": 3,
+            "algorithm": algorithm,
+            "embedding_model": embedding_model,
+            "trained_at": trained_at,
+            "classes": list(CLASSES),
+            "semantic_head": _serialize_semantic_head(cat_head),
+            "delegation_head": delegation_head_payload,
+            "metrics": {
+                "samples_total": len(all_samples),
+                "from_sessions": len(session_samples),
+                "from_telemetry": len(telemetry_samples),
+                "from_seeds": len(seed_samples),
+                "from_gold": len(gold_cat_samples),
+                "from_extra": len(parsed_extra),
+                "accuracy": accuracy,
+                "cv_accuracy": cv_accuracy,
+            },
+        }
+    else:
+        fitted = _fit_nb(all_samples, classes=CLASSES)
+        cv_accuracy = _evaluate_accuracy(gold_cat_samples if len(gold_cat_samples) >= 10 else all_samples, fitted)
+        delegation_model = _fit_nb(all_del_samples, classes=("delegate", "single"))
+        algorithm = "multinomial_nb_unigram_bigram"
+        accuracy = cv_accuracy
+        payload = {
+            "version": 2,
+            "algorithm": algorithm,
+            "trained_at": trained_at,
+            "classes": list(CLASSES),
+            **fitted,
+            "delegation_model": delegation_model,
+            "metrics": {
+                "samples_total": len(all_samples),
+                "from_sessions": len(session_samples),
+                "from_telemetry": len(telemetry_samples),
+                "from_seeds": len(seed_samples),
+                "from_gold": len(gold_cat_samples),
+                "from_extra": len(parsed_extra),
+                "accuracy": accuracy,
+                "cv_accuracy": cv_accuracy,
+            },
+        }
+
     model_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
         newline="\n",
     )
 
-    # Measure real inference latency against the freshly saved model.
+    # Warm up once, then measure real single-query CPU inference latency.
     probe_prompts = [
         "sunucuyu başlat",
         "loglara bak",
@@ -648,12 +928,15 @@ def train_decision_model(
         "yeni endpoint ekle ve test yaz",
         "race condition ve deadlock kök neden analizi",
     ]
+    classify_task(probe_prompts[0])
     t0 = time.perf_counter()
     for p in probe_prompts:
         classify_task(p)
     avg_latency_ms = round(((time.perf_counter() - t0) * 1000.0) / len(probe_prompts), 3)
 
     return {
+        "algorithm": algorithm,
+        "embedding_model": embedding_model if algorithm == "semantic_router_onnx" else None,
         "samples_total": len(all_samples),
         "from_sessions": len(session_samples),
         "from_telemetry": len(telemetry_samples),
@@ -661,6 +944,7 @@ def train_decision_model(
         "from_gold": len(gold_cat_samples),
         "from_extra": len(parsed_extra),
         "accuracy": accuracy,
+        "cv_accuracy": cv_accuracy,
         "avg_latency_ms": avg_latency_ms,
         "model_path": str(model_path),
         "trained_at": trained_at,

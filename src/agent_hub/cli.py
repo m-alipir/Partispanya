@@ -192,12 +192,13 @@ def _cmd_train(args: argparse.Namespace) -> int:
 
     print("Decision Model Trained")
     print("-" * 40)
+    print(f"  Algorithm       : {metrics.get('algorithm', 'unknown')} ({metrics.get('embedding_model') or 'lexical'})")
     print(
         f"  Samples total   : {metrics.get('samples_total', 0)} "
         f"(seeds={metrics.get('from_seeds', 0)}, gold={metrics.get('from_gold', 0)}, "
         f"sessions={metrics.get('from_sessions', 0)}, telemetry={metrics.get('from_telemetry', 0)})"
     )
-    print(f"  CV accuracy     : {float(metrics.get('accuracy', 0.0)) * 100:.1f}%")
+    print(f"  CV accuracy     : {float(metrics.get('cv_accuracy', metrics.get('accuracy', 0.0))) * 100:.1f}%")
     print(f"  Avg latency     : {metrics.get('avg_latency_ms', 0.0):.3f} ms")
     print(f"  Model path      : {metrics.get('model_path', '')}")
     return 0

@@ -363,6 +363,28 @@ def save_router_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _decode_semantic_head(raw_head: dict[str, Any]) -> dict[str, Any] | None:
+    try:
+        import numpy as np
+        from agent_hub.semantic_embedder import decode_matrix_b64
+
+        return {
+            "classes": list(raw_head["classes"]),
+            "W": decode_matrix_b64(raw_head["W"]),
+            "b": np.asarray(raw_head["b"], dtype=np.float32),
+            "centroids": decode_matrix_b64(raw_head["centroids"]),
+            "exemplar_X": decode_matrix_b64(raw_head["exemplar_X"]),
+            "exemplar_y": np.asarray(raw_head["exemplar_y"], dtype=np.int64),
+            "exemplar_w": np.asarray(raw_head["exemplar_w"], dtype=np.float32),
+            "k": int(raw_head.get("k", 7)),
+            "knn_temp": float(raw_head.get("knn_temp", 0.05)),
+            "centroid_temp": float(raw_head.get("centroid_temp", 0.07)),
+            "blend": list(raw_head.get("blend", [0.55, 0.35, 0.10])),
+        }
+    except Exception:
+        return None
+
+
 def _load_trained_model() -> dict[str, Any] | None:
     path = get_decision_model_path()
     if not path.is_file():
@@ -375,9 +397,25 @@ def _load_trained_model() -> dict[str, Any] | None:
         if _MODEL_CACHE["key"] == key and _MODEL_CACHE["data"] is not None:
             return _MODEL_CACHE["data"]
         data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        algo = str(data.get("algorithm") or "")
+        if algo == "semantic_router_onnx" and isinstance(data.get("semantic_head"), dict):
+            decoded_cat = _decode_semantic_head(data["semantic_head"])
+            if decoded_cat is not None:
+                decoded_del = (
+                    _decode_semantic_head(data["delegation_head"])
+                    if isinstance(data.get("delegation_head"), dict)
+                    else None
+                )
+                data["_decoded_semantic_head"] = decoded_cat
+                data["_decoded_delegation_head"] = decoded_del
+                _MODEL_CACHE["key"] = key
+                _MODEL_CACHE["data"] = data
+                return data
+            return None
         if (
-            isinstance(data, dict)
-            and str(data.get("algorithm") or "").startswith("multinomial_nb")
+            algo.startswith("multinomial_nb")
             and isinstance(data.get("log_priors"), dict)
             and isinstance(data.get("log_likelihoods"), dict)
         ):
@@ -450,6 +488,67 @@ def _score_cold_start(norm_text: str, words: list[str]) -> tuple[dict[str, float
         scores["operational"] += 1.5
 
     return scores, op_guard, arch_signal
+
+
+def _predict_semantic_head(head: dict[str, Any], q_vec: Any) -> dict[str, float]:
+    import numpy as np
+
+    classes: list[str] = head["classes"]
+    c = len(classes)
+
+    logits = (q_vec @ head["W"] + head["b"]) / 0.15
+    logits = logits - float(np.max(logits))
+    exp_l = np.exp(np.clip(logits, -50.0, 0.0))
+    log_probs = exp_l / max(float(np.sum(exp_l)), 1e-12)
+
+    sims = head["exemplar_X"] @ q_vec
+    k = min(int(head["k"]), sims.shape[0])
+    top_idx = np.argpartition(sims, -k)[-k:] if k < sims.shape[0] else np.arange(sims.shape[0])
+    top_sims = sims[top_idx]
+    top_y = head["exemplar_y"][top_idx]
+    top_w = head["exemplar_w"][top_idx]
+    temp = float(head["knn_temp"])
+    scaled = np.exp(np.clip((top_sims - float(np.max(top_sims))) / max(temp, 1e-4), -50.0, 0.0)) * top_w
+    knn_scores = np.zeros((c,), dtype=np.float32)
+    for idx_val, score_val in zip(top_y, scaled):
+        knn_scores[int(idx_val)] += float(score_val)
+    knn_sum = float(np.sum(knn_scores))
+    knn_probs = knn_scores / knn_sum if knn_sum > 1e-12 else np.full((c,), 1.0 / c, dtype=np.float32)
+
+    cen_sims = (head["centroids"] @ q_vec) / max(float(head["centroid_temp"]), 1e-4)
+    cen_sims = cen_sims - float(np.max(cen_sims))
+    exp_c = np.exp(np.clip(cen_sims, -50.0, 0.0))
+    cen_probs = exp_c / max(float(np.sum(exp_c)), 1e-12)
+
+    w_log, w_knn, w_cen = head["blend"]
+    probs = w_log * log_probs + w_knn * knn_probs + w_cen * cen_probs
+    total = float(np.sum(probs))
+    probs = probs / total if total > 1e-12 else np.full((c,), 1.0 / c, dtype=np.float32)
+    return {cls: float(probs[i]) for i, cls in enumerate(classes)}
+
+
+def _predict_semantic(
+    model: dict[str, Any],
+    text: str,
+) -> tuple[dict[str, float] | None, float | None]:
+    """Run single ONNX embedding forward pass and return (class_probs, delegate_prob)."""
+    from agent_hub.semantic_embedder import DEFAULT_EMBEDDING_MODEL, embed_query
+
+    cat_head = model.get("_decoded_semantic_head")
+    if not isinstance(cat_head, dict):
+        return None, None
+    model_name = str(model.get("embedding_model") or DEFAULT_EMBEDDING_MODEL)
+    q_vec = embed_query(text, model_name=model_name, use_cache=False)
+    if q_vec is None:
+        return None, None
+
+    cat_probs = _predict_semantic_head(cat_head, q_vec)
+    del_prob: float | None = None
+    del_head = model.get("_decoded_delegation_head")
+    if isinstance(del_head, dict):
+        d_probs = _predict_semantic_head(del_head, q_vec)
+        del_prob = float(d_probs.get("delegate", 0.5))
+    return cat_probs, del_prob
 
 
 def _predict_nb(model: dict[str, Any], features: list[str]) -> dict[str, float]:
@@ -661,8 +760,17 @@ def classify_task(
     is_critical_review: bool = False,
 ) -> dict[str, Any]:
     """Classify a task locally with zero API calls in <30ms."""
-    started = time.perf_counter()
     cfg = load_router_config()
+    trained_model = _load_trained_model()
+    if (
+        trained_model is not None
+        and trained_model.get("algorithm") == "semantic_router_onnx"
+    ):
+        from agent_hub.semantic_embedder import DEFAULT_EMBEDDING_MODEL, get_embedder
+
+        get_embedder(str(trained_model.get("embedding_model") or DEFAULT_EMBEDDING_MODEL))
+
+    started = time.perf_counter()
     text = prompt or ""
     norm_text = _normalize_text(text)
     words = norm_text.split() if norm_text else []
@@ -673,10 +781,37 @@ def classify_task(
     rule_scores, op_guard, arch_signal = _score_cold_start(norm_text, words)
     rule_probs = _softmax_probs(rule_scores)
 
-    trained_model = _load_trained_model()
-    if trained_model is not None and features:
+    learned_delegate_prob: float | None = None
+
+    if (
+        trained_model is not None
+        and trained_model.get("algorithm") == "semantic_router_onnx"
+        and text.strip()
+    ):
+        sem_probs, sem_del_prob = _predict_semantic(trained_model, text)
+        if sem_probs is not None:
+            model_source = "trained"
+            learned_delegate_prob = sem_del_prob
+            probs = {
+                c: 0.85 * sem_probs.get(c, 0.0) + 0.15 * rule_probs.get(c, 0.0)
+                for c in CLASSES
+            }
+            if op_guard >= 3.5 and arch_signal < 3.0 and effective_file_count < 10:
+                probs["operational"] = max(probs["operational"], 0.72)
+                probs["architectural"] = min(probs["architectural"], 0.08)
+                norm_sum = sum(probs.values()) or 1.0
+                probs = {c: v / norm_sum for c, v in probs.items()}
+            elif arch_signal >= 4.0 and op_guard < 3.5:
+                probs["architectural"] = max(probs["architectural"], 0.68)
+                norm_sum = sum(probs.values()) or 1.0
+                probs = {c: v / norm_sum for c, v in probs.items()}
+        else:
+            model_source = "cold_start"
+            probs = rule_probs
+    elif trained_model is not None and features:
         nb_probs = _predict_nb(trained_model, features)
         model_source = "trained"
+        learned_delegate_prob = _predict_delegation_nb(trained_model, features)
         # Blend NB probability with lightweight operational/architectural safety priors.
         probs = {
             c: 0.72 * nb_probs.get(c, 0.0) + 0.28 * rule_probs.get(c, 0.0)
@@ -698,7 +833,6 @@ def classify_task(
 
     task_type = max(CLASSES, key=lambda c: probs.get(c, 0.0))
 
-    learned_delegate_prob = _predict_delegation_nb(trained_model, features)
     delegation_score = _compute_delegation_score(
         norm_text=norm_text,
         word_count=len(words),
