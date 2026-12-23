@@ -28,7 +28,7 @@ from agent_hub.sync_manager import (
     rollback_sync,
 )
 from agent_hub.telemetry import summarize_telemetry
-from agent_hub.trainer import train_decision_model
+from agent_hub.trainer import export_unlabeled_prompts, train_decision_model
 
 
 def _repo_adapters_dir() -> Path:
@@ -171,6 +171,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
     metrics = train_decision_model(
         sessions_dir=args.sessions_dir,
         telemetry_path=args.telemetry,
+        gold_file=args.gold_file,
     )
     if args.json:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
@@ -178,10 +179,30 @@ def _cmd_train(args: argparse.Namespace) -> int:
 
     print("Decision Model Trained")
     print("-" * 40)
-    print(f"  Samples total   : {metrics.get('samples_total', 0)} (seeds={metrics.get('from_seeds', 0)}, sessions={metrics.get('from_sessions', 0)}, telemetry={metrics.get('from_telemetry', 0)})")
+    print(
+        f"  Samples total   : {metrics.get('samples_total', 0)} "
+        f"(seeds={metrics.get('from_seeds', 0)}, gold={metrics.get('from_gold', 0)}, "
+        f"sessions={metrics.get('from_sessions', 0)}, telemetry={metrics.get('from_telemetry', 0)})"
+    )
     print(f"  CV accuracy     : {float(metrics.get('accuracy', 0.0)) * 100:.1f}%")
     print(f"  Avg latency     : {metrics.get('avg_latency_ms', 0.0):.3f} ms")
     print(f"  Model path      : {metrics.get('model_path', '')}")
+    return 0
+
+
+def _cmd_export_prompts(args: argparse.Namespace) -> int:
+    result = export_unlabeled_prompts(
+        sessions_dir=args.sessions_dir,
+        output_path=args.output,
+        max_prompts=args.max_prompts,
+        max_chars_per_prompt=args.max_chars,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Exported {result['exported_count']} unique prompts ({result['total_bytes']} bytes) from {result['sessions_scanned']} sessions")
+    print(f"  Output: {result['output_path']}")
     return 0
 
 
@@ -260,11 +281,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON.")
     p_doc.set_defaults(func=_cmd_doctor)
 
-    p_train = sub.add_parser("train", help="Train local decision model from sessions, telemetry, and seed corpus.")
+    p_train = sub.add_parser("train", help="Train local decision model from sessions, telemetry, gold_training, and seed corpus.")
     p_train.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
     p_train.add_argument("--telemetry", default=None, help="Optional telemetry.jsonl path.")
+    p_train.add_argument("--gold-file", default=None, help="Optional gold_training.jsonl path (default: ~/.agent-hub/models/gold_training.jsonl).")
     p_train.add_argument("--json", action="store_true", help="Output training metrics as JSON.")
     p_train.set_defaults(func=_cmd_train)
+
+    p_exp = sub.add_parser("export-prompts", help="Extract clean unique user prompts (<80KB) from Codex sessions for Teacher labeling.")
+    p_exp.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
+    p_exp.add_argument("--output", default=None, help="Optional output JSONL path (default: ~/.agent-hub/models/unlabeled_prompts.jsonl).")
+    p_exp.add_argument("--max-prompts", type=int, default=200, help="Max unique prompts (default: 200).")
+    p_exp.add_argument("--max-chars", type=int, default=500, help="Max chars per prompt (default: 500).")
+    p_exp.add_argument("--json", action="store_true", help="Output summary as JSON.")
+    p_exp.set_defaults(func=_cmd_export_prompts)
 
     p_route = sub.add_parser("route", help="Simulate local <30ms task classification and model routing.")
     p_route.add_argument("prompt", help="Task prompt to classify.")

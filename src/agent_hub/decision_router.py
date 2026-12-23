@@ -255,6 +255,17 @@ _DELEGATION_PHRASES: tuple[tuple[str, int], ...] = (
     ("tum referans", 32),
     ("subagent", 30),
     ("alt ajan", 30),
+    ("bastan kur", 30),
+    ("coklu modul", 34),
+    ("multi module", 34),
+    ("uctan uca", 32),
+    ("end to end", 30),
+    ("tum sistem", 34),
+    ("tum katman", 34),
+    ("katmanli", 26),
+    ("yeniden tasarla", 30),
+    ("birden fazla", 24),
+    ("cross cutting", 32),
 )
 
 
@@ -366,7 +377,7 @@ def _load_trained_model() -> dict[str, Any] | None:
         data = json.loads(path.read_text(encoding="utf-8"))
         if (
             isinstance(data, dict)
-            and data.get("algorithm") == "multinomial_nb"
+            and str(data.get("algorithm") or "").startswith("multinomial_nb")
             and isinstance(data.get("log_priors"), dict)
             and isinstance(data.get("log_likelihoods"), dict)
         ):
@@ -457,12 +468,37 @@ def _predict_nb(model: dict[str, Any], features: list[str]) -> dict[str, float]:
     return _softmax_probs(scores)
 
 
+def _predict_delegation_nb(model: dict[str, Any] | None, features: list[str]) -> float | None:
+    """Return learned delegation probability (0..1) if delegation_model is present."""
+    if not model or not features:
+        return None
+    d_model = model.get("delegation_model")
+    if not isinstance(d_model, dict):
+        return None
+    log_priors = d_model.get("log_priors") or {}
+    log_likelihoods = d_model.get("log_likelihoods") or {}
+    default_ll = d_model.get("default_log_likelihood") or {}
+    if "delegate" not in log_priors or "single" not in log_priors:
+        return None
+    scores: dict[str, float] = {}
+    for cls in ("delegate", "single"):
+        total = float(log_priors.get(cls, -0.693))
+        cls_ll = log_likelihoods.get(cls) or {}
+        fallback = float(default_ll.get(cls, -8.5))
+        for feat in features:
+            total += float(cls_ll.get(feat, fallback))
+        scores[cls] = total
+    probs = _softmax_probs(scores)
+    return probs.get("delegate")
+
+
 def _compute_delegation_score(
     norm_text: str,
     word_count: int,
     path_count: int,
     file_count: int,
     task_type: str,
+    learned_delegate_prob: float | None = None,
 ) -> int:
     score = 12
     matched_delegation = False
@@ -472,22 +508,22 @@ def _compute_delegation_score(
             matched_delegation = True
 
     if file_count >= 50:
-        score += 55
-    elif file_count >= 20:
-        score += 45
+        score += 58
+    elif file_count >= 15:
+        score += 48
     elif file_count >= 10:
-        score += 36
+        score += 40
     elif file_count >= 5:
-        score += 20
+        score += 24
     elif file_count >= 2:
-        score += 8
+        score += 10
 
     if path_count >= 8:
-        score += 35
+        score += 36
     elif path_count >= 4:
-        score += 22
+        score += 24
     elif path_count >= 2:
-        score += 10
+        score += 12
 
     # Multi-step connectors ("sonra", "ardindan", "ayrica", "1.", "2.", "3.")
     step_markers = sum(
@@ -495,7 +531,7 @@ def _compute_delegation_score(
         if marker in f" {norm_text} "
     )
     if step_markers >= 2:
-        score += 22
+        score += 24
     elif step_markers == 1:
         score += 10
 
@@ -504,11 +540,33 @@ def _compute_delegation_score(
     elif word_count >= 20:
         score += 8
 
-    if task_type == "operational" and not matched_delegation and file_count < 10 and path_count < 4:
+    # Blend learned Teacher-Student delegation probability when available
+    if learned_delegate_prob is not None:
+        learned_score = int(round(learned_delegate_prob * 100.0))
+        score = int(round(0.70 * score + 0.30 * learned_score))
+
+    # Calibrated guardrails:
+    # - Simple single-file/non-architectural tasks stay < 45%
+    if (
+        task_type != "architectural"
+        and not matched_delegation
+        and file_count <= 1
+        and path_count <= 1
+        and step_markers == 0
+    ):
         score = min(score, 40)
 
+    if task_type == "operational" and not matched_delegation and file_count < 10 and path_count < 4:
+        score = min(score, 38)
+
+    # - Multi-file or multi-module architectural tasks reliably trigger delegation (>= 78%)
     if task_type == "architectural":
-        score = max(score, 52)
+        if file_count >= 10 or path_count >= 4 or (matched_delegation and (file_count >= 3 or step_markers >= 1)):
+            score = max(score, 82)
+        elif file_count >= 5 or path_count >= 2 or matched_delegation or step_markers >= 1:
+            score = max(score, 78)
+        else:
+            score = max(score, 58)
 
     return max(0, min(100, int(score)))
 
@@ -592,12 +650,14 @@ def classify_task(
 
     task_type = max(CLASSES, key=lambda c: probs.get(c, 0.0))
 
+    learned_delegate_prob = _predict_delegation_nb(trained_model, features)
     delegation_score = _compute_delegation_score(
         norm_text=norm_text,
         word_count=len(words),
         path_count=len(paths),
         file_count=effective_file_count,
         task_type=task_type,
+        learned_delegate_prob=learned_delegate_prob,
     )
     delegation_threshold = int(cfg["delegation_threshold"])
     heavy_threshold = int(cfg["heavy_model_threshold"])

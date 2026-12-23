@@ -134,6 +134,7 @@ def hub_project(
             model_hint=_model_hint(),
             cache_hit=False,
         )
+        _safe_touch_activity()
         return text
 
     result = hub_project_action(
@@ -149,6 +150,7 @@ def hub_project(
         model_hint=_model_hint(),
         cache_hit=False,
     )
+    _safe_touch_activity()
     return str(result["text"])
 
 

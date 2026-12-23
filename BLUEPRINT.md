@@ -84,3 +84,28 @@ Sadece izole mock testleriyle "bitti" demek yasaktır. Teslimden önce şu 5 ger
 3. **Proje & Graphify Akışı:** Bir test projesinde `hub init` + `graphify` entegrasyonunun `.agent-hub/` yapısını ve mimari özeti sorunsuz ürettiği, TTL aşımını yakaladığı.
 4. **Sync & Backup Güvenliği:** İzole/geçici config dizinleri üzerinde `apply` ve `rollback` işleminin yedek alarak hatasız çalıştığı ve hook'ların gerçekten `hooks.jsonl`'e kayıt düşürdüğü.
 5. **Görsel Arayüz (`hub ui`):** Sunucunun gerçekten ayağa kalktığı, API uçlarının ve arayüz ekranlarının canlı telemetri/ayar verisiyle hatasız açıldığı.
+
+---
+
+## 5. Faz 3 (Son Düzlük): Teacher-Student Eğitim Hattı, Kalibrasyon ve Canlıya Alma
+
+Bağımsız E2E denetiminde (`17bd80f` üzerinde) tespit edilen son eksikler giderilecek, **Codex `gpt-6.3-astra` Öğretmen-Öğrenci (Knowledge Distillation) eğitim hattı** hazırlanacak ve sistem yedekli olarak canlıya bağlanacaktır:
+
+1. **Karar Modeli Kalibrasyonu + Teacher-Student Veri Hattı (`decision_router.py`, `trainer.py`, `cli.py`):**
+   - *Bulgu:* Seed veriyle 5-fold CV doğruluğu `%68.4`'te kalıyor ve 18 dosyalı çoklu modül mimari görevde `delegation_score = %52` çıktığı için (`%75` eşiği altında) otomatik sub-agent bölme tetiklenmiyor.
+   - *Yapılacak A (Model & Skor Geliştirmesi):* Unigram + bigram (iki kelimelik Türkçe/İngilizce kalıplar: `"sunucuyu başlat"`, `"baştan kur"`, `"tüm modüller"`, vb.) özelliklerini destekle. Çok dosyalı/çok adımlı/mimari görevlerde `delegation_score >= %78` üretecek, tekil basit işlerde `< %45` tutacak şekilde hem kural ağırlıklarını hem de öğrenilebilir `should_delegate` sınıflandırıcısını kalibre et.
+   - *Yapılacak B (`hub export-prompts` — Sıfır Token'lı Süzücü):* Bir sonraki adımda Codex `gpt-6.3-astra`'nın (ham GB'larca log okuyup kota yakmadan) altın etiketleme yapabilmesi için `C:\Users\Mali\.codex\sessions` altındaki gerçek oturumlardan sistem/kural şablonlarını temizleyip yalnızca benzersiz kullanıcı isteklerini (`max 200` satır, her biri `<=500` kr, toplam `<80 KB`) süzen `hub export-prompts` komutunu ekle ve çalıştırarak `C:\Users\Mali\.agent-hub\models\unlabeled_prompts.jsonl` dosyasını üret. Satır şeması:
+     `{"id": "p_001", "prompt": "...", "observed_steps": 12, "observed_files_touched": 3, "project_hint": "..."}`
+   - *Yapılacak C (`hub train --gold-file` Desteği + Başlangıç Eğitimi):* `hub train` komutuna `C:\Users\Mali\.agent-hub\models\gold_training.jsonl` (`{"prompt": "...", "category": "operational|standard|architectural", "should_delegate": true|false, "delegation_target_score": 0-100, "weight": 3.0}`) dosyasını yüksek ağırlıkla okuyup eğitme desteği ekle (`hub ui` eğitim butonu da bu dosya varsa otomatik kullansın). Şimdilik başlangıç modelini de eğitip `C:\Users\Mali\.agent-hub\models\decision_model.json` olarak diske kaydet.
+2. **Eksik Sync ve TTL Detayları (`sync_manager.py`, `project_graph.py`, `server.py`):**
+   - `sync_manager.py` içine `C:\Users\Mali\.codex\hooks.json` matcher kontrolü ve `.bak` yedekli güncellemesini ekle (`write_stdin` ve shell araçlarını kapsayacak şekilde, `rollback` listesine dahil).
+   - Her `hub_*` MCP aracı çağrısında ilgili projenin `touch_activity` zaman damgasını otomatik güncelle ki aktif çalışılan oturumda yanlış TTL uyarısı çıkmasın.
+3. **Proje Öz-Haritalaması (`hub init` + `graphify`):**
+   - `Partispanya` kökünde `hub init` ve `C:\Users\Mali\.local\bin\graphify.exe` çalıştırarak `graphify-out/GRAPH_REPORT.md` ve `.agent-hub/arch.md` çıktılarının gerçekten oluşmasını sağla (`graphify-out/` `.gitignore`'da kalsın, `.agent-hub/` mimari özeti doğrulansın).
+4. **Güvenli Canlıya Bağlama (`hub sync` — Gerçek Ortam Aktivasyonu):**
+   - **Kesin Kural:** Hiçbir global veya yerel `AGENTS.md` dosyasını otomatik değiştirme! Değiştirilecek her global config dosyasının (`~/.codex/config.toml`, `~/.codex/hooks/*`, `~/.codex/hooks.json`, `~/.gemini/config/mcp_config.json`, varsa `~/.config/opencode/opencode.json`) önce `~/.agent-hub/backups/` altına tam `.bak` yedeğini al ve doğrula.
+   - `agent-hub` MCP sunucusunu `Partispanya\.venv\Scripts\python.exe` tam yoluyla Codex, Antigravity ve OpenCode'a bağla; Codex `optimized` profilinde kodlama dışı şişkin pluginleri (`pdf`, `spreadsheets`, `presentations` vb.) kapatıp varsayılan ağır `gpt-6.1-terra` modelini `gpt-6-luna` yap.
+   - `C:\Users\Mali\.gemini\config\hooks\token_guard.py` sistem korumalı olduğu için zorla yazma; kullanıcının kendi terminalinde tek satırda çalıştıracağı `Copy-Item` komutunu raporun sonunda hazır ver.
+5. **Düşük Token'lı Canlı Doğrulama:**
+   - Canlıya aldıktan sonra tek geçişte: (a) `unlabeled_prompts.jsonl` dosyasının kaç gerçek prompt ile üretildiğini ve boyutunu (<80KB), (b) canlı `~/.codex/hooks/codex-pre-cmd.mjs`'ye örnek JSON gönderip `~/.agent-hub/logs/hooks.jsonl` içine gerçek kayıt düştüğünü, (c) kalibre edilmiş modelin 3 farklı görevde (`operasyonel`, `tek dosya`, `çoklu modül mimari`) hem pahalı model kilidini hem `delegation_score >= %75` tetikleyicisini çalıştırdığını, (d) `pytest -q` testlerinin geçtiğini doğrula ve `origin/main`'e push et.
+

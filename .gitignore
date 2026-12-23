@@ -17,6 +17,7 @@ venv/
 
 # Local runtime state
 .agent-hub/
+graphify-out/
 *.sqlite3
 *.sqlite3-journal
 *.sqlite3-wal

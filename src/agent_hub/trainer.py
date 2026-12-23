@@ -233,31 +233,39 @@ def _parse_extra_samples(extra_samples: list[Any] | None) -> list[tuple[str, str
     return parsed
 
 
-def _fit_nb(samples: list[tuple[str, str]], alpha: float = 1.0) -> dict[str, Any]:
-    class_doc_counts: Counter[str] = Counter()
-    class_token_counts: dict[str, Counter[str]] = {c: Counter() for c in CLASSES}
-    class_total_tokens: Counter[str] = Counter()
+def _fit_nb(
+    samples: list[tuple[str, str, float]] | list[tuple[str, str]],
+    classes: tuple[str, ...] = CLASSES,
+    alpha: float = 1.0,
+) -> dict[str, Any]:
+    class_doc_counts: dict[str, float] = {c: 0.0 for c in classes}
+    class_token_counts: dict[str, dict[str, float]] = {c: defaultdict(float) for c in classes}
+    class_total_tokens: dict[str, float] = {c: 0.0 for c in classes}
     vocab: set[str] = set()
 
-    for text, label in samples:
-        if label not in CLASSES:
+    for item in samples:
+        if len(item) == 3:
+            text, label, weight = item[0], item[1], float(item[2])
+        else:
+            text, label, weight = item[0], item[1], 1.0
+        if label not in classes or weight <= 0:
             continue
         feats = tokenize(text)
-        class_doc_counts[label] += 1
+        class_doc_counts[label] += weight
         for feat in feats:
-            class_token_counts[label][feat] += 1
-            class_total_tokens[label] += 1
+            class_token_counts[label][feat] += weight
+            class_total_tokens[label] += weight
             vocab.add(feat)
 
-    total_docs = sum(class_doc_counts.values()) or 1
+    total_docs = sum(class_doc_counts.values()) or 1.0
     vocab_size = max(len(vocab), 1)
     log_priors: dict[str, float] = {}
     log_likelihoods: dict[str, dict[str, float]] = {}
     default_ll: dict[str, float] = {}
 
-    for cls in CLASSES:
+    for cls in classes:
         log_priors[cls] = round(
-            math.log((class_doc_counts[cls] + alpha) / (total_docs + alpha * len(CLASSES))),
+            math.log((class_doc_counts[cls] + alpha) / (total_docs + alpha * len(classes))),
             6,
         )
         denom = class_total_tokens[cls] + alpha * vocab_size
@@ -272,20 +280,20 @@ def _fit_nb(samples: list[tuple[str, str]], alpha: float = 1.0) -> dict[str, Any
         "log_likelihoods": log_likelihoods,
         "default_log_likelihood": default_ll,
         "vocab_size": vocab_size,
-        "class_counts": {c: int(class_doc_counts[c]) for c in CLASSES},
-        "total_docs": total_docs,
+        "class_counts": {c: round(class_doc_counts[c], 2) for c in classes},
+        "total_docs": round(total_docs, 2),
         "alpha": alpha,
     }
 
 
-def _predict_fit(model: dict[str, Any], text: str) -> str:
+def _predict_fit(model: dict[str, Any], text: str, classes: tuple[str, ...] = CLASSES) -> str:
     feats = tokenize(text)
     log_priors = model["log_priors"]
     log_likelihoods = model["log_likelihoods"]
     default_ll = model["default_log_likelihood"]
-    best_cls = CLASSES[0]
+    best_cls = classes[0]
     best_score = -math.inf
-    for cls in CLASSES:
+    for cls in classes:
         score = float(log_priors.get(cls, -1.1))
         cls_ll = log_likelihoods.get(cls, {})
         fallback = float(default_ll.get(cls, -8.5))
@@ -297,17 +305,17 @@ def _predict_fit(model: dict[str, Any], text: str) -> str:
     return best_cls
 
 
-def _evaluate_accuracy(samples: list[tuple[str, str]], model: dict[str, Any]) -> float:
+def _evaluate_accuracy(samples: list[tuple[str, str, float]], model: dict[str, Any]) -> float:
     """Compute deterministic 5-fold CV accuracy when feasible, else train accuracy."""
     if len(samples) < 10:
-        correct = sum(1 for text, label in samples if _predict_fit(model, text) == label)
+        correct = sum(1 for text, label, _ in samples if _predict_fit(model, text) == label)
         return round(correct / max(len(samples), 1), 4)
 
-    by_class: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    by_class: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
     for item in samples:
         by_class[item[1]].append(item)
 
-    folds: list[list[tuple[str, str]]] = [[] for _ in range(5)]
+    folds: list[list[tuple[str, str, float]]] = [[] for _ in range(5)]
     for cls in CLASSES:
         for idx, item in enumerate(by_class[cls]):
             folds[idx % 5].append(item)
@@ -318,24 +326,258 @@ def _evaluate_accuracy(samples: list[tuple[str, str]], model: dict[str, Any]) ->
         val_set = folds[fold_idx]
         if not val_set:
             continue
-        train_set: list[tuple[str, str]] = []
+        train_set: list[tuple[str, str, float]] = []
         for other_idx in range(5):
             if other_idx != fold_idx:
                 train_set.extend(folds[other_idx])
         fold_model = _fit_nb(train_set)
-        for text, label in val_set:
+        for text, label, _ in val_set:
             if _predict_fit(fold_model, text) == label:
                 correct += 1
             total += 1
     return round(correct / max(total, 1), 4)
 
 
+GOLD_TRAINING_FILENAME = "gold_training.jsonl"
+UNLABELED_PROMPTS_FILENAME = "unlabeled_prompts.jsonl"
+
+_DELEGATE_SEED_HINTS = (
+    "tum ",
+    "tüm ",
+    "all ",
+    "entire ",
+    "whole ",
+    "across ",
+    "paralel",
+    "parallel",
+    "subagent",
+    "alt ajan",
+    "cok adim",
+    "çok adım",
+    "multi-step",
+    "multi step",
+    "coklu modul",
+    "çoklu modül",
+    "bastan kur",
+    "baştan kur",
+    "uctan uca",
+    "uçtan uca",
+    "mimari",
+    "architect",
+    "migration",
+    "deadlock",
+    "race condition",
+)
+
+_SYSTEM_BOILERPLATE_PREFIXES = (
+    "<instructions>",
+    "<environment_context>",
+    "<system_message>",
+    "<turn_aborted>",
+    "<collaboration_mode>",
+    "# agents.md",
+    "# global antigravity",
+    "you are ",
+    "act as ",
+    "<user_rules>",
+    "<identity>",
+)
+
+
+def _infer_seed_delegation(text: str, label: str) -> str:
+    low = text.lower()
+    if label == "architectural" or any(h in low for h in _DELEGATE_SEED_HINTS):
+        return "delegate"
+    return "single"
+
+
+def _load_gold_samples(
+    gold_path: Path,
+) -> tuple[list[tuple[str, str, float]], list[tuple[str, str, float]]]:
+    """Load Teacher-Student gold_training.jsonl with sample weights."""
+    cat_samples: list[tuple[str, str, float]] = []
+    del_samples: list[tuple[str, str, float]] = []
+    if not gold_path.is_file():
+        return cat_samples, del_samples
+    try:
+        for line in gold_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            prompt = str(obj.get("prompt") or "").strip()
+            if not prompt:
+                continue
+            category = str(obj.get("category") or obj.get("label") or "").strip().lower()
+            weight = float(obj.get("weight", 3.0) or 3.0)
+            if category in CLASSES:
+                cat_samples.append((prompt, category, weight))
+            if "should_delegate" in obj:
+                del_label = "delegate" if bool(obj["should_delegate"]) else "single"
+                del_samples.append((prompt, del_label, weight))
+            elif "delegation_target_score" in obj:
+                del_label = "delegate" if float(obj["delegation_target_score"]) >= 75 else "single"
+                del_samples.append((prompt, del_label, weight))
+    except OSError:
+        return cat_samples, del_samples
+    return cat_samples, del_samples
+
+
+def _clean_user_prompt(raw: str, max_chars: int = 500) -> str | None:
+    """Strip system/instruction boilerplate and return clean user prompt or None."""
+    text = raw.strip()
+    if not text:
+        return None
+    # Unwrap <USER_REQUEST> if present
+    if "<USER_REQUEST>" in text and "</USER_REQUEST>" in text:
+        start = text.index("<USER_REQUEST>") + len("<USER_REQUEST>")
+        end = text.index("</USER_REQUEST>", start)
+        text = text[start:end].strip()
+    low = text.lower()
+    if any(low.startswith(pref) for pref in _SYSTEM_BOILERPLATE_PREFIXES):
+        return None
+    if "<environment_context>" in low or "# agents.md instructions" in low:
+        return None
+    # Collapse whitespace
+    cleaned = " ".join(text.split())
+    if len(cleaned) < 12:
+        return None
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return cleaned
+
+
+def export_unlabeled_prompts(
+    sessions_dir: str | Path | None = None,
+    output_path: str | Path | None = None,
+    max_prompts: int = 200,
+    max_chars_per_prompt: int = 500,
+    max_total_bytes: int = 78_000,
+) -> dict[str, Any]:
+    """Extract clean unique user prompts from Codex sessions for Teacher-Student labeling (<80KB)."""
+    resolved_sessions = (
+        Path(sessions_dir).expanduser()
+        if sessions_dir is not None
+        else Path.home() / ".codex" / "sessions"
+    )
+    resolved_out = (
+        Path(output_path).expanduser()
+        if output_path is not None
+        else get_models_dir() / UNLABELED_PROMPTS_FILENAME
+    )
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+
+    rows: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    sessions_scanned = 0
+    total_bytes = 0
+
+    if resolved_sessions.is_dir():
+        jsonl_files = sorted(
+            resolved_sessions.rglob("*.jsonl"),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+        for path in jsonl_files:
+            if len(rows) >= max_prompts or total_bytes >= max_total_bytes:
+                break
+            sessions_scanned += 1
+            session_prompts: list[str] = []
+            observed_steps = 0
+            files_touched: set[str] = set()
+            project_hint = ""
+
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for raw_line in fh:
+                        raw_line = raw_line.strip()
+                        if not raw_line:
+                            continue
+                        try:
+                            obj = json.loads(raw_line)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+
+                        rec_type = str(obj.get("type") or "")
+                        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+
+                        if rec_type == "session_meta" and not project_hint:
+                            cwd = str(payload.get("cwd") or "")
+                            if cwd:
+                                project_hint = Path(cwd).name
+
+                        if rec_type in ("response_item", "event_msg") or obj.get("role"):
+                            observed_steps += 1
+
+                        # Track touched file paths roughly from tool calls
+                        if rec_type == "response_item" and payload.get("type") in ("function_call", "custom_tool_call"):
+                            args_str = str(payload.get("arguments") or payload.get("input") or "")
+                            for token in args_str.split():
+                                if ("/" in token or "\\" in token) and "." in token and len(token) < 120:
+                                    files_touched.add(token.strip("\"',{}[]()"))
+
+                        # Extract user message text
+                        role = str(obj.get("role") or payload.get("role") or "").lower()
+                        candidate_text = ""
+                        if rec_type == "event_msg" and payload.get("type") == "user_message":
+                            candidate_text = _extract_text(payload.get("message") or payload.get("text"))
+                        elif role == "user":
+                            candidate_text = _extract_text(
+                                obj.get("content") or payload.get("content") or obj.get("prompt")
+                            )
+                        if candidate_text:
+                            cleaned = _clean_user_prompt(candidate_text, max_chars=max_chars_per_prompt)
+                            if cleaned:
+                                session_prompts.append(cleaned)
+            except OSError:
+                continue
+
+            for prompt_text in session_prompts:
+                if len(rows) >= max_prompts:
+                    break
+                dedup_key = " ".join(prompt_text.lower().split())[:160]
+                if dedup_key in seen_keys:
+                    continue
+                row = {
+                    "id": f"p_{len(rows) + 1:03d}",
+                    "prompt": prompt_text,
+                    "observed_steps": max(1, observed_steps),
+                    "observed_files_touched": len(files_touched),
+                    "project_hint": project_hint or "unknown",
+                }
+                encoded = (json.dumps(row, ensure_ascii=False) + "\n").encode("utf-8")
+                if total_bytes + len(encoded) > max_total_bytes:
+                    break
+                seen_keys.add(dedup_key)
+                rows.append(row)
+                total_bytes += len(encoded)
+
+    content = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
+    resolved_out.write_text(content, encoding="utf-8", newline="\n")
+    actual_bytes = resolved_out.stat().st_size
+
+    return {
+        "output_path": str(resolved_out),
+        "exported_count": len(rows),
+        "total_bytes": actual_bytes,
+        "sessions_scanned": sessions_scanned,
+    }
+
+
 def train_decision_model(
     sessions_dir: str | Path | None = None,
     telemetry_path: str | Path | None = None,
+    gold_file: str | Path | None = None,
     extra_samples: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """Train Multinomial Naive Bayes decision model and save it to models/."""
+    """Train weighted unigram+bigram Multinomial NB decision + delegation models."""
     resolved_sessions = (
         Path(sessions_dir).expanduser()
         if sessions_dir is not None
@@ -346,31 +588,46 @@ def train_decision_model(
         if telemetry_path is not None
         else get_telemetry_log_path()
     )
+    resolved_gold = (
+        Path(gold_file).expanduser()
+        if gold_file is not None
+        else get_models_dir() / GOLD_TRAINING_FILENAME
+    )
 
-    seed_samples = list(BUILTIN_SEEDS)
-    session_samples = _load_session_samples(resolved_sessions)
-    telemetry_samples = _load_telemetry_samples(resolved_telemetry)
-    parsed_extra = _parse_extra_samples(extra_samples)
+    seed_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in BUILTIN_SEEDS]
+    session_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in _load_session_samples(resolved_sessions)]
+    telemetry_samples: list[tuple[str, str, float]] = [(t, c, 1.0) for t, c in _load_telemetry_samples(resolved_telemetry)]
+    parsed_extra: list[tuple[str, str, float]] = [(t, c, 1.5) for t, c in _parse_extra_samples(extra_samples)]
+    gold_cat_samples, gold_del_samples = _load_gold_samples(resolved_gold)
 
-    all_samples = seed_samples + session_samples + telemetry_samples + parsed_extra
-    fitted = _fit_nb(all_samples)
+    all_samples = seed_samples + session_samples + telemetry_samples + parsed_extra + gold_cat_samples
+    fitted = _fit_nb(all_samples, classes=CLASSES)
     accuracy = _evaluate_accuracy(all_samples, fitted)
-    trained_at = datetime.now(timezone.utc).isoformat()
 
+    # Train binary delegation classifier from seeds + gold labels
+    seed_del_samples: list[tuple[str, str, float]] = [
+        (t, _infer_seed_delegation(t, c), 1.0) for t, c, _ in seed_samples
+    ]
+    all_del_samples = seed_del_samples + gold_del_samples
+    delegation_model = _fit_nb(all_del_samples, classes=("delegate", "single"))
+
+    trained_at = datetime.now(timezone.utc).isoformat()
     model_path = get_models_dir() / DECISION_MODEL_FILENAME
     model_path.parent.mkdir(parents=True, exist_ok=True)
 
     payload: dict[str, Any] = {
-        "version": 1,
-        "algorithm": "multinomial_nb",
+        "version": 2,
+        "algorithm": "multinomial_nb_unigram_bigram",
         "trained_at": trained_at,
         "classes": list(CLASSES),
         **fitted,
+        "delegation_model": delegation_model,
         "metrics": {
             "samples_total": len(all_samples),
             "from_sessions": len(session_samples),
             "from_telemetry": len(telemetry_samples),
             "from_seeds": len(seed_samples),
+            "from_gold": len(gold_cat_samples),
             "from_extra": len(parsed_extra),
             "accuracy": accuracy,
         },
@@ -401,6 +658,7 @@ def train_decision_model(
         "from_sessions": len(session_samples),
         "from_telemetry": len(telemetry_samples),
         "from_seeds": len(seed_samples),
+        "from_gold": len(gold_cat_samples),
         "from_extra": len(parsed_extra),
         "accuracy": accuracy,
         "avg_latency_ms": avg_latency_ms,

@@ -31,7 +31,17 @@ from agent_hub.config import get_backups_dir, get_hub_home
 
 SUPPORTED_AGENTS: tuple[str, ...] = ("codex", "antigravity", "opencode")
 SUPPORTED_PROFILES: tuple[str, ...] = ("standard", "optimized")
-OPTIMIZED_DISABLED_PLUGINS: tuple[str, ...] = ("pdf", "spreadsheets", "presentations")
+OPTIMIZED_DISABLED_PLUGINS: tuple[str, ...] = (
+    "pdf",
+    "spreadsheets",
+    "presentations",
+    "documents",
+    "template-creator",
+)
+_CODEX_HEAVY_MODEL_RE = re.compile(
+    r'(?m)^(model\s*=\s*")([^"]*(?:terra|sol|astra|opus)[^"]*)(")'
+)
+_CODEX_HOOK_MATCHER = "Bash|shell|exec_command|powershell|shell_command|write_stdin"
 
 _CODEX_OPT_BEGIN = "# >>> agent-hub optimized plugins >>>"
 _CODEX_OPT_END = "# <<< agent-hub optimized plugins <<<"
@@ -61,9 +71,11 @@ class SyncTargets:
     @classmethod
     def default(cls) -> "SyncTargets":
         home = Path.home()
+        ag_config_dir = home / ".gemini" / "config"
+        ag_dir = ag_config_dir if ag_config_dir.is_dir() else (home / ".gemini")
         return cls(
             codex_dir=home / ".codex",
-            antigravity_dir=home / ".gemini",
+            antigravity_dir=ag_dir,
             opencode_dir=home / ".config" / "opencode",
             adapters_dir=_default_adapters_dir(),
             python_executable=sys.executable,
@@ -84,6 +96,10 @@ class SyncTargets:
     @property
     def codex_hooks_dir(self) -> Path:
         return self.codex_dir / "hooks"
+
+    @property
+    def codex_hooks_json_path(self) -> Path:
+        return self.codex_dir / "hooks.json"
 
     @property
     def antigravity_mcp_config_path(self) -> Path:
@@ -209,9 +225,32 @@ def _render_codex_mcp_section(python_executable: str) -> str:
     )
 
 
-def _render_codex_optimized_block() -> str:
-    lines = [_CODEX_OPT_BEGIN]
+def _disable_existing_codex_plugins(text: str) -> tuple[str, list[str]]:
+    """Flip enabled = true -> false in-place for existing bloat plugin sections; return remaining missing names."""
+    handled: set[str] = set()
     for plugin in OPTIMIZED_DISABLED_PLUGINS:
+        # Match [plugins."pdf"] or [plugins."pdf@openai-primary-runtime"]
+        pattern = re.compile(
+            rf'(?m)^(\[plugins\."{re.escape(plugin)}(?:@[^"]+)?"\]\s*\n(?:[^\[]*?))enabled\s*=\s*true\b'
+        )
+        new_text, count = pattern.subn(r"\1enabled = false", text)
+        if count > 0:
+            text = new_text
+            handled.add(plugin)
+        else:
+            # Already disabled in-place?
+            existing_re = re.compile(rf'(?m)^\[plugins\."{re.escape(plugin)}(?:@[^"]+)?"\]\s*$')
+            if existing_re.search(text):
+                handled.add(plugin)
+    remaining = [p for p in OPTIMIZED_DISABLED_PLUGINS if p not in handled]
+    return text, remaining
+
+
+def _render_codex_optimized_block(plugins: Sequence[str] = OPTIMIZED_DISABLED_PLUGINS) -> str:
+    if not plugins:
+        return ""
+    lines = [_CODEX_OPT_BEGIN]
+    for plugin in plugins:
         lines.append(f'[plugins.{_toml_str(plugin)}]')
         lines.append("enabled = false")
         lines.append("")
@@ -244,13 +283,65 @@ def _update_codex_toml(existing: str, profile: str, python_executable: str) -> s
         text += mcp_section
 
     if profile == "optimized":
-        opt_block = _render_codex_optimized_block()
-        text = text.rstrip("\n") + "\n\n" + opt_block
+        # Downgrade heavy default model (e.g. gpt-6.1-terra) to gpt-6-luna
+        text = _CODEX_HEAVY_MODEL_RE.sub(r'\1gpt-6-luna\3', text, count=1)
+        text, remaining = _disable_existing_codex_plugins(text)
+        opt_block = _render_codex_optimized_block(remaining)
+        if opt_block:
+            text = text.rstrip("\n") + "\n\n" + opt_block
 
     text = text.rstrip("\n") + "\n"
     # Validate TOML syntax before ever returning/writing.
     tomllib.loads(text)
     return text
+
+
+def _update_codex_hooks_json(existing_path: Path, codex_hooks_dir: Path) -> str:
+    """Ensure Codex hooks.json PreToolUse matcher includes write_stdin and points to codex-pre-cmd.mjs."""
+    data = _load_json_object(existing_path)
+    hooks_root = data.get("hooks")
+    if not isinstance(hooks_root, dict):
+        hooks_root = {}
+    pre_list = hooks_root.get("PreToolUse")
+    if not isinstance(pre_list, list):
+        pre_list = []
+
+    cmd_str = f"node {codex_hooks_dir / 'codex-pre-cmd.mjs'}"
+    updated_existing = False
+    for entry in pre_list:
+        if not isinstance(entry, dict):
+            continue
+        inner = entry.get("hooks")
+        if isinstance(inner, list) and any(
+            isinstance(h, dict) and "codex-pre-cmd.mjs" in str(h.get("command", ""))
+            for h in inner
+        ):
+            entry["matcher"] = _CODEX_HOOK_MATCHER
+            for h in inner:
+                if isinstance(h, dict) and "codex-pre-cmd.mjs" in str(h.get("command", "")):
+                    h["command"] = cmd_str
+                    h.setdefault("type", "command")
+                    h.setdefault("timeout", 10)
+            updated_existing = True
+            break
+
+    if not updated_existing:
+        pre_list.append(
+            {
+                "matcher": _CODEX_HOOK_MATCHER,
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": cmd_str,
+                        "timeout": 10,
+                    }
+                ],
+            }
+        )
+
+    hooks_root["PreToolUse"] = pre_list
+    data["hooks"] = hooks_root
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
 def _load_json_object(path: Path) -> dict[str, Any]:
@@ -331,6 +422,16 @@ def _plan_writes(
                     new_bytes=src.read_bytes(),
                 )
             )
+        hooks_json_updated = _update_codex_hooks_json(
+            targets.codex_hooks_json_path, targets.codex_hooks_dir
+        )
+        planned.append(
+            _PlannedWrite(
+                agent="codex",
+                target_path=targets.codex_hooks_json_path,
+                new_bytes=hooks_json_updated.encode("utf-8"),
+            )
+        )
 
     if "antigravity" in agents:
         ag_path = targets.antigravity_mcp_config_path
