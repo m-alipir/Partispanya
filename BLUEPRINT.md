@@ -109,3 +109,40 @@ Bağımsız E2E denetiminde (`17bd80f` üzerinde) tespit edilen son eksikler gid
 5. **Düşük Token'lı Canlı Doğrulama:**
    - Canlıya aldıktan sonra tek geçişte: (a) `unlabeled_prompts.jsonl` dosyasının kaç gerçek prompt ile üretildiğini ve boyutunu (<80KB), (b) canlı `~/.codex/hooks/codex-pre-cmd.mjs`'ye örnek JSON gönderip `~/.agent-hub/logs/hooks.jsonl` içine gerçek kayıt düştüğünü, (c) kalibre edilmiş modelin 3 farklı görevde (`operasyonel`, `tek dosya`, `çoklu modül mimari`) hem pahalı model kilidini hem `delegation_score >= %75` tetikleyicisini çalıştırdığını, (d) `pytest -q` testlerinin geçtiğini doğrula ve `origin/main`'e push et.
 
+---
+
+## 6. Faz 4 (`/grill-me` Onaylı): 3-Rol Orkestrasyon Kilidi, Git-Mühürlü `STATE.md` ve Sohbet Kota Koruması
+
+Kullanıcıyla yapılan tasarım mülakatında (`/grill-me`) kesinleşen aşağıdaki kurallar sistemin kalıcı çalışma anayasası olarak uygulanacaktır:
+
+### 6.1 Hibrit Durum Defteri (`.agent-hub/state.json` -> `.agent-hub/STATE.md` + `Stop` Hook Git Mührü)
+- Serbest metin görev takibi yerine `.agent-hub/state.json` (ve bundan otomatik üretilen <45 satırlık `.agent-hub/STATE.md`) 4 sabit bölümden oluşur:
+  1. `locked_decisions`: Projenin bozulmayacak mimari kararları (maks 10 madde).
+  2. `active_task`: Şu an işlenen tek görev, hedef dosyalar ve kabul kriteri (artı `retry_count` / tıkanma sayacı).
+  3. `next_queue`: Sıradaki net görev listesi.
+  4. `auto_checkpoint` (**Sıfır Token `Stop` Hook Mührü**): Ajan güncellemeyi unutsa bile her tur sonunda `Stop` hook otomatik olarak gerçek `git status --short`, `git diff --stat` (son değişen/yarım kalan dosyalar) ve `telemetry.jsonl` içindeki son test/komut sonucunu (`PASS`/`FAIL` + hata özeti) `state.json` ve `STATE.md` içine mühürler.
+
+### 6.2 `SessionStart` Otomatik İlk Saniye Brifingi ve "Akıllı Otomatik Devam"
+- Kullanıcı yeni bir sohbet açıp (Codex, Antigravity veya Qwen/OpenCode üzerinde fark etmeksizin) sadece `"Sıradaki görevden devam ettir"` veya `"devam"` yazdığında:
+  - `SessionStart` hook'u **yalnızca oturum başında 1 kez** (Prompt Cache bütünlüğünü %100 koruyarak) `.agent-hub/STATE.md` + `.agent-hub/arch.md` kısa özetini enjekte eder.
+  - **Akıllı Başlangıç Davranışı:** Önceki oturumdan yarım kalmış değişiklik (`dirty git`) veya kırık son test varsa ajan önce onu tamamlar/onarır; çalışma ağacı temizse onay sormadan doğrudan `active_task` / `next_queue[0]` görevine girer (yalnızca gerçek bir mimari belirsizlik varsa durup tek soru sorar).
+
+### 6.3 Proje ve Platform Bazlı 3-Rol Matrisi (`Orchestrator` / `Expert` / `Worker`)
+- Sabit model isimleri yerine her projenin `.agent-hub/manifest.json` dosyasında platform bazlı (`codex`, `antigravity`, `qwen`) değiştirilebilir 3 rol tanımlanır:
+  - Varsayılan örnekler -> **Codex:** `orchestrator="gpt-6.3-astra"` (veya proje seçimine göre `"gpt-6.2-sol"`), `expert="gpt-6.2-sol"` / `"gpt-6.1-terra"`, `worker="gpt-6-luna"` | **Antigravity:** `orchestrator="carbon/neon"`, `expert="helium"`, `worker="hydrogen/flash"` | **Qwen:** `orchestrator="qwen-max/plus"`, `expert="qwen-coder"`, `worker="qwen3.8-flash"`.
+- **Sert Orkestratör Kilidi (`PreToolUse` Hook & MCP Kuralı):**
+  - Ana pencerede `Orchestrator` rolündeki büyük model (`Astra`, `Sol` vb.) çalışırken **doğrudan dosya düzenleme ve ağır terminal/test döngüsü çalıştırması engellenir (`deny`)**! Orkestratör yalnızca `hub_project` / `STATE.md` / `arch.md` okuyup plan kurar, görevleri `state.json` kuyruğuna yazar ve tüm uygulamayı görev bazlı olarak **`Worker` (`Luna` vb.) alt ajanlarına (`fork_context: false`)** yaptırır.
+  - Ana pencerede doğrudan `Worker` modeli (`Luna` vb.) seçiliyse, küçük/rutin görevleri alt ajan açmadan doğrudan kendisi yapabilir.
+- **Bilirkişi (`Expert`) 2 Kademeli Eskalasyon Kuralı:**
+  - `Expert` model her görevde çağrılmaz ve tüm projeyi baştan sona düzenlemez.
+  - *Kademe 1 (`retry_count >= 2` veya kritik tekil algoritma/review):* **Salt-okunur teşhis ve nokta atışı danışman** olarak çağrılır; kök nedeni ve çözüm reçetesini çıkarıp `Worker`'a teslim eder.
+  - *Kademe 2 (`retry_count >= 5` ağır tıkanma / stall):* Tekrar çağrılabilir ve bu aşamada yalnızca o kilitlenen tek noktayı açacak **dar kapsamlı cerrah müdahalesi** yetkisi alır.
+
+### 6.4 Dinamik Sohbet Yenileme Eşiği ve Çift Taraflı `hub ui` Yönetimi
+- **Maraton Sohbet Koruması:** Proje vitesine göre aktif oturum boyutu eşiği (`small: ~45K`, `medium: ~60K`, `large/game: ~80K` token karşılığı oturum boyutu veya `>45 dk` TTL boşluğu) aşıldığında sistem `STATE.md`'yi mühürler ve maraton döngüsünü durdurup yeni sohbete (veya kota dolduysa diğer platforma: Codex <-> Antigravity <-> Qwen) geçmeyi önerir.
+- **Çift Taraflı `hub ui` Geliştirmesi:**
+  1. **Proje Rol & Görev Editörü:** Her proje için platform bazlı (`Codex` / `Antigravity` / `Qwen`) `Orchestrator`, `Expert`, `Worker` modellerini ve aktif `state.json` görev kuyruğunu görsel olarak düzenleme (değişiklikler anında `.agent-hub/manifest.json` ve `state.json` ile çift yönlü senkronize olur).
+  2. **Sohbet & Kota Röntgeni Sekmesi (`hub handoff` dahil):** `~/.codex/sessions` (ve yerel telemetri) üzerinden aktif/son sohbetlerin şişme durumunu, model dağılımını (`Astra` maraton uyarısı dahil) gösterme ve tek tıkla **"Durumu Mühürle (`STATE.md`) & Yeni Sohbete Hazırla"** aksiyonu sunma.
+  3. **Canlı Hook Senkronu (`hub sync`):** Yeni `SessionStart` ve `Stop` hook adaptörlerini de yedekli (`.bak` + `rollback`) kurulum kapsamına dahil et ve gerçek subprocess/HTTP E2E testleriyle doğrula.
+
+

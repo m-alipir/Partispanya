@@ -48,6 +48,25 @@ VALUE_FLAGS = frozenset({
     "-totalcount", "-tail", "-head", "-readcount", "-encoding",
     "-delimiter", "-filter", "-include", "-exclude",
 })
+DEFAULT_ORCHESTRATOR_PATTERNS = ("carbon", "neon", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra")
+DEFAULT_WORKER_PATTERNS = ("helium", "hydrogen", "flash", "gpt-6-luna")
+HEAVY_TEST_CMD_RE = re.compile(
+    r"\b(?:pytest|py\.test|python(?:3)?\s+-m\s+pytest|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|npx\s+(?:vitest|jest|playwright)|cargo\s+test|go\s+test|dotnet\s+test|mvn\s+test|gradle\s+test)\b",
+    re.I,
+)
+DIRECT_EDIT_CMD_RE = re.compile(
+    r"^(?:set-content|add-content|out-file|clear-content|new-item|remove-item|move-item|copy-item|tee|touch|apply_patch)(?=\s|$)|\bsed\s+-i\b|\bperl\s+-i\b|\bgit\s+(?:commit|push|reset|checkout|merge|rebase|cherry-pick|stash)\b",
+    re.I,
+)
+REDIRECT_WRITE_RE = re.compile(r"(?:^|[^>&12])>{1,2}\s*(?!&|/dev/null\b|\$null\b)\S+", re.I)
+EDIT_TOOL_NAMES = frozenset({
+    "write_file",
+    "edit_file",
+    "apply_patch",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "create_file",
+})
 
 
 def _get_read_cap() -> int:
@@ -172,10 +191,60 @@ def _is_large_file(target: str | None, cwd: str) -> bool:
         return False
 
 
-def _evaluate_command(command: str, cwd: str) -> tuple[str, str | None, str | None]:
+def _detect_active_model(payload: dict) -> str:
+    if isinstance(payload, dict):
+        for key in ("model", "modelName", "model_name"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return (os.environ.get("AGENT_HUB_ACTIVE_MODEL") or os.environ.get("CODEX_MODEL") or "").strip()
+
+
+def _is_orchestrator_model(model: str) -> bool:
+    if not model:
+        return False
+    low = model.strip().lower()
+    if any(pat in low for pat in DEFAULT_WORKER_PATTERNS):
+        return False
+    return any(pat in low for pat in DEFAULT_ORCHESTRATOR_PATTERNS)
+
+
+def _evaluate_orchestrator_lock(tool_name: str, command: str, model: str) -> tuple[str, str | None, str | None]:
+    if not _is_orchestrator_model(model):
+        return ("allow", None, None)
+
+    if tool_name.lower() in EDIT_TOOL_NAMES:
+        return (
+            "deny",
+            "orchestrator-lock",
+            f"Blocked by orchestrator-lock: active model '{model}' cannot call direct edit tool '{tool_name}'. Delegate to worker (fork_context: false).",
+        )
+
+    if command.strip():
+        stripped = _strip_quoted(command)
+        segments = [
+            _normalize_stage(s)
+            for s in re.split(r"(?:&&|\|\||[;|\r\n(){}])+", stripped)
+            if s.strip()
+        ]
+        if any(HEAVY_TEST_CMD_RE.search(seg) or DIRECT_EDIT_CMD_RE.search(seg) for seg in segments) or REDIRECT_WRITE_RE.search(stripped):
+            return (
+                "deny",
+                "orchestrator-lock",
+                f"Blocked by orchestrator-lock: active model '{model}' cannot run heavy test/edit shell commands directly. Delegate to worker (fork_context: false).",
+            )
+
+    return ("allow", None, None)
+
+
+def _evaluate_command(command: str, cwd: str, model: str = "") -> tuple[str, str | None, str | None]:
     """Returns (decision, rule, reason)."""
     if not command.strip():
         return ("allow", None, None)
+
+    lock_decision, lock_rule, lock_reason = _evaluate_orchestrator_lock("run_command", command, model)
+    if lock_decision == "deny":
+        return (lock_decision, lock_rule, lock_reason)
 
     if PLUGIN_CACHE_RE.search(command):
         return (
@@ -324,6 +393,7 @@ def main() -> None:
     tool_name = str(tool_call.get("name") or "")
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
     cwd = str(payload.get("cwd") or os.getcwd())
+    active_model = _detect_active_model(payload)
     ts = datetime.now(timezone.utc).isoformat()
 
     result: dict = {"decision": "allow"}
@@ -333,7 +403,7 @@ def main() -> None:
     if tool_name == "run_command":
         cmd = str(args.get("CommandLine") or "")
         target_summary = cmd[:MAX_LOG_LEN]
-        decision, rule, reason = _evaluate_command(cmd, cwd)
+        decision, rule, reason = _evaluate_command(cmd, cwd, model=active_model)
         result = {"decision": decision}
         if reason:
             result["reason"] = reason
@@ -342,6 +412,12 @@ def main() -> None:
         result = _evaluate_read_file(args, cwd)
         if "overwrite" in result:
             rule = "read-file-overwrite-cap"
+    elif tool_name.lower() in EDIT_TOOL_NAMES:
+        target_summary = str(args.get("Path") or "")[:MAX_LOG_LEN]
+        decision, rule, reason = _evaluate_orchestrator_lock(tool_name, "", active_model)
+        result = {"decision": decision}
+        if reason:
+            result["reason"] = reason
 
     _append_log({
         "ts": ts,

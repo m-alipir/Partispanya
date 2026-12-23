@@ -41,7 +41,16 @@ OPTIMIZED_DISABLED_PLUGINS: tuple[str, ...] = (
 _CODEX_HEAVY_MODEL_RE = re.compile(
     r'(?m)^(model\s*=\s*")([^"]*(?:terra|sol|astra|opus)[^"]*)(")'
 )
-_CODEX_HOOK_MATCHER = "Bash|shell|exec_command|powershell|shell_command|write_stdin"
+_CODEX_HOOK_MATCHER = (
+    "Bash|shell|exec_command|powershell|shell_command|write_stdin"
+    "|apply_patch|write_file|edit_file"
+)
+CODEX_HOOK_FILES: tuple[str, ...] = (
+    "codex-pre-cmd.mjs",
+    "guard-rules.mjs",
+    "codex-session-start.mjs",
+    "codex-stop.mjs",
+)
 
 _CODEX_OPT_BEGIN = "# >>> agent-hub optimized plugins >>>"
 _CODEX_OPT_END = "# <<< agent-hub optimized plugins <<<"
@@ -296,29 +305,31 @@ def _update_codex_toml(existing: str, profile: str, python_executable: str) -> s
     return text
 
 
-def _update_codex_hooks_json(existing_path: Path, codex_hooks_dir: Path) -> str:
-    """Ensure Codex hooks.json PreToolUse matcher includes write_stdin and points to codex-pre-cmd.mjs."""
-    data = _load_json_object(existing_path)
-    hooks_root = data.get("hooks")
-    if not isinstance(hooks_root, dict):
-        hooks_root = {}
-    pre_list = hooks_root.get("PreToolUse")
-    if not isinstance(pre_list, list):
-        pre_list = []
+def _upsert_codex_hook_event(
+    hooks_root: dict[str, Any],
+    event_name: str,
+    script_name: str,
+    codex_hooks_dir: Path,
+    matcher: str | None = None,
+) -> None:
+    event_list = hooks_root.get(event_name)
+    if not isinstance(event_list, list):
+        event_list = []
 
-    cmd_str = f"node {codex_hooks_dir / 'codex-pre-cmd.mjs'}"
+    cmd_str = f"node {codex_hooks_dir / script_name}"
     updated_existing = False
-    for entry in pre_list:
+    for entry in event_list:
         if not isinstance(entry, dict):
             continue
         inner = entry.get("hooks")
         if isinstance(inner, list) and any(
-            isinstance(h, dict) and "codex-pre-cmd.mjs" in str(h.get("command", ""))
+            isinstance(h, dict) and script_name in str(h.get("command", ""))
             for h in inner
         ):
-            entry["matcher"] = _CODEX_HOOK_MATCHER
+            if matcher is not None:
+                entry["matcher"] = matcher
             for h in inner:
-                if isinstance(h, dict) and "codex-pre-cmd.mjs" in str(h.get("command", "")):
+                if isinstance(h, dict) and script_name in str(h.get("command", "")):
                     h["command"] = cmd_str
                     h.setdefault("type", "command")
                     h.setdefault("timeout", 10)
@@ -326,20 +337,49 @@ def _update_codex_hooks_json(existing_path: Path, codex_hooks_dir: Path) -> str:
             break
 
     if not updated_existing:
-        pre_list.append(
-            {
-                "matcher": _CODEX_HOOK_MATCHER,
-                "hooks": [
-                    {
-                        "type": "command",
-                        "command": cmd_str,
-                        "timeout": 10,
-                    }
-                ],
-            }
-        )
+        new_entry: dict[str, Any] = {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": cmd_str,
+                    "timeout": 10,
+                }
+            ]
+        }
+        if matcher is not None:
+            new_entry["matcher"] = matcher
+        event_list.append(new_entry)
 
-    hooks_root["PreToolUse"] = pre_list
+    hooks_root[event_name] = event_list
+
+
+def _update_codex_hooks_json(existing_path: Path, codex_hooks_dir: Path) -> str:
+    """Ensure Codex hooks.json registers PreToolUse, SessionStart, and Stop hooks."""
+    data = _load_json_object(existing_path)
+    hooks_root = data.get("hooks")
+    if not isinstance(hooks_root, dict):
+        hooks_root = {}
+
+    _upsert_codex_hook_event(
+        hooks_root,
+        "PreToolUse",
+        "codex-pre-cmd.mjs",
+        codex_hooks_dir,
+        matcher=_CODEX_HOOK_MATCHER,
+    )
+    _upsert_codex_hook_event(
+        hooks_root,
+        "SessionStart",
+        "codex-session-start.mjs",
+        codex_hooks_dir,
+    )
+    _upsert_codex_hook_event(
+        hooks_root,
+        "Stop",
+        "codex-stop.mjs",
+        codex_hooks_dir,
+    )
+
     data["hooks"] = hooks_root
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
@@ -411,7 +451,7 @@ def _plan_writes(
             )
         )
         adapters_codex = targets.resolved_adapters_dir / "codex"
-        for filename in ("codex-pre-cmd.mjs", "guard-rules.mjs"):
+        for filename in CODEX_HOOK_FILES:
             src = adapters_codex / filename
             if not src.is_file():
                 raise FileNotFoundError(f"Missing Codex adapter template: {src}")

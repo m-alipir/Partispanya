@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_hub.config import get_models_dir
+from agent_hub.config import get_models_dir, get_project_roles, normalize_role_matrix
 
 ROUTER_CONFIG_FILENAME = "router_config.json"
 DECISION_MODEL_FILENAME = "decision_model.json"
@@ -607,10 +607,58 @@ def _compute_complexity_score(
     return max(0, min(100, score))
 
 
+def _evaluate_expert_escalation(
+    retry_count: int,
+    is_critical_review: bool,
+    platform: str,
+    role_matrix: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    """Compute 2-stage Expert escalation policy from retry count and review flag."""
+    effective_retries = max(0, int(retry_count or 0))
+    critical = bool(is_critical_review)
+    plat_key = (platform or "codex").strip().lower()
+    plat_roles = role_matrix.get(plat_key) or role_matrix.get("codex") or {}
+
+    if effective_retries >= 5:
+        stage = 2
+        mode = "surgical_edit"
+        invoke_expert = True
+        allowed_scope = "single_blocking_point"
+        recommended_role = "expert"
+    elif effective_retries >= 2 or critical:
+        stage = 1
+        mode = "read_only_diagnosis"
+        invoke_expert = True
+        allowed_scope = "diagnosis_and_prescription_only"
+        recommended_role = "expert"
+    else:
+        stage = 0
+        mode = "worker_only"
+        invoke_expert = False
+        allowed_scope = "normal_execution"
+        recommended_role = "worker"
+
+    return {
+        "stage": stage,
+        "mode": mode,
+        "invoke_expert": invoke_expert,
+        "allowed_scope": allowed_scope,
+        "recommended_role": recommended_role,
+        "recommended_model": plat_roles.get(recommended_role, ""),
+        "platform": plat_key,
+        "retry_count": effective_retries,
+        "is_critical_review": critical,
+    }
+
+
 def classify_task(
     prompt: str,
     target_paths: list[str] | None = None,
     file_count: int = 0,
+    retry_count: int = 0,
+    platform: str = "codex",
+    project_roles: dict[str, Any] | None = None,
+    is_critical_review: bool = False,
 ) -> dict[str, Any]:
     """Classify a task locally with zero API calls in <30ms."""
     started = time.perf_counter()
@@ -703,6 +751,18 @@ def classify_task(
             ],
         }
 
+    role_matrix = (
+        normalize_role_matrix(project_roles)
+        if project_roles is not None
+        else get_project_roles()
+    )
+    expert_escalation = _evaluate_expert_escalation(
+        retry_count=retry_count,
+        is_critical_review=is_critical_review,
+        platform=platform,
+        role_matrix=role_matrix,
+    )
+
     latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
 
     return {
@@ -715,6 +775,8 @@ def classify_task(
         "blocked_models": blocked_models,
         "probabilities": _to_percent_dict(probs),
         "handoff_plan": handoff_plan,
+        "role_matrix": role_matrix,
+        "expert_escalation": expert_escalation,
         "latency_ms": latency_ms,
         "model_source": model_source,
     }

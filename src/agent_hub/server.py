@@ -117,14 +117,37 @@ def hub_search(
 
 @mcp.tool()
 def hub_project(
-    action: Literal["status", "arch", "query", "tasks", "skills", "route"],
+    action: Literal["status", "arch", "query", "tasks", "skills", "route", "state"],
     query: str | None = None,
     task_update: str | None = None,
 ) -> str:
-    """Inspect/update project context (status, TTL, arch/GRAPH_REPORT, graphify query, tasks, lazy skills, or local <30ms task routing)."""
+    """Inspect/update project context (status, TTL, arch/GRAPH_REPORT, graphify query, tasks, lazy skills, local <30ms routing, or hybrid STATE.md ledger)."""
     if action == "route":
         cfg = load_project_config()
-        decision = classify_task(prompt=query or "", file_count=cfg.source_file_count)
+        retry_count = 0
+        platform = "codex"
+        is_critical_review = False
+        if task_update and task_update.strip():
+            raw_meta = task_update.strip()
+            if raw_meta.isdigit():
+                retry_count = int(raw_meta)
+            elif raw_meta.startswith("{"):
+                try:
+                    meta = json.loads(raw_meta)
+                    if isinstance(meta, dict):
+                        retry_count = int(meta.get("retry_count", 0) or 0)
+                        platform = str(meta.get("platform", "codex") or "codex")
+                        is_critical_review = bool(meta.get("is_critical_review", False))
+                except (ValueError, TypeError):
+                    pass
+        decision = classify_task(
+            prompt=query or "",
+            file_count=cfg.source_file_count,
+            retry_count=retry_count,
+            platform=platform,
+            project_roles=cfg.resolved_roles(),
+            is_critical_review=is_critical_review,
+        )
         text = json.dumps(decision, ensure_ascii=False)
         log_telemetry(
             tool="hub_project",

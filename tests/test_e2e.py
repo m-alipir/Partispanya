@@ -503,7 +503,15 @@ def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) ->
 
         # Run the synced Codex hook as a real node subprocess and verify hooks.jsonl logging
         synced_hook = codex_dir / "hooks" / "codex-pre-cmd.mjs"
+        synced_stop = codex_dir / "hooks" / "codex-stop.mjs"
+        synced_start = codex_dir / "hooks" / "codex-session-start.mjs"
         assert synced_hook.is_file()
+        assert synced_stop.is_file()
+        assert synced_start.is_file()
+        hooks_json = json.loads((codex_dir / "hooks.json").read_text(encoding="utf-8"))
+        assert "PreToolUse" in hooks_json["hooks"]
+        assert "SessionStart" in hooks_json["hooks"]
+        assert "Stop" in hooks_json["hooks"]
         env = os.environ.copy()
         env["AGENT_HUB_HOME"] = str(hub_home)
         hook_proc = subprocess.run(
@@ -633,6 +641,63 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
         st_sync, sync_body = _http_get("/api/sync/status")
         assert st_sync == 200
         assert "agents" in json.loads(sync_body)
+
+        # 3) Phase 4 bidirectional endpoints: roles, state, xray, handoff
+        proj_root = tmp_path / "ui_demo_proj"
+        proj_root.mkdir()
+        (proj_root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        from urllib.parse import quote
+        enc_root = quote(str(proj_root), safe="")
+
+        st_r_get, r_get = _http_get(f"/api/projects/roles?root={enc_root}")
+        assert st_r_get == 200
+        r_data = json.loads(r_get)
+        assert r_data["ok"] is True
+        assert "codex" in r_data["roles"]
+
+        st_r_post, r_post = _http_post(
+            "/api/projects/roles",
+            {
+                "root": str(proj_root),
+                "roles": {
+                    "codex": {
+                        "orchestrator": "gpt-6.2-sol",
+                        "expert": "gpt-6.1-terra",
+                        "worker": "gpt-6-luna",
+                    }
+                },
+            },
+        )
+        assert st_r_post == 200
+        assert r_post["roles"]["codex"]["orchestrator"] == "gpt-6.2-sol"
+        manifest_saved = json.loads((proj_root / ".agent-hub" / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_saved["roles"]["codex"]["orchestrator"] == "gpt-6.2-sol"
+
+        st_s_post, s_post = _http_post(
+            "/api/projects/state",
+            {
+                "root": str(proj_root),
+                "locked_decisions": ["Keep MCP server fixed at 5 tools"],
+                "active_task": {"id": "T-1", "title": "Wire Phase 4", "retry_count": 2, "status": "in_progress"},
+                "next_queue": ["Run final push"],
+                "seal": True,
+            },
+        )
+        assert st_s_post == 200
+        assert s_post["ok"] is True
+        assert len(s_post["state_md"].splitlines()) < 45
+        assert (proj_root / ".agent-hub" / "STATE.md").is_file()
+
+        st_xray, xray_body = _http_get(f"/api/sessions/xray?root={enc_root}")
+        assert st_xray == 200
+        xray_json = json.loads(xray_body)
+        assert xray_json["ok"] is True
+        assert xray_json["token_threshold"] in (45000, 60000, 80000)
+
+        st_ho, ho_json = _http_post("/api/sessions/handoff", {"root": str(proj_root), "platform": "codex"})
+        assert st_ho == 200
+        assert ho_json["ok"] is True
+        assert "handoff_prompt" in ho_json
     finally:
         proc.terminate()
         try:
@@ -640,3 +705,169 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait(timeout=5)
+
+
+def test_e2e_9_stop_and_session_start_hooks_and_state_ledger(tmp_path: Path) -> None:
+    """Phase 4 E2E: Real git repo + Stop hook zero-token git seal + SessionStart briefing."""
+    from agent_hub.project_graph import hub_project_action, init_project
+
+    repo = tmp_path / "git_proj"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=repo, check=True, capture_output=True)
+    tracked = repo / "main.py"
+    tracked.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "main.py"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    init_project(repo)
+    hub_project_action(
+        action="state",
+        task_update=json.dumps(
+            {
+                "locked_decisions": ["Never mutate prompt cache history"],
+                "active_task": {"id": "P4-1", "title": "Implement hooks", "retry_count": 1, "status": "in_progress"},
+                "next_queue": ["Deploy live sync"],
+            }
+        ),
+        project_root=repo,
+    )
+
+    # Make working tree dirty
+    tracked.write_text("x = 2\ny = 3\n", encoding="utf-8")
+
+    hub_home = tmp_path / "hub_home"
+    env = os.environ.copy()
+    env["AGENT_HUB_HOME"] = str(hub_home)
+
+    stop_hook = REPO_ROOT / "adapters" / "codex" / "codex-stop.mjs"
+    stop_proc = subprocess.run(
+        ["node", str(stop_hook)],
+        input=json.dumps({"cwd": str(repo), "session_id": "s-test"}),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert stop_proc.returncode == 0, stop_proc.stderr
+
+    state_json = json.loads((repo / ".agent-hub" / "state.json").read_text(encoding="utf-8"))
+    assert state_json["auto_checkpoint"]["is_dirty"] is True
+    assert "main.py" in state_json["auto_checkpoint"]["git_status_short"]
+
+    state_md = (repo / ".agent-hub" / "STATE.md").read_text(encoding="utf-8")
+    assert len(state_md.splitlines()) < 45
+    assert "Implement hooks" in state_md
+
+    start_hook = REPO_ROOT / "adapters" / "codex" / "codex-session-start.mjs"
+    start_proc = subprocess.run(
+        ["node", str(start_hook)],
+        input=json.dumps({"cwd": str(repo), "session_id": "s-test-2"}),
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=10,
+        check=False,
+    )
+    assert start_proc.returncode == 0, start_proc.stderr
+    start_out = json.loads(start_proc.stdout.strip())
+    ctx = start_out["hookSpecificOutput"]["additionalContext"]
+    assert start_out["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert "Implement hooks" in ctx
+    assert "dirty" in ctx.lower() or "onar" in ctx.lower() or "tamamla" in ctx.lower()
+
+    hooks_log = (hub_home / "logs" / "hooks.jsonl").read_text(encoding="utf-8")
+    assert '"Stop"' in hooks_log
+    assert '"SessionStart"' in hooks_log
+
+
+def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path: Path) -> None:
+    """Phase 4 E2E: Strict Orchestrator Lock, Worker freedom, Marathon guard, and 2-stage Expert escalation."""
+    from agent_hub.decision_router import classify_task
+
+    hub_home = tmp_path / "hub_home"
+    proj = tmp_path / "lock_proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["AGENT_HUB_HOME"] = str(hub_home)
+    pre_hook = REPO_ROOT / "adapters" / "codex" / "codex-pre-cmd.mjs"
+
+    def _run_hook(payload: dict[str, Any]) -> dict[str, Any] | None:
+        proc = subprocess.run(
+            ["node", str(pre_hook)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = proc.stdout.strip()
+        return json.loads(out) if out else None
+
+    # 1) Orchestrator (gpt-6.3-astra) blocked on direct edit & pytest, allowed on read-only git status
+    deny_edit = _run_hook({"cwd": str(proj), "model": "gpt-6.3-astra", "tool_name": "apply_patch", "tool_input": {}})
+    assert deny_edit is not None
+    assert deny_edit["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "fork_context: false" in deny_edit["hookSpecificOutput"]["permissionDecisionReason"]
+
+    deny_pytest = _run_hook(
+        {"cwd": str(proj), "model": "gpt-6.3-astra", "tool_name": "exec_command", "tool_input": {"command": "pytest -q"}}
+    )
+    assert deny_pytest is not None
+    assert deny_pytest["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    allow_ro = _run_hook(
+        {"cwd": str(proj), "model": "gpt-6.3-astra", "tool_name": "exec_command", "tool_input": {"command": "git status --short"}}
+    )
+    assert allow_ro is None
+
+    # 2) Worker (gpt-6-luna) allowed on edit & pytest, still blocked on unbounded rg
+    allow_worker_edit = _run_hook({"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "apply_patch", "tool_input": {}})
+    assert allow_worker_edit is None
+
+    allow_worker_pytest = _run_hook(
+        {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": "pytest -q"}}
+    )
+    assert allow_worker_pytest is None
+
+    deny_worker_rg = _run_hook(
+        {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": "rg foo ."}}
+    )
+    assert deny_worker_rg is not None
+    assert deny_worker_rg["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    # 3) Marathon session quota guard (small tier = 45K)
+    deny_marathon = _run_hook(
+        {
+            "cwd": str(proj),
+            "model": "gpt-6-luna",
+            "session_tokens": 90000,
+            "tool_name": "exec_command",
+            "tool_input": {"command": "pytest -q"},
+        }
+    )
+    assert deny_marathon is not None
+    assert deny_marathon["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "handoff" in deny_marathon["hookSpecificOutput"]["permissionDecisionReason"].lower()
+
+    # 4) 2-stage Expert escalation in decision_router
+    s0 = classify_task("fix unit test", file_count=1, retry_count=0, platform="codex")
+    assert s0["expert_escalation"]["stage"] == 0
+    assert s0["expert_escalation"]["invoke_expert"] is False
+
+    s1 = classify_task("fix unit test", file_count=1, retry_count=2, platform="codex")
+    assert s1["expert_escalation"]["stage"] == 1
+    assert s1["expert_escalation"]["invoke_expert"] is True
+    assert s1["expert_escalation"]["mode"] == "read_only_diagnosis"
+
+    s2 = classify_task("fix unit test", file_count=1, retry_count=5, platform="codex")
+    assert s2["expert_escalation"]["stage"] == 2
+    assert s2["expert_escalation"]["invoke_expert"] is True
+    assert s2["expert_escalation"]["mode"] == "surgical_edit"
+    assert s2["expert_escalation"]["allowed_scope"] == "single_blocking_point"

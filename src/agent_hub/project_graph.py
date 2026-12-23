@@ -20,12 +20,22 @@ from agent_hub.config import (
     CACHE_TTL_SECONDS,
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
+    STATE_JSON_FILENAME,
+    STATE_MD_FILENAME,
     detect_project_tier,
     get_registry_path,
     load_project_config,
     normalize_path,
+    normalize_role_matrix,
 )
 from agent_hub.skill_loader import list_skills_index, match_skills
+from agent_hub.state_manager import (
+    load_state,
+    render_state_md,
+    save_state,
+    seal_checkpoint,
+    update_state_fields,
+)
 
 CACHE_TTL_EXPIRED_MESSAGE = (
     "CACHE_TTL_EXPIRED: Resume yerine .agent-hub/tasks.md üzerinden temiz oturum öner"
@@ -161,6 +171,8 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
                     manifest_data["created_at"] = existing["created_at"]
                 if existing.get("last_activity_ts") is not None:
                     manifest_data["last_activity_ts"] = existing["last_activity_ts"]
+                if existing.get("roles"):
+                    manifest_data["roles"] = normalize_role_matrix(existing["roles"])
         except (OSError, ValueError):
             pass
     else:
@@ -191,6 +203,15 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
     if not tasks_file.is_file():
         tasks_file.write_text(_default_tasks_md(), encoding="utf-8")
         created.append(f"{PROJECT_HUB_DIR}/tasks.md")
+
+    state_json_file = hub_dir / STATE_JSON_FILENAME
+    state_md_file = hub_dir / STATE_MD_FILENAME
+    if not state_json_file.is_file() or not state_md_file.is_file():
+        current_state = load_state(root_path)
+        save_state(root_path, current_state)
+        if not state_json_file.is_file():
+            created.append(f"{PROJECT_HUB_DIR}/{STATE_JSON_FILENAME}")
+        created.append(f"{PROJECT_HUB_DIR}/{STATE_MD_FILENAME}")
 
     archived_claude_md = False
     if archive_bloat:
@@ -733,13 +754,61 @@ def _handle_skills(tier: str, query: str | None) -> dict[str, Any]:
     }
 
 
+def _handle_state(
+    root: Path,
+    tier: str,
+    query: str | None,
+    task_update: str | None,
+) -> dict[str, Any]:
+    state = load_state(root)
+    if task_update and task_update.strip():
+        raw_update = task_update.strip()
+        parsed: dict[str, Any] | None = None
+        if raw_update.startswith("{"):
+            try:
+                candidate = json.loads(raw_update)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+            except ValueError:
+                parsed = None
+        if parsed is not None:
+            state = update_state_fields(
+                root,
+                locked_decisions=parsed.get("locked_decisions"),
+                active_task=parsed.get("active_task"),
+                next_queue=parsed.get("next_queue"),
+                increment_retry=bool(parsed.get("increment_retry", False)),
+                reset_retry=bool(parsed.get("reset_retry", False)),
+            )
+            if parsed.get("seal"):
+                state = seal_checkpoint(root)
+        else:
+            queue = list(state.get("next_queue") or [])
+            queue.append(raw_update)
+            state = update_state_fields(root, next_queue=queue)
+        touch_activity(root)
+
+    if query and query.strip().lower() == "seal":
+        state = seal_checkpoint(root)
+        touch_activity(root)
+
+    rendered = render_state_md(state)
+    text, raw_chars, returned_chars = _cap_text(rendered, DEFAULT_TASKS_MAX_CHARS)
+    return {
+        "text": text,
+        "raw_chars": raw_chars,
+        "returned_chars": returned_chars,
+        "tier": tier,
+    }
+
+
 def hub_project_action(
     action: str,
     query: str | None = None,
     task_update: str | None = None,
     project_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Dispatch `hub_project` actions: status, arch, query, tasks, skills."""
+    """Dispatch `hub_project` actions: status, arch, query, tasks, skills, state."""
     root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
     cfg = load_project_config(root)
 
@@ -754,8 +823,10 @@ def hub_project_action(
         return _handle_tasks(root, cfg.tier, task_update)
     if normalized == "skills":
         return _handle_skills(cfg.tier, query)
+    if normalized == "state":
+        return _handle_state(root, cfg.tier, query, task_update)
 
-    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks, skills."
+    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks, skills, state."
     return {
         "text": msg,
         "raw_chars": len(msg),

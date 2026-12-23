@@ -25,10 +25,20 @@ from agent_hub.config import (
     get_backups_dir,
     get_hooks_log_path,
     get_models_dir,
+    get_project_roles,
     get_registry_path,
     get_telemetry_log_path,
     load_project_config,
+    set_project_roles,
     set_project_tier,
+)
+from agent_hub.session_xray import scan_sessions
+from agent_hub.state_manager import (
+    load_state,
+    prepare_handoff,
+    render_state_md,
+    seal_checkpoint,
+    update_state_fields,
 )
 from agent_hub.telemetry import _iter_jsonl, summarize_telemetry
 
@@ -470,6 +480,110 @@ async def handle_refresh_graphify(request: Request) -> JSONResponse:
     return JSONResponse(result, status_code=status)
 
 
+async def handle_get_project_roles(request: Request) -> JSONResponse:
+    raw_root = (request.query_params.get("root") or "").strip()
+    root_path = Path(raw_root).expanduser().resolve() if raw_root else Path.cwd().resolve()
+    try:
+        roles = get_project_roles(root_path)
+        return JSONResponse({"ok": True, "root": str(root_path), "roles": roles})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_roles(request: Request) -> JSONResponse:
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    roles = body.get("roles")
+    if not root or not isinstance(roles, dict):
+        return JSONResponse(
+            {"ok": False, "error": "'root' ve dict formatında 'roles' alanı gerekli."},
+            status_code=400,
+        )
+    try:
+        updated = set_project_roles(root, roles)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(updated.root),
+                "roles": updated.resolved_roles(),
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_get_project_state(request: Request) -> JSONResponse:
+    raw_root = (request.query_params.get("root") or "").strip()
+    root_path = Path(raw_root).expanduser().resolve() if raw_root else Path.cwd().resolve()
+    try:
+        state = load_state(root_path)
+        state_md = render_state_md(state)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "state": state,
+                "state_md": state_md,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_state(request: Request) -> JSONResponse:
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    if not root:
+        return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
+    root_path = Path(root).expanduser().resolve()
+    try:
+        kwargs: dict[str, Any] = {}
+        if "locked_decisions" in body and isinstance(body["locked_decisions"], list):
+            kwargs["locked_decisions"] = body["locked_decisions"]
+        if "active_task" in body and isinstance(body["active_task"], dict):
+            kwargs["active_task"] = body["active_task"]
+        if "next_queue" in body and isinstance(body["next_queue"], list):
+            kwargs["next_queue"] = body["next_queue"]
+        if kwargs:
+            state = update_state_fields(root_path, **kwargs)
+        else:
+            state = load_state(root_path)
+        if bool(body.get("seal")):
+            state = seal_checkpoint(root_path)
+        state_md = render_state_md(state)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "state": state,
+                "state_md": state_md,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_sessions_xray(request: Request) -> JSONResponse:
+    raw_root = (request.query_params.get("root") or "").strip() or None
+    try:
+        result = scan_sessions(root=raw_root)
+        return JSONResponse({"ok": True, **result})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_sessions_handoff(request: Request) -> JSONResponse:
+    body = await _read_json_body(request)
+    raw_root = str(body.get("root") or "").strip() or None
+    platform = str(body.get("platform") or "codex").strip() or "codex"
+    try:
+        result = prepare_handoff(root=raw_root, platform=platform)
+        state_md = render_state_md(result["state"]) if isinstance(result.get("state"), dict) else ""
+        return JSONResponse({"ok": True, **result, "state_md": state_md})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
 async def handle_get_router_config(_request: Request) -> JSONResponse:
     return JSONResponse({"ok": True, "config": _safe_load_router_config()})
 
@@ -573,6 +687,12 @@ def create_app() -> Starlette:
         Route("/api/projects", handle_list_projects, methods=["GET"]),
         Route("/api/projects/tier", handle_set_project_tier, methods=["POST"]),
         Route("/api/projects/graphify", handle_refresh_graphify, methods=["POST"]),
+        Route("/api/projects/roles", handle_get_project_roles, methods=["GET"]),
+        Route("/api/projects/roles", handle_post_project_roles, methods=["POST"]),
+        Route("/api/projects/state", handle_get_project_state, methods=["GET"]),
+        Route("/api/projects/state", handle_post_project_state, methods=["POST"]),
+        Route("/api/sessions/xray", handle_sessions_xray, methods=["GET"]),
+        Route("/api/sessions/handoff", handle_sessions_handoff, methods=["POST"]),
         Route("/api/router/config", handle_get_router_config, methods=["GET"]),
         Route("/api/router/config", handle_post_router_config, methods=["POST"]),
         Route("/api/router/simulate", handle_router_simulate, methods=["POST"]),

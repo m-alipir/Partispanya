@@ -6,6 +6,36 @@ import path from "node:path";
 
 export const READ_MAX_BYTES = 16 * 1024; // 16 KB
 
+export const DEFAULT_ORCHESTRATOR_MODELS = [
+  "gpt-6.3-astra",
+  "gpt-6.2-sol",
+  "gpt-6.1-terra",
+];
+export const DEFAULT_WORKER_MODELS = ["gpt-6-luna"];
+
+export const QUOTA_THRESHOLDS = {
+  small: 45000,
+  medium: 60000,
+  large: 80000,
+};
+export const MARATHON_TTL_MINUTES = 45;
+
+export const EDIT_TOOLS = new Set([
+  "apply_patch",
+  "write_file",
+  "edit_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "create_file",
+]);
+
+const HEAVY_TEST_CMD_RE =
+  /\b(?:pytest|py\.test|python(?:3)?\s+-m\s+pytest|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|npx\s+(?:vitest|jest|playwright)|cargo\s+test|go\s+test|dotnet\s+test|mvn\s+test|gradle\s+test)\b/i;
+const DIRECT_EDIT_CMD_RE =
+  /^(?:set-content|add-content|out-file|clear-content|new-item|remove-item|move-item|copy-item|tee|touch|apply_patch)(?=\s|$)|\bsed\s+-i\b|\bperl\s+-i\b|\bgit\s+(?:commit|push|reset|checkout|merge|rebase|cherry-pick|stash)\b/i;
+const REDIRECT_WRITE_RE = /(?:^|[^>&12])>{1,2}\s*(?!&|\/dev\/null\b|\$null\b)\S+/i;
+const OMO_LOOP_RE = /\bomo\b|\boh-my-opencode\b|--(?:loop|infinite|marathon)\b/i;
+
 const READ_CMD_RE = /^(?:get-content|gc|type|cat)(?=\s|$)/i;
 const MULTI_PATH_COMMA_RE = /^(?:get-content|gc)\s+(?:(?:-path|-literalpath)\s+)?[^\s-|]+,/i;
 const PLUGIN_CACHE_RE = /(?:^|[\s"'\\/])\.codex[\\/]plugins[\\/]cache(?=$|[\s"'\\/])/i;
@@ -189,10 +219,226 @@ function isLargeFile(target, cwd) {
   }
 }
 
+function normalizeModelList(value, fallback) {
+  if (typeof value === "string" && value.trim()) {
+    return [value.trim().toLowerCase()];
+  }
+  if (Array.isArray(value)) {
+    const cleaned = value
+      .filter((item) => typeof item === "string" && item.trim())
+      .map((item) => item.trim().toLowerCase());
+    if (cleaned.length > 0) return cleaned;
+  }
+  return fallback.map((item) => item.toLowerCase());
+}
+
+/**
+ * Walks up from cwd looking for `.agent-hub/manifest.json`.
+ */
+export function findProjectManifest(cwd) {
+  let dir = path.resolve(cwd || process.cwd());
+  for (let i = 0; i < 20; i++) {
+    const manifestPath = path.join(dir, ".agent-hub", "manifest.json");
+    try {
+      if (fs.existsSync(manifestPath)) {
+        const data = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        return { projectRoot: dir, manifestPath, data };
+      }
+    } catch {
+      return { projectRoot: dir, manifestPath, data: null };
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+export function resolveCodexRoles(manifestData) {
+  const codexRoles = manifestData?.roles?.codex;
+  const orchestrators = normalizeModelList(
+    codexRoles?.orchestrator ?? codexRoles?.orchestrators,
+    DEFAULT_ORCHESTRATOR_MODELS
+  );
+  const workers = normalizeModelList(
+    codexRoles?.worker ?? codexRoles?.workers,
+    DEFAULT_WORKER_MODELS
+  );
+  return { orchestrators, workers };
+}
+
+function modelMatchesAny(activeModel, patterns) {
+  if (!activeModel) return false;
+  const lower = activeModel.trim().toLowerCase();
+  return patterns.some((pat) => lower === pat || lower.includes(pat));
+}
+
+function parseFiniteNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+function getSessionElapsedMinutes(options, projectRoot) {
+  const explicitTtl = parseFiniteNumber(
+    options.sessionTtlMinutes ?? process.env.AGENT_HUB_SESSION_TTL_MINUTES
+  );
+  if (explicitTtl !== null && explicitTtl >= 0) return explicitTtl;
+
+  let startedRaw = options.sessionStartedAt ?? process.env.AGENT_HUB_SESSION_STARTED_AT;
+  if (!startedRaw && projectRoot) {
+    try {
+      const statePath = path.join(projectRoot, ".agent-hub", "state.json");
+      if (fs.existsSync(statePath)) {
+        const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+        startedRaw = state.session_started_at ?? state.started_at;
+      }
+    } catch {
+      // Ignore unreadable state.json.
+    }
+  }
+  if (!startedRaw) return 0;
+
+  let startedMs = null;
+  const asNum = parseFiniteNumber(startedRaw);
+  if (asNum !== null) {
+    startedMs = asNum > 1e12 ? asNum : asNum * 1000;
+  } else if (typeof startedRaw === "string") {
+    const parsed = Date.parse(startedRaw);
+    if (!Number.isNaN(parsed)) startedMs = parsed;
+  }
+  if (startedMs === null) return 0;
+  return Math.max(0, (Date.now() - startedMs) / 60000);
+}
+
+function isHeavyOrEditCommand(command) {
+  if (!command || !command.trim()) return false;
+  const stripped = stripQuotedLiterals(command);
+  const segments = splitSegments(stripped);
+  for (const seg of segments) {
+    if (HEAVY_TEST_CMD_RE.test(seg) || DIRECT_EDIT_CMD_RE.test(seg)) {
+      return true;
+    }
+  }
+  return REDIRECT_WRITE_RE.test(stripped);
+}
+
+/**
+ * Evaluates marathon quota guard limits against session tokens / TTL.
+ */
+export function evaluateMarathonQuota(command, options = {}, manifestInfo = null) {
+  const tierRaw = String(options.tier || manifestInfo?.data?.tier || "medium").toLowerCase();
+  const threshold = QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium;
+  const tokens = parseFiniteNumber(options.sessionTokens ?? process.env.AGENT_HUB_SESSION_TOKENS);
+  const elapsedMinutes = getSessionElapsedMinutes(options, manifestInfo?.projectRoot);
+
+  if (tokens !== null && tokens > threshold) {
+    return {
+      blocked: true,
+      rule: "marathon-quota-guard",
+      reason: `Blocked by marathon-quota-guard: session tokens (${tokens}) exceeded tier '${tierRaw}' limit (${threshold}). Run \`hub handoff\` before continuing.`,
+    };
+  }
+
+  if (command && OMO_LOOP_RE.test(command)) {
+    const overTokens = tokens !== null && tokens > threshold;
+    const overTtl = elapsedMinutes > MARATHON_TTL_MINUTES;
+    if (overTokens || overTtl) {
+      return {
+        blocked: true,
+        rule: "marathon-quota-guard",
+        reason: `Blocked by marathon-quota-guard: omo infinite-loop command exceeded limit (tokens=${tokens ?? 0}/${threshold}, ttl=${Math.round(elapsedMinutes)}m/${MARATHON_TTL_MINUTES}m). Run \`hub handoff\`.`,
+      };
+    }
+  }
+
+  return { blocked: false };
+}
+
+/**
+ * Evaluates orchestrator lock for both direct edit tools and heavy shell commands.
+ */
+export function evaluateOrchestratorLock({ toolName = "", command = "", model = "" } = {}, manifestInfo = null) {
+  const activeModel = (
+    model ||
+    process.env.AGENT_HUB_ACTIVE_MODEL ||
+    process.env.CODEX_MODEL ||
+    ""
+  ).trim();
+  if (!activeModel) return { blocked: false };
+
+  const { orchestrators, workers } = resolveCodexRoles(manifestInfo?.data);
+  const isWorker = modelMatchesAny(activeModel, workers);
+  const isOrchestrator = modelMatchesAny(activeModel, orchestrators);
+
+  if (!isOrchestrator || isWorker) {
+    return { blocked: false };
+  }
+
+  const normalizedTool = String(toolName || "").trim().toLowerCase();
+  if (normalizedTool && EDIT_TOOLS.has(normalizedTool)) {
+    return {
+      blocked: true,
+      rule: "orchestrator-lock",
+      reason: `Blocked by orchestrator-lock: active model '${activeModel}' cannot call direct edit tool '${toolName}'. Delegate to worker (fork_context: false).`,
+    };
+  }
+
+  if (isHeavyOrEditCommand(command)) {
+    return {
+      blocked: true,
+      rule: "orchestrator-lock",
+      reason: `Blocked by orchestrator-lock: active model '${activeModel}' cannot run heavy test/edit shell commands directly. Delegate to worker (fork_context: false).`,
+    };
+  }
+
+  return { blocked: false };
+}
+
+/**
+ * Full PreToolUse evaluator handling edit tools, orchestrator lock, marathon quota guard,
+ * and existing shell token-guard rules.
+ */
+export function evaluateToolCall({
+  toolName = "",
+  command = "",
+  model = "",
+  cwd,
+  sessionTokens,
+  sessionStartedAt,
+  sessionTtlMinutes,
+  tier,
+} = {}) {
+  const effectiveCwd = cwd || process.cwd();
+  const manifestInfo = findProjectManifest(effectiveCwd);
+
+  const quotaDecision = evaluateMarathonQuota(
+    command,
+    { sessionTokens, sessionStartedAt, sessionTtlMinutes, tier },
+    manifestInfo
+  );
+  if (quotaDecision.blocked) return quotaDecision;
+
+  const lockDecision = evaluateOrchestratorLock({ toolName, command, model }, manifestInfo);
+  if (lockDecision.blocked) return lockDecision;
+
+  if (typeof command === "string" && command.trim()) {
+    return evaluateShellCommand(command, {
+      cwd: effectiveCwd,
+      skipPolicyChecks: true,
+    });
+  }
+
+  return { blocked: false };
+}
+
 /**
  * Evaluates a shell command string against token-guard blocking rules.
  * @param {string} command
- * @param {{ cwd?: string }} [options]
+ * @param {{ cwd?: string, model?: string, sessionTokens?: number|string, sessionStartedAt?: number|string, sessionTtlMinutes?: number|string, tier?: string, skipPolicyChecks?: boolean }} [options]
  * @returns {{ blocked: boolean, rule?: string, reason?: string }}
  */
 export function evaluateShellCommand(command, options = {}) {
@@ -201,6 +447,18 @@ export function evaluateShellCommand(command, options = {}) {
   }
 
   const cwd = options.cwd || process.cwd();
+
+  if (!options.skipPolicyChecks) {
+    const manifestInfo = findProjectManifest(cwd);
+    const quotaDecision = evaluateMarathonQuota(command, options, manifestInfo);
+    if (quotaDecision.blocked) return quotaDecision;
+
+    const lockDecision = evaluateOrchestratorLock(
+      { toolName: options.toolName || "", command, model: options.model || "" },
+      manifestInfo
+    );
+    if (lockDecision.blocked) return lockDecision;
+  }
 
   // Rule 1: Block reads/references into .codex\plugins\cache
   if (PLUGIN_CACHE_RE.test(command)) {

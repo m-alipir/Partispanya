@@ -21,6 +21,12 @@ from agent_hub.config import (
 )
 from agent_hub.decision_router import classify_task
 from agent_hub.project_graph import init_project
+from agent_hub.state_manager import (
+    load_state,
+    prepare_handoff,
+    render_state_md,
+    seal_checkpoint,
+)
 from agent_hub.sync_manager import (
     apply_sync,
     get_sync_status,
@@ -48,7 +54,14 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     print(f"Initialized agent-hub in: {result['root']}")
     print(f"  Tier: {result['tier']} (source files: {result['source_file_count']}, game: {result['is_game_project']})")
-    limits = result["limits"]
+    limits = result.get("limits")
+    if not isinstance(limits, dict):
+        cfg_limits = load_project_config(args.root).limits
+        limits = {
+            "read_max_lines": cfg_limits.read_max_lines,
+            "exec_max_chars": cfg_limits.exec_max_chars,
+            "search_max_chars": cfg_limits.search_max_chars,
+        }
     print(
         f"  Limits: read={limits['read_max_lines']} lines | "
         f"exec={limits['exec_max_chars']} chars | search={limits['search_max_chars']} chars"
@@ -207,9 +220,14 @@ def _cmd_export_prompts(args: argparse.Namespace) -> int:
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
+    cfg = load_project_config()
     decision = classify_task(
         prompt=args.prompt,
         file_count=args.file_count,
+        retry_count=args.retry_count,
+        platform=args.platform,
+        project_roles=cfg.resolved_roles(),
+        is_critical_review=args.critical_review,
     )
     if args.json:
         print(json.dumps(decision, indent=2, ensure_ascii=False))
@@ -220,8 +238,32 @@ def _cmd_route(args: argparse.Namespace) -> int:
     if decision.get("blocked_models"):
         print(f"Blocked Models  : {decision['blocked_models']}")
     print(f"Delegation      : {decision['delegation_score']}% (delegate={decision['should_delegate']})")
+    esc = decision.get("expert_escalation") or {}
+    if esc:
+        print(f"Expert Stage    : stage={esc.get('stage')} mode={esc.get('mode')} invoke_expert={esc.get('invoke_expert')}")
     print(f"Complexity      : {decision['complexity_score']}% | Latency: {decision['latency_ms']:.3f} ms")
     print(f"Probabilities   : {decision['probabilities']}")
+    return 0
+
+
+def _cmd_state(args: argparse.Namespace) -> int:
+    state = seal_checkpoint(args.root) if args.seal else load_state(args.root)
+    if args.json:
+        print(json.dumps({"state": state, "state_md": render_state_md(state)}, indent=2, ensure_ascii=False))
+        return 0
+    print(render_state_md(state))
+    return 0
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    result = prepare_handoff(root=args.root, platform=args.platform)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    print(f"STATE.md sealed : {result.get('state_md_path')}")
+    print(f"Platform        : {result.get('platform')}")
+    print("--- Handoff Prompt ---")
+    print(result.get("handoff_prompt", ""))
     return 0
 
 
@@ -299,8 +341,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_route = sub.add_parser("route", help="Simulate local <30ms task classification and model routing.")
     p_route.add_argument("prompt", help="Task prompt to classify.")
     p_route.add_argument("--file-count", type=int, default=0, help="Optional target file count hint.")
+    p_route.add_argument("--retry-count", type=int, default=0, help="Current retry/stall count for 2-stage Expert escalation.")
+    p_route.add_argument("--platform", choices=["codex", "antigravity", "qwen"], default="codex", help="Target platform role matrix.")
+    p_route.add_argument("--critical-review", action="store_true", help="Flag task as critical review (Stage 1 Expert).")
     p_route.add_argument("--json", action="store_true", help="Output routing decision as JSON.")
     p_route.set_defaults(func=_cmd_route)
+
+    p_state = sub.add_parser("state", help="Show or git-seal the hybrid .agent-hub/STATE.md ledger.")
+    p_state.add_argument("--root", default=".", help="Project root directory (default: current directory).")
+    p_state.add_argument("--seal", action="store_true", help="Run zero-token git/telemetry checkpoint seal before printing.")
+    p_state.add_argument("--json", action="store_true", help="Output state JSON and rendered markdown.")
+    p_state.set_defaults(func=_cmd_state)
+
+    p_handoff = sub.add_parser("handoff", help="Seal STATE.md with git status/diff and prepare clean handoff for next chat.")
+    p_handoff.add_argument("--root", default=".", help="Project root directory (default: current directory).")
+    p_handoff.add_argument("--platform", choices=["codex", "antigravity", "qwen"], default="codex", help="Target platform.")
+    p_handoff.add_argument("--json", action="store_true", help="Output handoff payload as JSON.")
+    p_handoff.set_defaults(func=_cmd_handoff)
 
     p_sync = sub.add_parser("sync", help="Safely preview, apply (with .bak backups), or rollback agent configs.")
     sync_mode = p_sync.add_mutually_exclusive_group()

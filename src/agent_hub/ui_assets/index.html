@@ -383,6 +383,50 @@
     border: 1px solid var(--border);
     font-size: 12px;
   }
+  .project-card {
+    cursor: pointer;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .project-card.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+  }
+  .progress-track {
+    width: 100%;
+    height: 7px;
+    background: var(--bg-input);
+    border: 1px solid var(--border-soft);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 4px;
+  }
+  .progress-fill {
+    height: 100%;
+    background: var(--green);
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+  .progress-fill.warn { background: var(--amber); }
+  .progress-fill.danger { background: var(--rose); }
+  .code-preview {
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: var(--mono);
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 260px;
+    overflow-y: auto;
+    color: var(--text);
+    margin: 0;
+  }
+  .role-table input {
+    padding: 5px 8px;
+    font-size: 12px;
+    font-family: var(--mono);
+  }
 </style>
 </head>
 <body>
@@ -403,6 +447,7 @@
     <button class="tab-btn" data-tab="projects">Projeler &amp; Graphify</button>
     <button class="tab-btn" data-tab="router">Karar Modeli &amp; Routing</button>
     <button class="tab-btn" data-tab="sync">Ajan Bağlantıları (Sync)</button>
+    <button class="tab-btn" data-tab="xray">Sohbet &amp; Kota Röntgeni</button>
   </nav>
 </header>
 
@@ -517,6 +562,133 @@
         <div class="empty">Kayıtlı proje bulunamadı. Bir projede <code>hub init</code> çalıştırın.</div>
       </div>
     </div>
+
+    <div id="project-editor-panel" class="card mt-16" style="display:none;">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Proje Yönetimi: <span id="selected-project-name">—</span></h3>
+          <div class="card-sub mono" id="selected-project-root">—</div>
+        </div>
+        <div class="row-actions">
+          <button id="reload-selected-project-btn" class="btn-sm">Durumu Yenile</button>
+          <span class="badge badge-cyan">çift yönlü</span>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <!-- 3-Role Matrix Editor -->
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">3-Rol Matrisi Editörü</h3>
+              <div class="card-sub">Platform → <code>orchestrator</code> / <code>expert</code> / <code>worker</code> modelleri</div>
+            </div>
+            <span class="badge badge-muted">manifest.json</span>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="role-table">
+              <thead>
+                <tr>
+                  <th>Platform</th>
+                  <th>Orchestrator</th>
+                  <th>Expert</th>
+                  <th>Worker</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td class="mono" style="font-weight:600;">codex</td>
+                  <td><input id="role-codex-orchestrator" type="text" /></td>
+                  <td><input id="role-codex-expert" type="text" /></td>
+                  <td><input id="role-codex-worker" type="text" /></td>
+                </tr>
+                <tr>
+                  <td class="mono" style="font-weight:600;">antigravity</td>
+                  <td><input id="role-antigravity-orchestrator" type="text" /></td>
+                  <td><input id="role-antigravity-expert" type="text" /></td>
+                  <td><input id="role-antigravity-worker" type="text" /></td>
+                </tr>
+                <tr>
+                  <td class="mono" style="font-weight:600;">qwen</td>
+                  <td><input id="role-qwen-orchestrator" type="text" /></td>
+                  <td><input id="role-qwen-expert" type="text" /></td>
+                  <td><input id="role-qwen-worker" type="text" /></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="row-actions mt-16">
+            <button id="save-roles-btn" class="btn-primary">Rolleri Kaydet (manifest.json)</button>
+          </div>
+        </div>
+
+        <!-- Live State & Task Queue Editor -->
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Canlı Durum &amp; Görev Kuyruğu</h3>
+              <div class="card-sub"><code>.agent-hub/state.json</code> → <code>STATE.md</code> (&le;44 satır)</div>
+            </div>
+            <span class="badge badge-green">ledger</span>
+          </div>
+
+          <div class="field">
+            <label for="state-locked-decisions">Kilitli Kararlar (her satıra bir karar, maks 10)</label>
+            <textarea id="state-locked-decisions" style="min-height:64px;" placeholder="Örn: API uyumluluğu korunacak"></textarea>
+          </div>
+
+          <div class="grid grid-2" style="gap:10px;">
+            <div class="field">
+              <label for="state-task-id">Aktif Görev ID</label>
+              <input id="state-task-id" type="text" placeholder="T-01" />
+            </div>
+            <div class="field">
+              <label for="state-task-status">Durum</label>
+              <select id="state-task-status">
+                <option value="idle">idle</option>
+                <option value="in_progress">in_progress</option>
+                <option value="blocked">blocked</option>
+                <option value="done">done</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid grid-2" style="gap:10px;">
+            <div class="field">
+              <label for="state-task-title">Aktif Görev Başlığı</label>
+              <input id="state-task-title" type="text" placeholder="Örn: Auth akışı düzeltme" />
+            </div>
+            <div class="field">
+              <label for="state-task-retry">Retry Sayısı</label>
+              <input id="state-task-retry" type="number" min="0" value="0" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="state-task-acceptance">Kabul Kriterleri (her satıra bir madde)</label>
+            <textarea id="state-task-acceptance" style="min-height:56px;" placeholder="Örn: Unit testler yeşil"></textarea>
+          </div>
+
+          <div class="field">
+            <label for="state-next-queue">Sıradaki Kuyruk — <code>next_queue</code> (her satıra bir madde)</label>
+            <textarea id="state-next-queue" style="min-height:56px;" placeholder="Örn: E2E doğrulama"></textarea>
+          </div>
+
+          <div class="row-actions">
+            <button id="save-state-btn" class="btn-primary">State Kaydet</button>
+            <button id="save-seal-state-btn" class="btn-green">Kaydet &amp; Mühürle (Git + Test)</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="mt-16">
+        <div class="card-header" style="margin-bottom:6px;">
+          <h3 class="card-title">Önizleme: <code>.agent-hub/STATE.md</code></h3>
+          <button id="copy-state-md-btn" class="btn-sm">STATE.md Kopyala</button>
+        </div>
+        <pre id="state-md-preview" class="code-preview">—</pre>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 3: Decision Model & Routing -->
@@ -607,6 +779,120 @@
       </div>
     </div>
   </section>
+
+  <!-- TAB 5: Session X-Ray -->
+  <section id="tab-xray" class="tab-panel">
+    <div class="card">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Sohbet &amp; Kota Röntgeni (Session X-Ray)</h3>
+          <div class="card-sub">Tier token eşiği (<code>45K</code> / <code>60K</code> / <code>80K</code>), model dağılımı ve maraton oturum tespiti.</div>
+        </div>
+        <div class="row-actions">
+          <select id="xray-root-select" style="width:auto;padding:5px 8px;font-size:12px;">
+            <option value="">Varsayılan (cwd)</option>
+          </select>
+          <select id="xray-platform-select" style="width:auto;padding:5px 8px;font-size:12px;">
+            <option value="codex">codex</option>
+            <option value="antigravity">antigravity</option>
+            <option value="qwen">qwen</option>
+          </select>
+          <button id="xray-refresh-btn" class="btn-sm">Röntgeni Yenile</button>
+          <button id="xray-handoff-btn" class="btn-green">Durumu Mühürle (<code>STATE.md</code>) &amp; Yeni Sohbete Hazırla (<code>hub handoff</code>)</button>
+        </div>
+      </div>
+
+      <div class="grid grid-kpi" style="margin-bottom:16px;">
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="kpi-label">Tier &amp; Token Eşiği</div>
+          <div class="kpi-val" id="xray-kpi-threshold" style="color:var(--accent);">—</div>
+          <div class="kpi-sub" id="xray-kpi-tier">tier: —</div>
+        </div>
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="kpi-label">Taranan Oturum</div>
+          <div class="kpi-val" id="xray-kpi-total">0</div>
+          <div class="kpi-sub">JSONL oturum dosyası</div>
+        </div>
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="kpi-label">Maraton Oturum</div>
+          <div class="kpi-val" id="xray-kpi-marathon" style="color:var(--amber);">0</div>
+          <div class="kpi-sub">eşik veya idle &gt; 60dk</div>
+        </div>
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="kpi-label">Astra Maraton Uyarısı</div>
+          <div class="kpi-val" id="xray-kpi-astra" style="color:var(--rose);">0</div>
+          <div class="kpi-sub">yüksek kota riski</div>
+        </div>
+      </div>
+
+      <div class="grid grid-2">
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <h3 class="card-title">Model Dağılımı</h3>
+            <span class="badge badge-muted">sessions + telemetry</span>
+          </div>
+          <div id="xray-models-container"><div class="empty">Veri yok.</div></div>
+        </div>
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <h3 class="card-title">Maraton &amp; Kota Uyarıları</h3>
+            <span class="badge badge-amber">diagnostics</span>
+          </div>
+          <div id="xray-warnings-container"><div class="empty">Aktif uyarı yok.</div></div>
+        </div>
+      </div>
+
+      <div class="card mt-16" style="background:var(--bg-elev);">
+        <div class="card-header">
+          <h3 class="card-title">Son Oturumlar</h3>
+          <span class="card-sub">tahmini token / tier eşiği ilerleme çubuğu</span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Oturum ID</th>
+                <th>Dominant Model</th>
+                <th>Tahmini Token</th>
+                <th style="min-width:160px;">Eşik Doluluğu</th>
+                <th>Idle</th>
+                <th>Durum</th>
+              </tr>
+            </thead>
+            <tbody id="xray-sessions-tbody">
+              <tr><td colspan="6" class="empty">Henüz oturum taranmadı.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="handoff-result" class="card mt-16" style="background:var(--bg-elev);display:none;">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Handoff Hazır</h3>
+            <div class="card-sub mono" id="handoff-summary">—</div>
+          </div>
+          <span class="badge badge-green">mühürlendi</span>
+        </div>
+        <div class="grid grid-2">
+          <div>
+            <div class="card-header" style="margin-bottom:6px;">
+              <span style="font-size:12px;font-weight:600;color:var(--muted);">YENİ SOHBET HANDOFF PROMPT</span>
+              <button id="copy-handoff-prompt-btn" class="btn-sm">Prompt Kopyala</button>
+            </div>
+            <pre id="handoff-prompt-box" class="code-preview">—</pre>
+          </div>
+          <div>
+            <div class="card-header" style="margin-bottom:6px;">
+              <span style="font-size:12px;font-weight:600;color:var(--muted);">MÜHÜRLENMİŞ STATE.MD</span>
+              <button id="copy-handoff-state-btn" class="btn-sm">STATE.md Kopyala</button>
+            </div>
+            <pre id="handoff-state-box" class="code-preview">—</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <div id="toast" class="toast"></div>
@@ -616,6 +902,10 @@
   let cachedHooks = [];
   let hookFilter = "all";
   let autoTimer = null;
+  let cachedProjects = [];
+  let selectedProjectRoot = "";
+  const ROLE_PLATFORMS = ["codex", "antigravity", "qwen"];
+  const ROLE_KEYS = ["orchestrator", "expert", "worker"];
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
@@ -649,6 +939,7 @@
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $("tab-" + btn.dataset.tab).classList.add("active");
+      if (btn.dataset.tab === "xray") loadXray();
     });
   });
 
@@ -769,25 +1060,116 @@
     });
   });
 
+  function copyText(text, label) {
+    if (!text) return;
+    navigator.clipboard.writeText(text).then(
+      () => toast(`${label} panoya kopyalandı.`),
+      () => toast("Kopyalama başarısız.", true)
+    );
+  }
+
+  function splitLines(text) {
+    return String(text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  }
+
+  function populateRoleInputs(roles) {
+    ROLE_PLATFORMS.forEach((plat) => {
+      const pRoles = (roles && roles[plat]) || {};
+      ROLE_KEYS.forEach((rk) => {
+        const el = $(`role-${plat}-${rk}`);
+        if (el) el.value = pRoles[rk] || "";
+      });
+    });
+  }
+
+  function collectRoleInputs() {
+    const roles = {};
+    ROLE_PLATFORMS.forEach((plat) => {
+      roles[plat] = {};
+      ROLE_KEYS.forEach((rk) => {
+        const el = $(`role-${plat}-${rk}`);
+        roles[plat][rk] = el ? el.value.trim() : "";
+      });
+    });
+    return roles;
+  }
+
+  function populateStateInputs(state, stateMd) {
+    const s = state || {};
+    $("state-locked-decisions").value = Array.isArray(s.locked_decisions) ? s.locked_decisions.join("\n") : "";
+    const task = s.active_task || {};
+    $("state-task-id").value = task.id || "";
+    $("state-task-status").value = task.status || "idle";
+    $("state-task-title").value = task.title || "";
+    $("state-task-retry").value = task.retry_count ?? 0;
+    $("state-task-acceptance").value = Array.isArray(task.acceptance_criteria) ? task.acceptance_criteria.join("\n") : "";
+    const queue = Array.isArray(s.next_queue) ? s.next_queue : [];
+    $("state-next-queue").value = queue.map((item) => {
+      if (typeof item === "string") return item;
+      if (item && typeof item === "object") return item.title || item.id || JSON.stringify(item);
+      return String(item || "");
+    }).join("\n");
+    $("state-md-preview").textContent = stateMd || "—";
+  }
+
+  async function loadProjectEditor(root) {
+    if (!root) {
+      $("project-editor-panel").style.display = "none";
+      return;
+    }
+    selectedProjectRoot = root;
+    const proj = cachedProjects.find((p) => p.root === root);
+    $("selected-project-name").textContent = (proj && proj.name) || root;
+    $("selected-project-root").textContent = root;
+    $("project-editor-panel").style.display = "";
+
+    document.querySelectorAll(".project-card").forEach((card) => {
+      card.classList.toggle("selected", card.dataset.root === root);
+    });
+
+    try {
+      const [rolesRes, stateRes] = await Promise.all([
+        api(`/api/projects/roles?root=${encodeURIComponent(root)}`),
+        api(`/api/projects/state?root=${encodeURIComponent(root)}`),
+      ]);
+      populateRoleInputs(rolesRes.roles || {});
+      populateStateInputs(stateRes.state || {}, stateRes.state_md || "");
+    } catch (err) {
+      toast("Proje detayları yüklenemedi: " + err.message, true);
+    }
+  }
+
+  function syncXrayRootOptions(projects) {
+    const sel = $("xray-root-select");
+    const prev = sel.value;
+    sel.innerHTML = `<option value="">Varsayılan (cwd)</option>` +
+      projects.map((p) => `<option value="${esc(p.root)}">${esc(p.name || p.root)}</option>`).join("");
+    if (prev && projects.some((p) => p.root === prev)) sel.value = prev;
+  }
+
   // Projects
   async function loadProjects() {
     const box = $("projects-container");
     try {
       const data = await api("/api/projects");
       const projects = data.projects || [];
+      cachedProjects = projects;
+      syncXrayRootOptions(projects);
       if (!projects.length) {
         box.innerHTML = `<div class="empty" style="grid-column:1/-1;">Kayıtlı proje bulunamadı. Bir projede <code>hub init</code> çalıştırın.</div>`;
+        $("project-editor-panel").style.display = "none";
         return;
       }
       box.innerHTML = projects.map((p) => {
         const tier = p.tier || "small";
+        const isSel = p.root === selectedProjectRoot;
         const graphBadge = p.graph_ready
           ? `<span class="badge badge-green">Graphify hazır</span>`
           : `<span class="badge badge-amber">Graphify eksik</span>`;
         const tasks = Array.isArray(p.tasks_summary) && p.tasks_summary.length
           ? `<ul class="tasks-list">${p.tasks_summary.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`
           : `<div class="card-sub" style="margin-top:6px;">tasks.md özeti bulunamadı.</div>`;
-        return `<div class="card" style="background:var(--bg-elev);">
+        return `<div class="card project-card${isSel ? " selected" : ""}" data-root="${esc(p.root)}" style="background:var(--bg-elev);">
           <div class="card-header">
             <div>
               <div style="font-weight:700;">${esc(p.name || p.root)}</div>
@@ -804,6 +1186,7 @@
                 <option value="large" ${tier === "large" ? "selected" : ""}>large</option>
               </select>
               <button class="btn-sm btn-primary graphify-btn" data-root="${esc(p.root)}">Graphify Yenile</button>
+              <button class="btn-sm select-project-btn" data-root="${esc(p.root)}">Rol &amp; State</button>
             </div>
           </div>
           <div style="margin-top:10px;border-top:1px solid var(--border-soft);padding-top:8px;">
@@ -812,6 +1195,20 @@
           </div>
         </div>`;
       }).join("");
+
+      box.querySelectorAll(".project-card").forEach((card) => {
+        card.addEventListener("click", (e) => {
+          if (e.target.closest("select") || e.target.closest("button")) return;
+          loadProjectEditor(card.dataset.root);
+        });
+      });
+
+      box.querySelectorAll(".select-project-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          loadProjectEditor(btn.dataset.root);
+        });
+      });
 
       box.querySelectorAll(".tier-select").forEach((sel) => {
         sel.addEventListener("change", async () => {
@@ -844,10 +1241,68 @@
           }
         });
       });
+
+      const activeRoot = selectedProjectRoot && projects.some((p) => p.root === selectedProjectRoot)
+        ? selectedProjectRoot
+        : projects[0].root;
+      await loadProjectEditor(activeRoot);
     } catch (err) {
       box.innerHTML = `<div class="empty" style="grid-column:1/-1;">Projeler yüklenemedi: ${esc(err.message)}</div>`;
     }
   }
+
+  $("reload-selected-project-btn").addEventListener("click", () => {
+    if (selectedProjectRoot) loadProjectEditor(selectedProjectRoot);
+  });
+
+  $("save-roles-btn").addEventListener("click", async () => {
+    if (!selectedProjectRoot) return;
+    const btn = $("save-roles-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/projects/roles", {
+        method: "POST",
+        body: JSON.stringify({ root: selectedProjectRoot, roles: collectRoleInputs() }),
+      });
+      populateRoleInputs(res.roles || {});
+      toast("3-rol matrisi manifest.json içine kaydedildi.");
+    } catch (err) {
+      toast("Roller kaydedilemedi: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function saveProjectState(seal) {
+    if (!selectedProjectRoot) return;
+    const payload = {
+      root: selectedProjectRoot,
+      locked_decisions: splitLines($("state-locked-decisions").value),
+      active_task: {
+        id: $("state-task-id").value.trim(),
+        title: $("state-task-title").value.trim(),
+        status: $("state-task-status").value,
+        retry_count: Math.max(0, Number($("state-task-retry").value || 0)),
+        acceptance_criteria: splitLines($("state-task-acceptance").value),
+      },
+      next_queue: splitLines($("state-next-queue").value),
+      seal: Boolean(seal),
+    };
+    try {
+      const res = await api("/api/projects/state", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      populateStateInputs(res.state || {}, res.state_md || "");
+      toast(seal ? "state.json ve STATE.md mühürlendi." : "state.json ve STATE.md güncellendi.");
+    } catch (err) {
+      toast("State kaydedilemedi: " + err.message, true);
+    }
+  }
+
+  $("save-state-btn").addEventListener("click", () => saveProjectState(false));
+  $("save-seal-state-btn").addEventListener("click", () => saveProjectState(true));
+  $("copy-state-md-btn").addEventListener("click", () => copyText($("state-md-preview").textContent, "STATE.md"));
 
   // Router config & simulator
   async function loadRouterConfig() {
@@ -1022,9 +1477,125 @@
     }
   });
 
+  // Session X-Ray & Handoff
+  async function loadXray() {
+    const root = $("xray-root-select").value || "";
+    const qs = root ? `?root=${encodeURIComponent(root)}` : "";
+    try {
+      const data = await api(`/api/sessions/xray${qs}`);
+      const threshold = Number(data.token_threshold || 0);
+      const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+      const warnings = Array.isArray(data.warnings) ? data.warnings : [];
+      const models = data.model_distribution || {};
+      const marathonCount = sessions.filter((s) => s.is_marathon).length;
+      const astraCount = sessions.filter((s) => s.astra_marathon_warning).length;
+
+      $("xray-kpi-threshold").textContent = threshold ? `${Math.round(threshold / 1000)}K` : "—";
+      $("xray-kpi-tier").textContent = `tier: ${data.tier || "—"} (${fmt(threshold)} token)`;
+      $("xray-kpi-total").textContent = fmt(data.total_scanned ?? sessions.length);
+      $("xray-kpi-marathon").textContent = fmt(marathonCount);
+      $("xray-kpi-astra").textContent = fmt(astraCount);
+
+      // Model distribution
+      const modelEntries = Object.entries(models).sort((a, b) => b[1] - a[1]);
+      if (!modelEntries.length) {
+        $("xray-models-container").innerHTML = `<div class="empty">Model kaydı bulunamadı.</div>`;
+      } else {
+        const maxCount = modelEntries[0][1] || 1;
+        $("xray-models-container").innerHTML = modelEntries.map(([m, c]) => {
+          const isAstra = m.toLowerCase().includes("astra");
+          const pct = Math.min(100, Math.round((c / maxCount) * 100));
+          const warnBadge = isAstra && astraCount > 0
+            ? `<span class="badge badge-rose" style="margin-left:6px;">Astra Maraton Uyarısı</span>`
+            : (isAstra ? `<span class="badge badge-amber" style="margin-left:6px;">Astra</span>` : "");
+          return `<div style="margin-bottom:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">
+              <span><span class="mono">${esc(m)}</span>${warnBadge}</span>
+              <span class="mono" style="color:var(--muted);">${fmt(c)}</span>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill ${isAstra && astraCount > 0 ? "danger" : (isAstra ? "warn" : "")}" style="width:${pct}%;"></div>
+            </div>
+          </div>`;
+        }).join("");
+      }
+
+      // Warnings
+      if (!warnings.length) {
+        $("xray-warnings-container").innerHTML = `<div class="empty">Aktif maraton/kota uyarısı yok.</div>`;
+      } else {
+        $("xray-warnings-container").innerHTML = warnings.slice(0, 12).map((w) => {
+          const isHigh = String(w).toLowerCase().includes("astra");
+          return `<div class="warn-item${isHigh ? " high" : ""}">${esc(w)}</div>`;
+        }).join("");
+      }
+
+      // Sessions table
+      const tbody = $("xray-sessions-tbody");
+      if (!sessions.length) {
+        tbody.innerHTML = `<tr><td colspan="6" class="empty">Oturum dosyası bulunamadı.</td></tr>`;
+      } else {
+        tbody.innerHTML = sessions.map((s) => {
+          const est = Number(s.estimated_tokens || 0);
+          const pct = threshold > 0 ? Math.min(100, Math.round((est / threshold) * 100)) : 0;
+          const barCls = s.astra_marathon_warning || pct >= 100 ? "danger" : (pct >= 70 || s.is_marathon ? "warn" : "");
+          const astraBadge = s.astra_marathon_warning
+            ? ` <span class="badge badge-rose">Astra Maraton</span>`
+            : "";
+          const statusBadge = s.astra_marathon_warning
+            ? `<span class="badge badge-rose">kritik</span>`
+            : (s.is_marathon ? `<span class="badge badge-amber">maraton</span>` : `<span class="badge badge-green">normal</span>`);
+          return `<tr>
+            <td class="mono" style="font-size:11px;word-break:break-all;">${esc(s.session_id || "—")}</td>
+            <td class="mono" style="font-size:12px;">${esc(s.dominant_model || "unknown")}${astraBadge}</td>
+            <td class="mono">${fmt(est)}</td>
+            <td>
+              <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
+                <span>%${pct}</span><span>${fmt(threshold)}</span>
+              </div>
+              <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${pct}%;"></div></div>
+            </td>
+            <td class="mono">${fmt(s.idle_minutes)} dk</td>
+            <td>${statusBadge}</td>
+          </tr>`;
+        }).join("");
+      }
+    } catch (err) {
+      toast("Session X-Ray yüklenemedi: " + err.message, true);
+    }
+  }
+
+  $("xray-refresh-btn").addEventListener("click", loadXray);
+  $("xray-root-select").addEventListener("change", loadXray);
+
+  $("xray-handoff-btn").addEventListener("click", async () => {
+    const btn = $("xray-handoff-btn");
+    btn.disabled = true;
+    try {
+      const root = $("xray-root-select").value || selectedProjectRoot || undefined;
+      const platform = $("xray-platform-select").value || "codex";
+      const res = await api("/api/sessions/handoff", {
+        method: "POST",
+        body: JSON.stringify({ root, platform }),
+      });
+      $("handoff-result").style.display = "";
+      $("handoff-summary").textContent = res.summary || "Handoff hazır.";
+      $("handoff-prompt-box").textContent = res.handoff_prompt || "—";
+      $("handoff-state-box").textContent = res.state_md || "—";
+      toast("Durum mühürlendi ve handoff prompt hazırlandı.");
+    } catch (err) {
+      toast("Handoff hatası: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("copy-handoff-prompt-btn").addEventListener("click", () => copyText($("handoff-prompt-box").textContent, "Handoff prompt"));
+  $("copy-handoff-state-btn").addEventListener("click", () => copyText($("handoff-state-box").textContent, "STATE.md"));
+
   // Global refresh & auto-refresh
   async function refreshAll() {
-    await Promise.all([loadHealth(), loadStats(), loadProjects(), loadRouterConfig(), loadSyncStatus()]);
+    await Promise.all([loadHealth(), loadStats(), loadProjects(), loadRouterConfig(), loadSyncStatus(), loadXray()]);
   }
   $("refresh-all-btn").addEventListener("click", refreshAll);
   $("reload-projects-btn").addEventListener("click", loadProjects);

@@ -13,7 +13,33 @@ TierName = Literal["small", "medium", "large"]
 
 PROJECT_HUB_DIR = ".agent-hub"
 MANIFEST_FILENAME = "manifest.json"
+STATE_JSON_FILENAME = "state.json"
+STATE_MD_FILENAME = "STATE.md"
 CACHE_TTL_SECONDS = 45 * 60  # 45 minutes
+
+DEFAULT_ROLE_MATRIX: dict[str, dict[str, str]] = {
+    "codex": {
+        "orchestrator": "gpt-6.3-astra",
+        "expert": "gpt-6.2-sol",
+        "worker": "gpt-6-luna",
+    },
+    "antigravity": {
+        "orchestrator": "carbon/neon",
+        "expert": "helium",
+        "worker": "hydrogen/flash",
+    },
+    "qwen": {
+        "orchestrator": "qwen-max/plus",
+        "expert": "qwen-coder",
+        "worker": "qwen3.8-flash",
+    },
+}
+
+SESSION_TOKEN_THRESHOLDS: dict[TierName, int] = {
+    "small": 45_000,
+    "medium": 60_000,
+    "large": 80_000,
+}
 
 BINARY_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -176,7 +202,7 @@ TIER_PRESETS: dict[TierName, TierLimits] = {
 
 @dataclass(frozen=True)
 class ProjectConfig:
-    """Resolved project tier, limits, and metadata."""
+    """Resolved project tier, limits, role matrix, and metadata."""
 
     root: Path
     tier: TierName
@@ -185,10 +211,14 @@ class ProjectConfig:
     is_game_project: bool
     created_at: str | None = None
     last_activity_ts: float | None = None
+    roles: dict[str, dict[str, str]] | None = None
+
+    def resolved_roles(self) -> dict[str, dict[str, str]]:
+        return normalize_role_matrix(self.roles)
 
     def to_manifest_dict(self) -> dict[str, Any]:
         return {
-            "version": 1,
+            "version": 2,
             "root": str(self.root),
             "tier": self.tier,
             "limits": asdict(self.limits),
@@ -196,7 +226,36 @@ class ProjectConfig:
             "is_game_project": self.is_game_project,
             "created_at": self.created_at or datetime.now(timezone.utc).isoformat(),
             "last_activity_ts": self.last_activity_ts,
+            "roles": self.resolved_roles(),
+            "session_token_threshold": get_session_token_threshold(self.tier),
         }
+
+
+def get_default_role_matrix() -> dict[str, dict[str, str]]:
+    """Return a mutable deep copy of the default 3-role platform matrix."""
+    return {plat: dict(mapping) for plat, mapping in DEFAULT_ROLE_MATRIX.items()}
+
+
+def normalize_role_matrix(raw_roles: dict[str, Any] | None) -> dict[str, dict[str, str]]:
+    """Merge partial/custom role definitions onto DEFAULT_ROLE_MATRIX."""
+    merged = get_default_role_matrix()
+    if not isinstance(raw_roles, dict):
+        return merged
+    for platform, mapping in raw_roles.items():
+        if not isinstance(mapping, dict):
+            continue
+        plat_key = str(platform).strip().lower()
+        base = merged.setdefault(plat_key, {"orchestrator": "", "expert": "", "worker": ""})
+        for role_key in ("orchestrator", "expert", "worker"):
+            val = mapping.get(role_key)
+            if isinstance(val, str) and val.strip():
+                base[role_key] = val.strip()
+    return merged
+
+
+def get_session_token_threshold(tier: str) -> int:
+    """Return marathon session token ceiling for the given project tier."""
+    return SESSION_TOKEN_THRESHOLDS.get(tier, SESSION_TOKEN_THRESHOLDS["medium"])  # type: ignore[arg-type]
 
 
 def get_hub_home() -> Path:
@@ -258,6 +317,41 @@ def set_project_tier(root: str | Path, tier: TierName) -> ProjectConfig:
         is_game_project=current.is_game_project,
         created_at=current.created_at or datetime.now(timezone.utc).isoformat(),
         last_activity_ts=current.last_activity_ts,
+        roles=current.resolved_roles(),
+    )
+    hub_dir = root_path / PROJECT_HUB_DIR
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = hub_dir / MANIFEST_FILENAME
+    manifest_path.write_text(
+        json.dumps(updated.to_manifest_dict(), indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return updated
+
+
+def get_project_roles(root: str | Path | None = None) -> dict[str, dict[str, str]]:
+    """Return normalized platform->role->model matrix for a project."""
+    return load_project_config(root).resolved_roles()
+
+
+def set_project_roles(
+    root: str | Path,
+    roles: dict[str, dict[str, str]],
+) -> ProjectConfig:
+    """Persist updated platform 3-role matrix into .agent-hub/manifest.json."""
+    root_path = Path(root).expanduser().resolve()
+    current = load_project_config(root_path)
+    merged_roles = normalize_role_matrix(roles)
+    updated = ProjectConfig(
+        root=root_path,
+        tier=current.tier,
+        limits=current.limits,
+        source_file_count=current.source_file_count,
+        is_game_project=current.is_game_project,
+        created_at=current.created_at or datetime.now(timezone.utc).isoformat(),
+        last_activity_ts=current.last_activity_ts,
+        roles=merged_roles,
     )
     hub_dir = root_path / PROJECT_HUB_DIR
     hub_dir.mkdir(parents=True, exist_ok=True)
@@ -362,6 +456,7 @@ def load_project_config(root: str | Path | None = None) -> ProjectConfig:
                 is_game_project=bool(data.get("is_game_project", False)),
                 created_at=data.get("created_at"),
                 last_activity_ts=data.get("last_activity_ts"),
+                roles=normalize_role_matrix(data.get("roles")),
             )
         except (OSError, ValueError, TypeError):
             pass
