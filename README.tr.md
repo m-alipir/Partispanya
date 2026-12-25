@@ -132,6 +132,8 @@ hub worktree merge t1-api --delete   # temizse --no-ff ile birleştirir (çakı�
 hub worktree clean t1-api            # worktree ve geçici dalı siler
 ```
 
+> **Evrensel orkestrasyon skill'i:** Repoda platform-bağımsız [`skills/multi-agent-orchestration/SKILL.md`](skills/multi-agent-orchestration/SKILL.md) dosyası yerleşiktir; Antigravity, Claude Code, Codex veya OpenCode içine doğrudan yüklenebilir. Tek Worker varsayılanı, fan-out freni, durumsuz brief ve worktree izolasyonunu zorunlu tutarak gereksiz paralel ajan israfını önler.
+
 ---
 
 ## Yerel Kontrol Paneli (`hub ui`)

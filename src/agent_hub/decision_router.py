@@ -1163,7 +1163,8 @@ def _build_decision_policy(
             "retry_count>=2 -> expert (read-only); retry_count>=5 -> expert surgical edit.",
             "active_task_inherited -> resume active STATE.md task without re-reading unchanged files.",
             "blast_radius.affected_modules>=3 -> higher-risk change; verify dependencies before editing.",
-            "Single Worker: skip worktree. 2+ parallel editing Workers: isolate each via `hub worktree create <task-id>`, then Orchestrator verifies and runs `hub worktree merge`.",
+            "Default 1 Worker: never split small docs/config/README/git tasks or <3 independent modules across parallel Workers.",
+            "Parallel Workers (2-4) only for independent heavy modules (code+tests) with disjoint files, isolated via `hub worktree create <task-id>` and merged with `hub worktree merge`.",
             "Main LLM decides final role/difficulty using signals above (zero required local model).",
         ],
     }

@@ -1495,3 +1495,31 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
         parsed = json.loads(node_proc.stdout)
         assert parsed["orchestrators"] == ["gpt-6.3-astra", "gpt-6.2-sol"]
         assert parsed["workers"] == ["gpt-6-luna", "qwen3.8-flash"]
+
+
+def test_universal_multi_agent_skill_and_fanout_guardrail(tmp_path: Path) -> None:
+    """Ensure universal orchestration skill is portable and decision_policy includes fan-out guardrail."""
+    from agent_hub.decision_router import classify_task
+
+    skill_path = REPO_ROOT / "skills" / "multi-agent-orchestration" / "SKILL.md"
+    assert skill_path.is_file(), f"Missing skill file: {skill_path}"
+    content = skill_path.read_text(encoding="utf-8")
+    lines = content.splitlines()
+    assert len(lines) <= 65, f"Skill file too long: {len(lines)} lines"
+
+    # Valid YAML frontmatter check
+    assert lines[0].strip() == "---"
+    end_idx = lines.index("---", 1)
+    frontmatter = "\n".join(lines[1:end_idx])
+    assert "name: multi-agent-orchestration" in frontmatter
+    assert "description:" in frontmatter
+
+    # No personal or local-only terms
+    for forbidden in ("Mali", "qwen_acp", "PlanB", "C:\\Users"):
+        assert forbidden.lower() not in content.lower(), f"Forbidden term {forbidden!r} found in SKILL.md"
+
+    # decision_policy fan-out / single-worker rules
+    routed = classify_task("update README and config", platform="codex", project_root=tmp_path)
+    rules = routed["decision_policy"]["rules"]
+    assert any("1 worker" in r.lower() and "parallel" in r.lower() for r in rules), rules
+    assert any("hub worktree create" in r for r in rules), rules

@@ -132,6 +132,8 @@ hub worktree merge t1-api --delete   # clean --no-ff merge (aborts safely on con
 hub worktree clean t1-api            # remove worktree and branch
 ```
 
+> **Universal orchestration skill:** The repo ships a platform-agnostic [`skills/multi-agent-orchestration/SKILL.md`](skills/multi-agent-orchestration/SKILL.md) you can load directly into Antigravity, Claude Code, Codex, or OpenCode. It enforces the single-worker default, fan-out guardrail, stateless briefs, and reactive worktree isolation to prevent unnecessary parallel agent waste.
+
 ---
 
 ## Local Dashboard (`hub ui`)
