@@ -7,35 +7,33 @@
     "Varsayılan routing_mode signal_native (<1 ms, sıfır ONNX/fastembed yüklemesi); eski semantic router yalnızca semantic_optional modda opsiyoneldir."
   ],
   "active_task": {
-    "id": "T5",
-    "title": "Signal-native routing, T3c live hub ui verification, and GitHub-ready README Quickstart",
+    "id": "T7",
+    "title": "Git worktree isolation (hub worktree) and public push privacy cleanup",
     "target_files": [
-      "src/agent_hub/decision_router.py",
+      ".gitignore",
+      "BLUEPRINT.md",
+      "HANDOFF.md",
+      "src/agent_hub/skill_loader.py",
+      "src/agent_hub/worktree_manager.py",
       "src/agent_hub/cli.py",
-      "src/agent_hub/server.py",
-      "src/agent_hub/ui_server.py",
-      "pyproject.toml",
-      "README.md",
+      "src/agent_hub/decision_router.py",
       "tests/test_e2e.py"
     ],
     "acceptance_criteria": [
-      "Default routing_mode is signal_native with zero ONNX/fastembed import or download",
-      "Deterministic signals emitted: retry_count>=2 expert escalation, read_only_constraint, active_task_inherited, graphify blast_radius",
-      "Compact decision_policy 3-role rule card included in routing JSON",
-      "fastembed moved to optional [semantic] extra in pyproject.toml",
-      "README.md Quickstart and hub init tip recommend strong Orchestrator for initial planning",
-      "Live hub ui endpoints verified (11/11 HTTP 200) and recorded in .omo/evidence/t5_ui_verification.json",
-      "tests/test_e2e.py passes 13/13"
+      ".omo/ and .worktrees/ added to .gitignore and .omo/ untracked from git index",
+      "Zero personal C:\\Users\\Mali paths remaining in tracked code/docs",
+      "hub worktree create|list|merge|clean implemented and wired into decision_policy",
+      "tests/test_e2e.py passes 14/14 including real worktree lifecycle test"
     ],
     "retry_count": 0,
     "status": "completed"
   },
   "next_queue": [],
   "auto_checkpoint": {
-    "ts": "2026-12-25T16:18:38.054136+00:00",
+    "ts": "2026-12-25T16:46:15.290643+00:00",
     "git_branch": "main",
-    "git_status_short": "M .agent-hub/STATE.md\n M .agent-hub/state.json\n M HANDOFF.md\n?? .omo/evidence/t4a_baseline_v2.json\n?? .omo/evidence/t4b_benchmark.json\n?? .omo/evidence/t4c_gguf_benchmark.json",
-    "git_diff_stat": ".agent-hub/STATE.md   | 40 +++++++++++++++++-----------------------\n .agent-hub/state.json | 14 +++++++-------\n HANDOFF.md            | 11 ++++++++---\n 3 files changed, 32 insertions(+), 33 deletions(-)",
+    "git_status_short": "M .agent-hub/STATE.md\n M .agent-hub/state.json\n M .gitignore\n M BLUEPRINT.md\n M HANDOFF.md\n M src/agent_hub/decision_router.py\n M src/agent_hub/skill_loader.py\n?? src/agent_hub/worktree_manager.py",
+    "git_diff_stat": ".agent-hub/STATE.md              | 23 ++++++++++++++---------\n .agent-hub/state.json            | 10 ++++++----\n .gitignore                       |  2 ++\n BLUEPRINT.md                     | 12 ++++++------\n HANDOFF.md                       |  8 ++++----\n src/agent_hub/decision_router.py |  1 +\n src/agent_hub/skill_loader.py    |  2 +-\n 7 files changed, 34 insertions(+), 24 deletions(-)",
     "is_dirty": true,
     "last_test_status": "UNKNOWN",
     "last_test_summary": "",

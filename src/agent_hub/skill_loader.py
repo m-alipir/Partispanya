@@ -14,7 +14,7 @@ from agent_hub.config import normalize_path
 
 SKILLS_DIRS_ENV = "AGENT_HUB_SKILLS_DIRS"
 DEFAULT_SKILL_ROOTS: tuple[Path, ...] = (
-    Path(r"C:\Users\Mali\Documents\agent-skills\skills"),
+    Path("~/Documents/agent-skills/skills"),
     Path("~/.agents/skills"),
     Path("~/.gemini/config/skills"),
 )

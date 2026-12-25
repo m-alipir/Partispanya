@@ -1157,6 +1157,7 @@ def _build_decision_policy(
             "retry_count>=2 -> expert (read-only); retry_count>=5 -> expert surgical edit.",
             "active_task_inherited -> resume active STATE.md task without re-reading unchanged files.",
             "blast_radius.affected_modules>=3 -> higher-risk change; verify dependencies before editing.",
+            "Single Worker: skip worktree. 2+ parallel editing Workers: isolate each via `hub worktree create <task-id>`, then Orchestrator verifies and runs `hub worktree merge`.",
             "Main LLM decides final role/difficulty using signals above (zero required local model).",
         ],
     }

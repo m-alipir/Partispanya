@@ -1263,3 +1263,74 @@ def test_e2e_13_signal_native_router_zero_onnx_and_signals(tmp_path: Path) -> No
             os.environ.pop("AGENT_HUB_HOME", None)
         else:
             os.environ["AGENT_HUB_HOME"] = old_home
+
+
+def test_e2e_14_worktree_lifecycle(tmp_path: Path) -> None:
+    """T7: Real `hub worktree` create -> edit/commit -> list -> merge --delete lifecycle."""
+    repo = tmp_path / "wt_repo"
+    repo.mkdir()
+
+    def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "README.md").write_text("# demo\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+
+    def _hub(*args: str) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, "-m", "agent_hub.cli", "worktree", *args, "--root", str(repo), "--json"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, f"hub worktree {args} failed: {proc.stderr or proc.stdout}"
+        return json.loads(proc.stdout)
+
+    # 1) Create isolated worktree
+    created = _hub("create", "t7-demo")
+    assert created["ok"] is True
+    assert created["branch"] == "wt/t7-demo"
+    wt_path = Path(created["path"])
+    assert wt_path.is_dir()
+
+    # 2) Isolated edit -> shows dirty in list -> commit -> clean in list
+    (wt_path / "feature.txt").write_text("parallel worker output\n", encoding="utf-8")
+    listed_dirty = _hub("list")
+    wt_entry = next(w for w in listed_dirty["worktrees"] if w["task_id"] == "t7-demo")
+    assert wt_entry["dirty"] is True
+
+    _git(wt_path, "add", "feature.txt")
+    _git(wt_path, "commit", "-m", "feat: add feature.txt")
+
+    listed_clean = _hub("list")
+    wt_entry_clean = next(w for w in listed_clean["worktrees"] if w["task_id"] == "t7-demo")
+    assert wt_entry_clean["dirty"] is False
+
+    # 3) Merge --delete back into main
+    merged = _hub("merge", "t7-demo", "--delete")
+    assert merged["ok"] is True
+    assert merged["merged"] is True
+    assert merged["deleted"] is True
+    assert (repo / "feature.txt").read_text(encoding="utf-8") == "parallel worker output\n"
+    assert not wt_path.exists()
+
+    # 4) Verify policy rule exists in decision_router
+    from agent_hub.decision_router import classify_task
+
+    res = classify_task("paralel worker çalıştır", project_root=repo)
+    assert any("hub worktree create" in r for r in res["decision_policy"]["rules"])

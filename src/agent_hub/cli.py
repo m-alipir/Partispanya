@@ -35,6 +35,12 @@ from agent_hub.sync_manager import (
 )
 from agent_hub.telemetry import log_routing_outcome, summarize_telemetry
 from agent_hub.trainer import export_unlabeled_prompts, train_decision_model
+from agent_hub.worktree_manager import (
+    clean_worktree,
+    create_worktree,
+    list_worktrees,
+    merge_worktree,
+)
 
 
 def _repo_adapters_dir() -> Path:
@@ -340,6 +346,62 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_worktree(args: argparse.Namespace) -> int:
+    action = args.wt_action
+    try:
+        if action == "create":
+            res = create_worktree(args.task_id, root=args.root, base_branch=args.base)
+        elif action == "list":
+            res = list_worktrees(root=args.root)
+        elif action == "merge":
+            res = merge_worktree(
+                args.task_id,
+                root=args.root,
+                delete=bool(args.delete),
+                target_branch=args.target,
+            )
+        elif action == "clean":
+            res = clean_worktree(args.task_id, root=args.root, force=bool(args.force))
+        else:
+            print(f"Unknown worktree action: {action}", file=sys.stderr)
+            return 2
+    except Exception as exc:
+        err = {"ok": False, "error": str(exc)}
+        if args.json:
+            print(json.dumps(err, indent=2, ensure_ascii=False))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok", True) else 1
+
+    if action == "create":
+        print(f"Created worktree: {res['path']} (branch={res['branch']}, base={res['base']})")
+    elif action == "list":
+        print(f"Worktrees ({res['count']}) in {res['repo_root']}:")
+        for wt in res["worktrees"]:
+            dirty_txt = f"dirty({wt['changes_count']})" if wt.get("dirty") else "clean"
+            print(f"  - {wt.get('branch', '?'):<24} [{dirty_txt}] {wt.get('path', '')}")
+    elif action == "merge":
+        if res.get("ok"):
+            print(
+                f"Merged {res['branch']} -> {res['target_branch']} "
+                f"(commit={res.get('merge_commit', '')}, deleted={res.get('deleted', False)})"
+            )
+        else:
+            print(f"Merge failed ({res.get('error')}): {res.get('details', '')}", file=sys.stderr)
+    elif action == "clean":
+        print(
+            f"Clean {res['task_id']}: removed_worktree={res['removed_worktree']}, "
+            f"deleted_branch={res['deleted_branch']}"
+        )
+        for msg in res.get("errors") or []:
+            print(f"  Warning: {msg}", file=sys.stderr)
+    return 0 if res.get("ok", True) else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hub",
@@ -442,6 +504,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     p_ui.add_argument("--open", action="store_true", help="Open browser automatically.")
     p_ui.set_defaults(func=_cmd_ui)
+
+    p_wt = sub.add_parser("worktree", help="Manage isolated git worktrees for parallel Workers.")
+    wt_sub = p_wt.add_subparsers(dest="wt_action", required=True)
+
+    p_wt_create = wt_sub.add_parser("create", help="Create .worktrees/<task-id> on branch wt/<task-id>.")
+    p_wt_create.add_argument("task_id", help="Short task identifier (e.g. t7-api).")
+    p_wt_create.add_argument("--base", default=None, help="Base branch or commit (default: current branch).")
+    p_wt_create.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    p_wt_create.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_wt_create.set_defaults(func=_cmd_worktree)
+
+    p_wt_list = wt_sub.add_parser("list", help="List active worktrees, branches, and dirty status.")
+    p_wt_list.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    p_wt_list.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_wt_list.set_defaults(func=_cmd_worktree)
+
+    p_wt_merge = wt_sub.add_parser("merge", help="Merge wt/<task-id> into target branch with --no-ff.")
+    p_wt_merge.add_argument("task_id", help="Task identifier to merge.")
+    p_wt_merge.add_argument("--delete", action="store_true", help="Remove worktree and branch after clean merge.")
+    p_wt_merge.add_argument("--target", default=None, help="Target branch (default: current branch).")
+    p_wt_merge.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    p_wt_merge.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_wt_merge.set_defaults(func=_cmd_worktree)
+
+    p_wt_clean = wt_sub.add_parser("clean", help="Safely remove .worktrees/<task-id> and branch wt/<task-id>.")
+    p_wt_clean.add_argument("task_id", help="Task identifier to clean.")
+    p_wt_clean.add_argument("--force", action="store_true", help="Force removal even if dirty or unmerged.")
+    p_wt_clean.add_argument("--root", default=".", help="Repository root (default: current directory).")
+    p_wt_clean.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_wt_clean.set_defaults(func=_cmd_worktree)
 
     return parser
 

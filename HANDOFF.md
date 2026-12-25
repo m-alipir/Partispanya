@@ -42,7 +42,7 @@
 
 ## 3. Şu Anki Canlı Kurulum ve Sistem Durumu (Nerede Ne Var?)
 
-- **Repo & Son Commit:** `C:\Users\Mali\Documents\Agy Projects\Partispanya` (push yapılmadı; `tests/test_e2e.py` **13/13 PASS**).
+- **Repo & Son Commit:** `<repo-root>/Partispanya` (push yapılmadı; `tests/test_e2e.py` **13/13 PASS**).
 - **Varsayılan Router (`signal_native`):**
   - Sıfır zorunlu lokal model indirme (`fastembed` `pyproject.toml` içinde opsiyonel `[semantic]` extra'ya alındı).
   - Deterministik sinyaller: `retry_count >= 2` -> `expert` (`>= 5` dar cerrah), salt-okunur / negatif kısıt -> `operational/light`, `STATE.md` / `state.json` aktif görev mirası (`active_task_inherited`), `graphify-out/graph.json` etki yarıçapı (`blast_radius`).
@@ -51,9 +51,9 @@
   - Loglar: `logs\hooks.jsonl` (canlı Codex + Antigravity hook kayıtları aktif akıyor) ve `logs\telemetry.jsonl`.
   - Tam Yedek: `backups\20261225T162624Z-099afe` (önceki: `20261223T185627Z-5d75b1`).
 - **Canlı Bağlı İstemciler:**
-  - **Codex:** `C:\Users\Mali\.codex\config.toml` (`model = "gpt-6-luna"`, kodlama dışı şişkin `pdf/spreadsheets/presentations/documents` pluginleri kapalı, `mcp_servers.agent_hub` bağlı) + `C:\Users\Mali\.codex\hooks.json` (`PreToolUse`, `SessionStart`, `Stop` aktif).
-  - **Antigravity:** `C:\Users\Mali\.gemini\config\mcp_config.json` (`agent-hub` bağlı) + `C:\Users\Mali\.gemini\config\hooks\token_guard.py` (`orchestrator-lock` aktif; sistem korumalı olduğu için değişiklikte kullanıcı terminalden `Copy-Item` ile kopyalar).
-  - **OpenCode / Qwen:** `C:\Users\Mali\.config\opencode\opencode.json` (`agent-hub` bağlı).
+  - **Codex:** `~/.codex/config.toml` (`model = "gpt-6-luna"`, kodlama dışı şişkin `pdf/spreadsheets/presentations/documents` pluginleri kapalı, `mcp_servers.agent_hub` bağlı) + `~/.codex/hooks.json` (`PreToolUse`, `SessionStart`, `Stop` aktif).
+  - **Antigravity:** `~/.gemini/config/mcp_config.json` (`agent-hub` bağlı) + `~/.gemini/config/hooks/token_guard.py` (`orchestrator-lock` aktif; sistem korumalı olduğu için değişiklikte kullanıcı terminalden `Copy-Item` ile kopyalar).
+  - **OpenCode / Qwen:** `~/.config/opencode/opencode.json` (`agent-hub` bağlı).
   - **Görsel Panel:** `Partispanya` kökünde `.venv\Scripts\hub.exe ui` komutuyla açılır (Tasarruf analizörü, Proje vites & 3-Rol editörü, `STATE.md` kuyruk editörü, Sohbet & Kota Röntgeni).
 
 ---
