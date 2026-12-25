@@ -51,7 +51,7 @@ Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let y
 ```text
 Install Partispanya (agent-hub) in this repo:
 1. Run `pip install -e .`.
-2. Run `hub init` to create `.agent-hub/` and detect the project tier.
+2. Run `hub init` to create `.agent-hub/` and detect the project tier (ask the user whether to keep the default model roles for their platform or customize them — single model or comma-separated list).
 3. Run `hub sync --apply --profile optimized` to back up and wire MCP/hook configs cleanly (never overwrite protected global files without asking).
 4. Verify with `pytest tests/test_e2e.py -q` and `hub route "check git status only, do not edit" --json`.
 ```
@@ -105,6 +105,9 @@ Configured per project and platform in `.agent-hub/manifest.json` (editable in `
 | **`Worker`** | Direct coding, tests, and operational commands | Fast & low-cost execution on scoped tasks |
 | **`Expert`** | Unblocking stuck tasks | `retry >= 2`: **read-only diagnosis** · `retry >= 5`: **single-point surgical edit** |
 
+> Run `hub init --configure` or open `hub ui` to customize roles per platform (`codex` / `antigravity` / `qwen` / `claude`).  
+> Each role accepts either a single model string (`"gpt-6-luna"`) or a multi-model list (`["model-a", "model-b"]`).
+
 ### Deterministic `signal_native` Routing
 
 Instead of downloading a heavy local embedding model, `hub route` emits real engineering signals + a compact `decision_policy` card for the LLM you already have open:
@@ -136,7 +139,7 @@ hub worktree clean t1-api            # remove worktree and branch
 Run `hub ui` to open the lightweight local Starlette panel (no background daemon after exit):
 
 - Token savings & hook telemetry analytics
-- Project tier & 3-role matrix editor (`codex` / `antigravity` / `qwen`)
+- Project tier & 3-role matrix editor (`codex` / `antigravity` / `qwen` / `claude`)
 - `.agent-hub/STATE.md` task queue & handoff seal
 - Session & Quota X-Ray (flags marathon sessions exceeding tier thresholds)
 - Live `signal_native` router simulator & adapter sync status

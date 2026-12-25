@@ -614,6 +614,12 @@
                   <td><input id="role-qwen-expert" type="text" /></td>
                   <td><input id="role-qwen-worker" type="text" /></td>
                 </tr>
+                <tr>
+                  <td class="mono" style="font-weight:600;">claude</td>
+                  <td><input id="role-claude-orchestrator" type="text" /></td>
+                  <td><input id="role-claude-expert" type="text" /></td>
+                  <td><input id="role-claude-worker" type="text" /></td>
+                </tr>
               </tbody>
             </table>
           </div>
@@ -904,7 +910,7 @@
   let autoTimer = null;
   let cachedProjects = [];
   let selectedProjectRoot = "";
-  const ROLE_PLATFORMS = ["codex", "antigravity", "qwen"];
+  const ROLE_PLATFORMS = ["codex", "antigravity", "qwen", "claude"];
   const ROLE_KEYS = ["orchestrator", "expert", "worker"];
 
   const $ = (id) => document.getElementById(id);
@@ -1077,7 +1083,9 @@
       const pRoles = (roles && roles[plat]) || {};
       ROLE_KEYS.forEach((rk) => {
         const el = $(`role-${plat}-${rk}`);
-        if (el) el.value = pRoles[rk] || "";
+        if (!el) return;
+        const val = pRoles[rk];
+        el.value = Array.isArray(val) ? val.join(", ") : (val || "");
       });
     });
   }
@@ -1088,7 +1096,9 @@
       roles[plat] = {};
       ROLE_KEYS.forEach((rk) => {
         const el = $(`role-${plat}-${rk}`);
-        roles[plat][rk] = el ? el.value.trim() : "";
+        const raw = el ? el.value.trim() : "";
+        const parts = raw.split(",").map((s) => s.trim()).filter(Boolean);
+        roles[plat][rk] = parts.length > 1 ? parts : (parts[0] || "");
       });
     });
     return roles;

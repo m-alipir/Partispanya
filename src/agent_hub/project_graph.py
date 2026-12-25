@@ -167,12 +167,10 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
         try:
             existing = json.loads(manifest_file.read_text(encoding="utf-8"))
             if isinstance(existing, dict):
-                if existing.get("created_at"):
-                    manifest_data["created_at"] = existing["created_at"]
-                if existing.get("last_activity_ts") is not None:
-                    manifest_data["last_activity_ts"] = existing["last_activity_ts"]
-                if existing.get("roles"):
-                    manifest_data["roles"] = normalize_role_matrix(existing["roles"])
+                merged = dict(manifest_data)
+                merged.update(existing)
+                merged["roles"] = normalize_role_matrix(existing.get("roles"))
+                manifest_data = merged
         except (OSError, ValueError):
             pass
     else:

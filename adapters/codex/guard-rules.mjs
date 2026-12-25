@@ -221,12 +221,17 @@ function isLargeFile(target, cwd) {
 
 function normalizeModelList(value, fallback) {
   if (typeof value === "string" && value.trim()) {
-    return [value.trim().toLowerCase()];
+    const parts = value
+      .split(",")
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.length > 0) return parts;
   }
   if (Array.isArray(value)) {
     const cleaned = value
-      .filter((item) => typeof item === "string" && item.trim())
-      .map((item) => item.trim().toLowerCase());
+      .flatMap((item) => (typeof item === "string" ? item.split(",") : []))
+      .map((item) => item.trim().toLowerCase())
+      .filter(Boolean);
     if (cleaned.length > 0) return cleaned;
   }
   return fallback.map((item) => item.toLowerCase());

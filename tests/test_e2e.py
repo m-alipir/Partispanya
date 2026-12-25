@@ -1334,3 +1334,164 @@ def test_e2e_14_worktree_lifecycle(tmp_path: Path) -> None:
 
     res = classify_task("paralel worker çalıştır", project_root=repo)
     assert any("hub worktree create" in r for r in res["decision_policy"]["rules"])
+
+
+def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: Any) -> None:
+    """Verify updated 4-platform presets, multi-model normalization, non-TTY safety, and wizard."""
+    from agent_hub.cli import main as hub_main
+    from agent_hub.config import (
+        DEFAULT_ROLE_MATRIX,
+        format_role_value,
+        normalize_role_matrix,
+        normalize_role_value,
+        update_platform_roles,
+    )
+    from agent_hub.decision_router import classify_task
+    from agent_hub.state_manager import evaluate_expert_escalation
+
+    # 1) Exact 4-platform default matrix, no legacy qwen-coder leftover
+    assert set(DEFAULT_ROLE_MATRIX.keys()) == {"codex", "antigravity", "qwen", "claude"}
+    assert DEFAULT_ROLE_MATRIX["codex"] == {
+        "orchestrator": "gpt-6.3-astra",
+        "expert": "gpt-6.2-sol",
+        "worker": "gpt-6-luna",
+    }
+    assert DEFAULT_ROLE_MATRIX["antigravity"] == {
+        "orchestrator": "neon",
+        "expert": "carbon",
+        "worker": "helium",
+    }
+    assert DEFAULT_ROLE_MATRIX["qwen"] == {
+        "orchestrator": "qwen4-max",
+        "expert": "deepseek-v4-pro",
+        "worker": "qwen3.8-flash",
+    }
+    assert DEFAULT_ROLE_MATRIX["claude"] == {
+        "orchestrator": "opus-5.6",
+        "expert": "opus-5.6",
+        "worker": "sonnet-5.6",
+    }
+    assert "qwen-coder" not in json.dumps(DEFAULT_ROLE_MATRIX)
+
+    # 2) Multi-model normalizer & formatter
+    assert normalize_role_value("gpt-6-luna") == "gpt-6-luna"
+    assert normalize_role_value("gpt-6-luna, qwen3.8-flash, gpt-6-luna") == [
+        "gpt-6-luna",
+        "qwen3.8-flash",
+    ]
+    assert normalize_role_value(["sonnet-5.6"]) == "sonnet-5.6"
+    assert normalize_role_value(["a", "b, c"]) == ["a", "b", "c"]
+    assert format_role_value(["gpt-6-luna", "qwen3.8-flash"]) == "gpt-6-luna, qwen3.8-flash"
+
+    # 3) Non-TTY subprocess with --yes and CLI role flags never hangs
+    hub_home = tmp_path / "hub_home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
+    proj = tmp_path / "wizard_proj"
+    proj.mkdir()
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["AGENT_HUB_HOME"] = str(hub_home)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agent_hub.cli",
+            "init",
+            "--root",
+            str(proj),
+            "--yes",
+            "--platform",
+            "qwen",
+            "--worker",
+            "qwen3.8-flash, gpt-6-luna",
+            "--json",
+        ],
+        env=env,
+        input="",
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, f"hub init --yes failed: {proc.stderr or proc.stdout}"
+    init_out = json.loads(proc.stdout)
+    assert init_out["configured_platform"] == "qwen"
+    assert init_out["configured_roles"]["worker"] == ["qwen3.8-flash", "gpt-6-luna"]
+
+    manifest_path = proj / ".agent-hub" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert manifest["roles"]["qwen"]["worker"] == ["qwen3.8-flash", "gpt-6-luna"]
+    assert manifest["roles"]["claude"]["orchestrator"] == "opus-5.6"
+
+    # 4) Existing manifest preservation: updating one platform keeps custom fields & other blocks
+    manifest["custom_flag"] = "keep-me"
+    manifest["roles"]["codex"]["worker"] = "custom-codex-worker"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    update_platform_roles(proj, "claude", {"worker": ["sonnet-5.6", "haiku-4.5"]})
+    after = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert after["custom_flag"] == "keep-me"
+    assert after["roles"]["codex"]["worker"] == "custom-codex-worker"
+    assert after["roles"]["qwen"]["worker"] == ["qwen3.8-flash", "gpt-6-luna"]
+    assert after["roles"]["claude"]["worker"] == ["sonnet-5.6", "haiku-4.5"]
+
+    # 5) Interactive wizard: Default (Enter), Custom single, Custom comma-separated multi-model
+    class _FakeTTY:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sys, "stdin", _FakeTTY())
+
+    # 5a) Antigravity + Default (Enter)
+    inputs = iter(["2", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
+    assert hub_main(["init", "--root", str(proj), "--configure"]) == 0
+    m_def = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert m_def["roles"]["antigravity"] == DEFAULT_ROLE_MATRIX["antigravity"]
+    assert m_def["roles"]["codex"]["worker"] == "custom-codex-worker"
+
+    # 5b) Claude + Custom (single + multi-model + Enter default)
+    inputs_custom = iter(["4", "2", "opus-5.6-fast", "", "sonnet-5.6, gpt-6-luna"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs_custom))
+    assert hub_main(["init", "--root", str(proj), "--configure"]) == 0
+    m_cust = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert m_cust["roles"]["claude"] == {
+        "orchestrator": "opus-5.6-fast",
+        "expert": "opus-5.6",
+        "worker": ["sonnet-5.6", "gpt-6-luna"],
+    }
+    assert m_cust["custom_flag"] == "keep-me"
+    assert m_cust["roles"]["codex"]["worker"] == "custom-codex-worker"
+
+    # 6) Multi-model consumer compatibility: decision_router, state_manager, guard-rules.mjs
+    roles_mm = normalize_role_matrix(
+        {
+            "codex": {
+                "orchestrator": ["gpt-6.3-astra", "gpt-6.2-sol"],
+                "worker": "gpt-6-luna, qwen3.8-flash",
+            }
+        }
+    )
+    routed = classify_task("kısa kontrol yap, düzenleme", platform="codex", project_roles=roles_mm, project_root=proj)
+    assert "gpt-6.3-astra, gpt-6.2-sol" in routed["decision_policy"]["roles"]["orchestrator"]
+    assert "gpt-6-luna, qwen3.8-flash" in routed["decision_policy"]["roles"]["worker"]
+    assert routed["expert_escalation"]["recommended_model"] == ["gpt-6-luna", "qwen3.8-flash"]
+
+    esc = evaluate_expert_escalation(retry_count=0, roles=roles_mm, platform="codex")
+    assert esc["model"] == ["gpt-6-luna", "qwen3.8-flash"]
+
+    import shutil
+
+    node_bin = shutil.which("node")
+    if node_bin:
+        guard_url = (REPO_ROOT / "adapters" / "codex" / "guard-rules.mjs").as_uri()
+        js_check = (
+            f'import("{guard_url}").then(m => {{'
+            'const r = m.resolveCodexRoles({roles:{codex:{orchestrator:["gpt-6.3-astra","gpt-6.2-sol"],worker:"gpt-6-luna, qwen3.8-flash"}}});'
+            'console.log(JSON.stringify(r));'
+            '});'
+        )
+        node_proc = subprocess.run([node_bin, "--input-type=module", "-e", js_check], capture_output=True, text=True, check=True)
+        parsed = json.loads(node_proc.stdout)
+        assert parsed["orchestrators"] == ["gpt-6.3-astra", "gpt-6.2-sol"]
+        assert parsed["workers"] == ["gpt-6-luna", "qwen3.8-flash"]

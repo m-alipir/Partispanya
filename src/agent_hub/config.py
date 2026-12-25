@@ -17,21 +17,28 @@ STATE_JSON_FILENAME = "state.json"
 STATE_MD_FILENAME = "STATE.md"
 CACHE_TTL_SECONDS = 45 * 60  # 45 minutes
 
-DEFAULT_ROLE_MATRIX: dict[str, dict[str, str]] = {
+RoleValue = str | list[str]
+
+DEFAULT_ROLE_MATRIX: dict[str, dict[str, RoleValue]] = {
     "codex": {
         "orchestrator": "gpt-6.3-astra",
         "expert": "gpt-6.2-sol",
         "worker": "gpt-6-luna",
     },
     "antigravity": {
-        "orchestrator": "carbon/neon",
-        "expert": "helium",
-        "worker": "hydrogen/flash",
+        "orchestrator": "neon",
+        "expert": "carbon",
+        "worker": "helium",
     },
     "qwen": {
-        "orchestrator": "qwen-max/plus",
-        "expert": "qwen-coder",
+        "orchestrator": "qwen4-max",
+        "expert": "deepseek-v4-pro",
         "worker": "qwen3.8-flash",
+    },
+    "claude": {
+        "orchestrator": "opus-5.6",
+        "expert": "opus-5.6",
+        "worker": "sonnet-5.6",
     },
 }
 
@@ -211,9 +218,9 @@ class ProjectConfig:
     is_game_project: bool
     created_at: str | None = None
     last_activity_ts: float | None = None
-    roles: dict[str, dict[str, str]] | None = None
+    roles: dict[str, dict[str, RoleValue]] | None = None
 
-    def resolved_roles(self) -> dict[str, dict[str, str]]:
+    def resolved_roles(self) -> dict[str, dict[str, RoleValue]]:
         return normalize_role_matrix(self.roles)
 
     def to_manifest_dict(self) -> dict[str, Any]:
@@ -231,12 +238,43 @@ class ProjectConfig:
         }
 
 
-def get_default_role_matrix() -> dict[str, dict[str, str]]:
+def normalize_role_value(val: Any) -> RoleValue | None:
+    """Normalize a single role value into a string or deduplicated list[str].
+
+    Accepts a single string, a comma-separated string, or a list/tuple of strings.
+    Single-item results are stored as ``str``; multi-item results as ``list[str]``.
+    """
+    if isinstance(val, str):
+        parts = [p.strip() for p in val.split(",") if p.strip()]
+    elif isinstance(val, (list, tuple)):
+        parts = []
+        for item in val:
+            if isinstance(item, str):
+                parts.extend(p.strip() for p in item.split(",") if p.strip())
+    else:
+        return None
+    if not parts:
+        return None
+    deduped = list(dict.fromkeys(parts))
+    return deduped[0] if len(deduped) == 1 else deduped
+
+
+def format_role_value(val: Any) -> str:
+    """Render a role value (str or list[str]) as a compact comma-separated string."""
+    norm = normalize_role_value(val)
+    if norm is None:
+        return ""
+    if isinstance(norm, list):
+        return ", ".join(norm)
+    return norm
+
+
+def get_default_role_matrix() -> dict[str, dict[str, RoleValue]]:
     """Return a mutable deep copy of the default 3-role platform matrix."""
     return {plat: dict(mapping) for plat, mapping in DEFAULT_ROLE_MATRIX.items()}
 
 
-def normalize_role_matrix(raw_roles: dict[str, Any] | None) -> dict[str, dict[str, str]]:
+def normalize_role_matrix(raw_roles: dict[str, Any] | None) -> dict[str, dict[str, RoleValue]]:
     """Merge partial/custom role definitions onto DEFAULT_ROLE_MATRIX."""
     merged = get_default_role_matrix()
     if not isinstance(raw_roles, dict):
@@ -247,9 +285,9 @@ def normalize_role_matrix(raw_roles: dict[str, Any] | None) -> dict[str, dict[st
         plat_key = str(platform).strip().lower()
         base = merged.setdefault(plat_key, {"orchestrator": "", "expert": "", "worker": ""})
         for role_key in ("orchestrator", "expert", "worker"):
-            val = mapping.get(role_key)
-            if isinstance(val, str) and val.strip():
-                base[role_key] = val.strip()
+            norm = normalize_role_value(mapping.get(role_key))
+            if norm is not None:
+                base[role_key] = norm
     return merged
 
 
@@ -334,14 +372,14 @@ def set_project_tier(root: str | Path, tier: TierName) -> ProjectConfig:
     return updated
 
 
-def get_project_roles(root: str | Path | None = None) -> dict[str, dict[str, str]]:
-    """Return normalized platform->role->model matrix for a project."""
+def get_project_roles(root: str | Path | None = None) -> dict[str, dict[str, RoleValue]]:
+    """Return normalized platform->role->model(s) matrix for a project."""
     return load_project_config(root).resolved_roles()
 
 
 def set_project_roles(
     root: str | Path,
-    roles: dict[str, dict[str, str]],
+    roles: dict[str, dict[str, Any]],
 ) -> ProjectConfig:
     """Persist updated platform 3-role matrix into .agent-hub/manifest.json."""
     root_path = Path(root).expanduser().resolve()
@@ -366,6 +404,64 @@ def set_project_roles(
         newline="\n",
     )
     return updated
+
+
+def update_platform_roles(
+    root: str | Path,
+    platform: str,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, RoleValue]:
+    """Update only ``roles.<platform>`` in ``.agent-hub/manifest.json``.
+
+    Preserves all existing top-level manifest fields and all other platform blocks.
+    """
+    plat_key = str(platform).strip().lower()
+    if plat_key not in DEFAULT_ROLE_MATRIX:
+        raise ValueError(
+            f"Unsupported platform: {platform!r}. Expected one of {list(DEFAULT_ROLE_MATRIX)}."
+        )
+    root_path = Path(root).expanduser().resolve()
+    hub_dir = root_path / PROJECT_HUB_DIR
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = hub_dir / MANIFEST_FILENAME
+
+    manifest_data: dict[str, Any]
+    if manifest_path.is_file():
+        try:
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_data = parsed if isinstance(parsed, dict) else load_project_config(root_path).to_manifest_dict()
+        except (OSError, ValueError, TypeError):
+            manifest_data = load_project_config(root_path).to_manifest_dict()
+    else:
+        manifest_data = load_project_config(root_path).to_manifest_dict()
+
+    existing_roles = manifest_data.get("roles")
+    roles_dict: dict[str, Any] = dict(existing_roles) if isinstance(existing_roles, dict) else get_default_role_matrix()
+
+    existing_plat = roles_dict.get(plat_key)
+    plat_roles: dict[str, RoleValue] = dict(DEFAULT_ROLE_MATRIX[plat_key])
+    if isinstance(existing_plat, dict):
+        for role_key in ("orchestrator", "expert", "worker"):
+            norm = normalize_role_value(existing_plat.get(role_key))
+            if norm is not None:
+                plat_roles[role_key] = norm
+
+    if isinstance(overrides, dict):
+        for role_key in ("orchestrator", "expert", "worker"):
+            if role_key in overrides and overrides[role_key] is not None:
+                norm = normalize_role_value(overrides[role_key])
+                if norm is not None:
+                    plat_roles[role_key] = norm
+
+    roles_dict[plat_key] = plat_roles
+    manifest_data["roles"] = roles_dict
+
+    manifest_path.write_text(
+        json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    return plat_roles
 
 
 def normalize_path(path: str | Path) -> str:

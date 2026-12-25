@@ -51,7 +51,7 @@ Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına ya
 ```text
 Bu repoda Partispanya (agent-hub) kur:
 1. `pip install -e .` çalıştır.
-2. `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır.
+2. `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (kullanıcıya varsayılan model rollerini koruyup korumayacağını veya kendi platform/aboneliğine göre tek ya da virgülle birden fazla modelle özelleştirmek isteyip istemediğini sor).
 3. `hub sync --apply --profile optimized` ile MCP ve hook adaptörlerini yedekli olarak eşitle (korumalı global dosyalara sormadan yazma).
 4. `pytest tests/test_e2e.py -q` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
 ```
@@ -105,6 +105,9 @@ Her proje ve platform için `.agent-hub/manifest.json` içinde tanımlanır (`hu
 | **`Worker`** | Doğrudan kodlama, test ve operasyonel komutlar | Dar kapsamlı işlerde hızlı ve düşük maliyetli uygulama |
 | **`Expert`** | Tıkanan görevleri açma | `retry >= 2`: **salt-okunur teşhis** · `retry >= 5`: **tek noktalı cerrahi müdahale** |
 
+> Platform rollerini (`codex` / `antigravity` / `qwen` / `claude`) özelleştirmek için `hub init --configure` çalıştırın veya `hub ui` panelini kullanın.  
+> Her rol tek bir model (`"gpt-6-luna"`) veya birden fazla model listesi (`["model-a", "model-b"]`) kabul eder.
+
 ### Deterministik `signal_native` Yönlendirme
 
 Ağır bir lokal embedding modeli indirmek yerine `hub route`, zaten açık olan ana LLM'iniz için gerçek mühendislik sinyallerini ve kısa `decision_policy` kartını üretir:
@@ -136,7 +139,7 @@ hub worktree clean t1-api            # worktree ve geçici dalı siler
 `hub ui` komutu, kapattığınızda arka planda daemon bırakmayan hafif Starlette panelini açar:
 
 - Token tasarrufu ve hook telemetri özetleri
-- Proje vitesi ve 3-rol matrisi düzenleyici (`codex` / `antigravity` / `qwen`)
+- Proje vitesi ve 3-rol matrisi düzenleyici (`codex` / `antigravity` / `qwen` / `claude`)
 - `.agent-hub/STATE.md` görev kuyruğu ve devir mührü
 - Oturum ve Kota X-Ray (vites eşiğini aşan maraton sohbetleri işaretler)
 - Canlı `signal_native` yönlendirme simülatörü ve adaptör eşitleme durumu

@@ -10,7 +10,13 @@ import time
 from pathlib import Path
 from typing import Any
 
-from agent_hub.config import get_models_dir, get_project_roles, normalize_role_matrix
+from agent_hub.config import (
+    RoleValue,
+    format_role_value,
+    get_models_dir,
+    get_project_roles,
+    normalize_role_matrix,
+)
 
 ROUTER_CONFIG_FILENAME = "router_config.json"
 DECISION_MODEL_FILENAME = "decision_model.json"
@@ -869,7 +875,7 @@ def _evaluate_expert_escalation(
     retry_count: int,
     is_critical_review: bool,
     platform: str,
-    role_matrix: dict[str, dict[str, str]],
+    role_matrix: dict[str, dict[str, RoleValue]],
 ) -> dict[str, Any]:
     """Compute 2-stage Expert escalation policy from retry count and review flag."""
     effective_retries = max(0, int(retry_count or 0))
@@ -962,7 +968,7 @@ def _load_active_task_from_state(project_root: Path) -> dict[str, Any] | None:
     return result
 
 
-def _get_cached_project_roles(project_root: Path) -> dict[str, dict[str, str]]:
+def _get_cached_project_roles(project_root: Path) -> dict[str, dict[str, RoleValue]]:
     """Load project role matrix with mtime caching to keep signal_native <1ms."""
     manifest_path = project_root / ".agent-hub" / "manifest.json"
     try:
@@ -1128,7 +1134,7 @@ def _compute_graphify_blast_radius(
 def _build_decision_policy(
     routing_mode: str,
     platform: str,
-    role_matrix: dict[str, dict[str, str]],
+    role_matrix: dict[str, dict[str, RoleValue]],
     expert_escalation: dict[str, Any],
     signals: dict[str, Any],
 ) -> dict[str, Any]:
@@ -1148,9 +1154,9 @@ def _build_decision_policy(
         "mode": routing_mode,
         "active_action": active_action,
         "roles": {
-            "orchestrator": f"{plat_roles.get('orchestrator', '')} | plan/STATE.md only; delegate edits with fork_context=false",
-            "worker": f"{plat_roles.get('worker', '')} | direct edits & tests for operational/standard tasks",
-            "expert": f"{plat_roles.get('expert', '')} | retry>=2 read-only diagnosis; retry>=5 single-point surgical edit",
+            "orchestrator": f"{format_role_value(plat_roles.get('orchestrator', ''))} | plan/STATE.md only; delegate edits with fork_context=false",
+            "worker": f"{format_role_value(plat_roles.get('worker', ''))} | direct edits & tests for operational/standard tasks",
+            "expert": f"{format_role_value(plat_roles.get('expert', ''))} | retry>=2 read-only diagnosis; retry>=5 single-point surgical edit",
         },
         "rules": [
             "read_only_constraint -> operational/light; do not modify files.",

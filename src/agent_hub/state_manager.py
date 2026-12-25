@@ -10,6 +10,7 @@ from typing import Any
 
 from agent_hub.config import (
     DEFAULT_ROLE_MATRIX,
+    RoleValue,
     PROJECT_HUB_DIR,
     STATE_JSON_FILENAME,
     STATE_MD_FILENAME,
@@ -392,7 +393,7 @@ def update_state_fields(
 def evaluate_expert_escalation(
     retry_count: int,
     is_critical_review: bool = False,
-    roles: dict[str, dict[str, str]] | None = None,
+    roles: dict[str, dict[str, RoleValue]] | None = None,
     platform: str = "codex",
 ) -> dict[str, Any]:
     """Determine escalation stage and recommended role/model from retry count.

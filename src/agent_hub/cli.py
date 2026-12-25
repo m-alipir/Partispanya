@@ -11,13 +11,18 @@ from pathlib import Path
 from typing import Sequence
 
 from agent_hub.config import (
+    DEFAULT_ROLE_MATRIX,
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
+    RoleValue,
+    format_role_value,
     get_hooks_log_path,
     get_hub_home,
     get_raw_dir,
     get_telemetry_log_path,
     load_project_config,
+    normalize_role_value,
+    update_platform_roles,
 )
 from agent_hub.decision_router import classify_task
 from agent_hub.project_graph import init_project
@@ -52,8 +57,106 @@ def _repo_adapters_dir() -> Path:
     return Path.cwd() / "adapters"
 
 
+_PLATFORM_CHOICES: list[tuple[str, str]] = [
+    ("codex", "Codex"),
+    ("antigravity", "Antigravity"),
+    ("qwen", "Qwen Cloud"),
+    ("claude", "Claude Code"),
+]
+_PLATFORM_MAP: dict[str, str] = {
+    **{str(idx): key for idx, (key, _) in enumerate(_PLATFORM_CHOICES, start=1)},
+    **{key: key for key, _ in _PLATFORM_CHOICES},
+    **{label.lower(): key for key, label in _PLATFORM_CHOICES},
+}
+
+
+def _run_role_wizard(
+    default_platform: str | None = None,
+) -> tuple[str, dict[str, RoleValue]] | None:
+    """Interactive 2-step role wizard for `hub init` / `hub init --configure`."""
+    print("\nSelect platform:")
+    for idx, (_key, label) in enumerate(_PLATFORM_CHOICES, start=1):
+        print(f"  {idx}) {label}")
+
+    try:
+        raw_plat = input("Platform [1-4] (default 1): ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+    plat_key = _PLATFORM_MAP.get(raw_plat) if raw_plat else (default_platform or "codex")
+    if plat_key not in DEFAULT_ROLE_MATRIX:
+        plat_key = default_platform or "codex"
+
+    plat_label = dict(_PLATFORM_CHOICES).get(plat_key, plat_key)
+    defaults = DEFAULT_ROLE_MATRIX[plat_key]
+    print(f"\nDefault roles for {plat_label}:")
+    print(f"  Orchestrator : {format_role_value(defaults['orchestrator'])}")
+    print(f"  Expert       : {format_role_value(defaults['expert'])}")
+    print(f"  Worker       : {format_role_value(defaults['worker'])}")
+
+    try:
+        mode_raw = input("Default kalsın mı, yoksa Custom mı? [1: Default (Enter) / 2: Custom]: ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        return None
+
+    selected: dict[str, RoleValue] = dict(defaults)
+    if mode_raw in {"2", "custom", "c"}:
+        for role_key, label in (
+            ("orchestrator", "Orchestrator"),
+            ("expert", "Expert"),
+            ("worker", "Worker"),
+        ):
+            default_display = format_role_value(defaults[role_key])
+            try:
+                raw_val = input(f"{label} [{default_display}]: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            if raw_val:
+                norm = normalize_role_value(raw_val)
+                if norm is not None:
+                    selected[role_key] = norm
+
+    return plat_key, selected
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     result = init_project(root=args.root, archive_bloat=args.archive_bloat)
+
+    cli_platform = getattr(args, "platform", None)
+    cli_overrides: dict[str, RoleValue] = {}
+    for role_key in ("orchestrator", "expert", "worker"):
+        raw_val = getattr(args, role_key, None)
+        if raw_val is not None:
+            norm = normalize_role_value(raw_val)
+            if norm is not None:
+                cli_overrides[role_key] = norm
+
+    has_cli_role_flags = cli_platform is not None or bool(cli_overrides)
+    should_run_wizard = (
+        sys.stdin.isatty()
+        and not getattr(args, "yes", False)
+        and not getattr(args, "json", False)
+        and (getattr(args, "configure", False) or not has_cli_role_flags)
+    )
+
+    configured_platform: str | None = None
+    configured_roles: dict[str, RoleValue] | None = None
+
+    if has_cli_role_flags:
+        target_plat = (cli_platform or "codex").strip().lower()
+        configured_platform = target_plat
+        configured_roles = update_platform_roles(args.root, target_plat, cli_overrides)
+    elif should_run_wizard:
+        wizard_res = _run_role_wizard()
+        if wizard_res is not None:
+            target_plat, selected_roles = wizard_res
+            configured_platform = target_plat
+            configured_roles = update_platform_roles(args.root, target_plat, selected_roles)
+
+    if configured_platform is not None and configured_roles is not None:
+        result["configured_platform"] = configured_platform
+        result["configured_roles"] = configured_roles
+
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
@@ -72,6 +175,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
         f"  Limits: read={limits['read_max_lines']} lines | "
         f"exec={limits['exec_max_chars']} chars | search={limits['search_max_chars']} chars"
     )
+    if configured_platform is not None and configured_roles is not None:
+        print(
+            f"  Roles ({configured_platform}): "
+            f"orchestrator={format_role_value(configured_roles['orchestrator'])}, "
+            f"expert={format_role_value(configured_roles['expert'])}, "
+            f"worker={format_role_value(configured_roles['worker'])}"
+        )
     if result.get("created"):
         print(f"  Created: {', '.join(result['created'])}")
     if result.get("archived_bloat"):
@@ -416,6 +526,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Archive >200-line CLAUDE.md into .agent-hub/docs/legacy-instructions.md (never touches AGENTS.md).",
     )
+    p_init.add_argument(
+        "--configure",
+        action="store_true",
+        help="Launch the interactive 2-step platform role wizard (TTY only, skipped with --yes).",
+    )
+    p_init.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Non-interactive mode: skip prompts and use defaults or explicit CLI role flags.",
+    )
+    p_init.add_argument(
+        "--platform",
+        choices=["codex", "antigravity", "qwen", "claude"],
+        default=None,
+        help="Target platform block to update in .agent-hub/manifest.json.",
+    )
+    p_init.add_argument("--orchestrator", default=None, help="Orchestrator model(s), comma-separated for multi-model.")
+    p_init.add_argument("--expert", default=None, help="Expert model(s), comma-separated for multi-model.")
+    p_init.add_argument("--worker", default=None, help="Worker model(s), comma-separated for multi-model.")
     p_init.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_init.set_defaults(func=_cmd_init)
 
