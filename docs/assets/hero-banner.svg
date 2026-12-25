@@ -1,10 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360" role="img" aria-label="Partispanya (agent-hub) — Deterministic token and workflow guard for AI coding agents">
   <defs>
-    <filter id="textShadow" x="-10%" y="-20%" width="125%" height="160%">
-      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#18181B" flood-opacity="0.14"/>
-    </filter>
-    <filter id="softShadow" x="-10%" y="-20%" width="125%" height="160%">
-      <feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-color="#18181B" flood-opacity="0.10"/>
+    <filter id="textShadow" x="-15%" y="-25%" width="135%" height="175%">
+      <feDropShadow dx="-5" dy="3" stdDeviation="3" flood-color="#18181B" flood-opacity="0.18"/>
     </filter>
   </defs>
 
@@ -14,18 +11,18 @@
 
   <!-- Top accent bar -->
   <rect x="72" y="54" width="64" height="4" rx="2" fill="#EA580C"/>
-  <text x="150" y="61" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="2.2" fill="#EA580C" filter="url(#softShadow)">LOCAL MCP SERVER · HOOKS · WORKTREES</text>
+  <text x="150" y="61" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" letter-spacing="2.2" fill="#EA580C" filter="url(#textShadow)">LOCAL MCP SERVER · HOOKS · WORKTREES</text>
 
   <!-- Brand title -->
   <text x="72" y="148" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="58" font-weight="800" letter-spacing="-1.2" fill="#18181B" filter="url(#textShadow)">Partispanya</text>
   <text x="424" y="148" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="34" font-weight="700" fill="#EA580C" filter="url(#textShadow)">(agent-hub)</text>
 
   <!-- Subtitle -->
-  <text x="72" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="22" font-weight="500" fill="#3F3F46" filter="url(#softShadow)">Deterministic token &amp; workflow guard for AI coding agents.</text>
+  <text x="72" y="196" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="22" font-weight="500" fill="#3F3F46" filter="url(#textShadow)">Deterministic token &amp; workflow guard for AI coding agents.</text>
 
   <!-- Bottom metric strip -->
   <line x1="72" y1="252" x2="1128" y2="252" stroke="#E4DFD3" stroke-width="1.2"/>
-  <text x="72" y="294" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700" fill="#18181B" filter="url(#softShadow)">
+  <text x="72" y="294" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700" fill="#18181B" filter="url(#textShadow)">
     <tspan fill="#EA580C">99.1%</tspan> hub_read<tspan fill="#A1A1AA">  ·  </tspan><tspan fill="#EA580C">90.2%</tspan> hub_exec<tspan fill="#A1A1AA">  ·  </tspan><tspan fill="#EA580C">1.15 ms</tspan> router<tspan fill="#A1A1AA">  ·  </tspan><tspan fill="#EA580C">5</tspan> Fixed MCP Tools
   </text>
 </svg>
