@@ -47,6 +47,7 @@ INDEX_HTML_PATH = UI_ASSETS_DIR / "index.html"
 
 _DEFAULT_ROUTER_CONFIG: dict[str, Any] = {
     "enabled": True,
+    "routing_mode": "signal_native",
     "confidence_threshold": 0.65,
     "small_file_limit": 3,
     "large_file_limit": 15,
@@ -262,11 +263,23 @@ def _safe_save_router_config(payload: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "config": merged, "fallback": True}
 
 
-def _safe_classify_task(prompt: str, file_count: int) -> dict[str, Any]:
+def _safe_classify_task(
+    prompt: str,
+    file_count: int,
+    retry_count: int = 0,
+    platform: str = "codex",
+    project_root: str | None = None,
+) -> dict[str, Any]:
     try:
         from agent_hub.decision_router import classify_task  # type: ignore[import-not-found]
 
-        res = classify_task(prompt=prompt, file_count=file_count)
+        res = classify_task(
+            prompt=prompt,
+            file_count=file_count,
+            retry_count=retry_count,
+            platform=platform,
+            project_root=project_root,
+        )
         if isinstance(res, dict):
             return {"ok": True, **res}
         return {"ok": True, "decision": str(res)}
@@ -605,7 +618,21 @@ async def handle_router_simulate(request: Request) -> JSONResponse:
         file_count = max(0, int(body.get("file_count", 0) or 0))
     except (TypeError, ValueError):
         file_count = 0
-    return JSONResponse(_safe_classify_task(prompt, file_count))
+    try:
+        retry_count = max(0, int(body.get("retry_count", 0) or 0))
+    except (TypeError, ValueError):
+        retry_count = 0
+    platform = str(body.get("platform") or "codex").strip() or "codex"
+    project_root = str(body.get("project_root") or "").strip() or None
+    return JSONResponse(
+        _safe_classify_task(
+            prompt,
+            file_count,
+            retry_count=retry_count,
+            platform=platform,
+            project_root=project_root,
+        )
+    )
 
 
 async def handle_router_train(request: Request) -> JSONResponse:

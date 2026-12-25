@@ -4,61 +4,41 @@
     "Orchestrator lock kalır; yönlendirme mesajları lazycodex-worker-medium (gpt-6-luna), fork_turns=\"none\" ve fork_context: false içerir.",
     "Expert escalation iki kademelidir: retry>=2 salt-okunur teşhis, retry>=5 dar cerrahi düzeltme.",
     "AGENTS.md dosyaları ve global Antigravity token_guard.py kullanıcı talimatı olmadan değiştirilmez.",
-    "Canlı semantic router modeli Qwen/Qwen3-Embedding-0.6B-Q; gold holdout ayrı tutulur ve eğitimden çıkarılır."
+    "Varsayılan routing_mode signal_native (<1 ms, sıfır ONNX/fastembed yüklemesi); eski semantic router yalnızca semantic_optional modda opsiyoneldir."
   ],
   "active_task": {
-    "id": "T3b",
-    "title": "Gold corpus curation, independent evaluation, and live decision model selection",
+    "id": "T5",
+    "title": "Signal-native routing, T3c live hub ui verification, and GitHub-ready README Quickstart",
     "target_files": [
-      "adapters/codex/guard-rules.mjs",
-      ".agent-hub/state.json",
-      ".agent-hub/STATE.md",
-      "HANDOFF.md"
+      "src/agent_hub/decision_router.py",
+      "src/agent_hub/cli.py",
+      "src/agent_hub/server.py",
+      "src/agent_hub/ui_server.py",
+      "pyproject.toml",
+      "README.md",
+      "tests/test_e2e.py"
     ],
     "acceptance_criteria": [
-      "Training corpus 240 rows balanced at 80 per category; separate real holdout 30 rows at 10 per category; overlap 0",
-      "Qwen3-q 5-fold OOF 208/240 (86.67%); independent holdout 16/30 (53.33%)",
-      "Qwen3-q left in live decision_model.json; average CLI latency 1690.62 ms; standard holdout class 1/10",
-      "Optimized live sync applied to Codex, Antigravity, and OpenCode without writing protected token_guard.py",
-      "tests/test_e2e.py passes 12/12"
+      "Default routing_mode is signal_native with zero ONNX/fastembed import or download",
+      "Deterministic signals emitted: retry_count>=2 expert escalation, read_only_constraint, active_task_inherited, graphify blast_radius",
+      "Compact decision_policy 3-role rule card included in routing JSON",
+      "fastembed moved to optional [semantic] extra in pyproject.toml",
+      "README.md Quickstart and hub init tip recommend strong Orchestrator for initial planning",
+      "Live hub ui endpoints verified (11/11 HTTP 200) and recorded in .omo/evidence/t5_ui_verification.json",
+      "tests/test_e2e.py passes 13/13"
     ],
-    "retry_count": 1,
+    "retry_count": 0,
     "status": "completed"
   },
-  "next_queue": [
-    {
-      "id": "T3c",
-      "title": "hub UI real-session usage and visual acceptance",
-      "status": "queued"
-    }
-  ],
+  "next_queue": [],
   "auto_checkpoint": {
-    "ts": "2026-12-25T15:23:53.219589+00:00",
+    "ts": "2026-12-25T16:18:38.054136+00:00",
     "git_branch": "main",
-    "git_status_short": "",
-    "git_diff_stat": "",
-    "is_dirty": false,
-    "last_test_status": "passed",
-    "last_test_summary": ".venv\\Scripts\\python.exe -m pytest tests/test_e2e.py -q — 12 passed",
-    "session_warning": "",
-    "last_outcome_sig": "",
-    "source": "t3b-worker"
-  },
-  "completed_tasks": [
-    {
-      "id": "T1",
-      "status": "completed",
-      "title": "Hook lock text and optimized live sync"
-    },
-    {
-      "id": "T2",
-      "status": "completed",
-      "title": "Project setup and agent-hub connection work"
-    },
-    {
-      "id": "T3b",
-      "status": "completed",
-      "title": "Clean gold corpus, fixed real holdout, two-model evaluation, and live model selection"
-    }
-  ]
+    "git_status_short": "M .agent-hub/STATE.md\n M .agent-hub/state.json\n M HANDOFF.md\n?? .omo/evidence/t4a_baseline_v2.json\n?? .omo/evidence/t4b_benchmark.json\n?? .omo/evidence/t4c_gguf_benchmark.json",
+    "git_diff_stat": ".agent-hub/STATE.md   | 40 +++++++++++++++++-----------------------\n .agent-hub/state.json | 14 +++++++-------\n HANDOFF.md            | 11 ++++++++---\n 3 files changed, 32 insertions(+), 33 deletions(-)",
+    "is_dirty": true,
+    "last_test_status": "UNKNOWN",
+    "last_test_summary": "",
+    "session_warning": ""
+  }
 }

@@ -32,21 +32,24 @@
 4. **Maraton Sohbet Koruması (`%91 Ana Sohbet` Kota Kanaması Çözümü):**
    - Analiz verisinde haftalık Codex kotasının `%78`'ini sadece 3 maraton `Astra` sohbetinin yediği (sub-agent'ların sadece `%7,5` yaktığı) doğrulandı.
    - Proje vitesine göre aktif oturum eşiği (`small: 45K`, `medium: 60K`, `large/game: 80K` veya `>45 dk` TTL boşluğu) aşıldığında `STATE.md` mühürlenip taze sohbete (veya diğer platforma: Codex <-> Antigravity <-> Qwen) geçiş önerilir.
-5. **ONNX Semantic Router:**
-   - Sıfırdan Naive Bayes yerine hazır çok dilli ONNX (`fastembed` / `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` + `numpy` vektör sınıflandırıcı) ve `C:\Users\Mali\.agent-hub\models\gold_training.jsonl` (`145` temiz örnek + `76` seed) kullanılır.
+5. **Sinyal-Öncelikli & Native LLM Yönlendirme (Sıfır Zorunlu Lokal Model):**
+   - Lokal ONNX/GGUF embedding veya LLM sınıflandırıcı **zorunlu değildir**; kurulum boyutu hafif ve her kullanıcıda kutudan çıktığı gibi çalışır.
+   - Kritik kararlar deterministik kurallar ve gerçek mühendislik sinyalleriyle (`<1 ms`, `%99+` güvenilir) yürür: `orchestrator-lock`, `retry_count >= 2` (`Expert` eskalasyonu), `STATE.md` aktif görev mirası (devam mesajları), `graphify` etki yarıçapı (etkilenen modül/düğüm sayısı) ve salt-okunur/kısıt kuralları.
+   - Yeni görevlerin zorluk/rol sınıflandırmasını ayrı zayıf bir lokal model yerine, kullanıcının zaten açık olan ana modeli (ChatGPT/Codex, Claude, Neon/Antigravity, Qwen) sistemin sunduğu net karar kural kartı + sinyallere bakarak kendisi yapar. Proje başlangıcında güçlü bir `Orchestrator` modeliyle `.agent-hub/STATE.md` görev kuyruğunun planlanması tavsiye edilir.
+   - *(Opsiyonel)* Eski ONNX/fastembed desteği sadece isteyenler için isteğe bağlı ek olarak kalabilir; varsayılan akışta hiçbir büyük model indirilmez ve hiçbir harici model sunucusu gerekmez.
 
 ---
 
 ## 3. Şu Anki Canlı Kurulum ve Sistem Durumu (Nerede Ne Var?)
 
-- **Repo & Son Commit:** `C:\Users\Mali\Documents\Agy Projects\Partispanya` (latest local commit recorded in Git; push yapılmadı; `tests/test_e2e.py` 12/12 PASS).
-- **Merkezi Veri & Yedek Dizini (`C:\Users\Mali\.agent-hub\`):**
-  - Model: `models\decision_model.json` (`semantic_router_onnx`, Qwen3-q; 5-fold OOF 208/240 = `%86,67`, gerçek holdout 16/30 = `%53,33`). Model doğruluğu ölçüldü; latency de yüksek: CLI ort. `1690,62 ms`, uncached holdout ölçümü `62,36 s / 30` prompt. Holdout confusion matrix'te `standard` sınıfı `1/10`; bu sınıf açık zayıflık olarak kaldı.
-  - `models\gold_training.jsonl`: 240 kayıt, 80/sınıf. Gerçek ilk 86 satırdan seçilen 30 holdout ayrı `models\gold_holdout.jsonl` dosyasında tutulur (10/sınıf, eğitim overlap 0). Potion karşılaştırması OOF 169/240 (`%70,42`), holdout 13/30 (`%43,33`), CLI ortalama `1,847 ms`.
-  - Orijinal veri yedeği `models\gold_training.jsonl.bak`; SHA-256 `AC3331E0B87502734B4D73BC00BFA0855A1E550A2124F73531FFF5F7A8823E3C`. Eğitim/holdout prompt verileri repo dışındadır.
-  - Son optimize canlı eşitleme: `20261225T151807Z-786a12`; Codex, Antigravity ve OpenCode active. `token_guard.py` korumalı hedef olduğu için hiçbir sync onu yazmadı.
+- **Repo & Son Commit:** `C:\Users\Mali\Documents\Agy Projects\Partispanya` (push yapılmadı; `tests/test_e2e.py` **13/13 PASS**).
+- **Varsayılan Router (`signal_native`):**
+  - Sıfır zorunlu lokal model indirme (`fastembed` `pyproject.toml` içinde opsiyonel `[semantic]` extra'ya alındı).
+  - Deterministik sinyaller: `retry_count >= 2` -> `expert` (`>= 5` dar cerrah), salt-okunur / negatif kısıt -> `operational/light`, `STATE.md` / `state.json` aktif görev mirası (`active_task_inherited`), `graphify-out/graph.json` etki yarıçapı (`blast_radius`).
+  - Eski ONNX/semantic router desteği yalnızca `routing_mode: "semantic_optional"` modunda opsiyonel ve geriye uyumlu olarak korunur.
+  - Son optimize canlı eşitleme: `20261225T162624Z-099afe`; Codex, Antigravity ve OpenCode active. `token_guard.py` korumalı hedef olduğu için yazılmadı ve şablon dosyası değişmedi.
   - Loglar: `logs\hooks.jsonl` (canlı Codex + Antigravity hook kayıtları aktif akıyor) ve `logs\telemetry.jsonl`.
-  - Tam Yedek: `backups\20261223T185627Z-5d75b1` (geri alma: `.venv\Scripts\hub.exe sync --rollback 20261223T185627Z-5d75b1`).
+  - Tam Yedek: `backups\20261225T162624Z-099afe` (önceki: `20261223T185627Z-5d75b1`).
 - **Canlı Bağlı İstemciler:**
   - **Codex:** `C:\Users\Mali\.codex\config.toml` (`model = "gpt-6-luna"`, kodlama dışı şişkin `pdf/spreadsheets/presentations/documents` pluginleri kapalı, `mcp_servers.agent_hub` bağlı) + `C:\Users\Mali\.codex\hooks.json` (`PreToolUse`, `SessionStart`, `Stop` aktif).
   - **Antigravity:** `C:\Users\Mali\.gemini\config\mcp_config.json` (`agent-hub` bağlı) + `C:\Users\Mali\.gemini\config\hooks\token_guard.py` (`orchestrator-lock` aktif; sistem korumalı olduğu için değişiklikte kullanıcı terminalden `Copy-Item` ile kopyalar).
@@ -60,6 +63,12 @@
 - [x] **T1 — Hook güvenliği:** iki orchestrator-lock mesajı `lazycodex-worker-medium (gpt-6-luna)`, `fork_turns="none"` ve `fork_context: false` ile güncellendi. Tam optimize sync `20261225T151807Z-786a12` ile eşitledi.
 - [x] **T2 — Proje saha kurulumu:** önceki görevdeki kurulum ve bağlantı çalışmaları tamamlandı.
 - [x] **T3b — Karar modeli:** gürültülü/kırpık satırlar ayıklandı, sınıf/delegasyon kontrolleri yapıldı, holdout gerçek kaynaklardan sabitlendi; 240 doğal Türkçe ağırlıklı eğitim promptu ve iki model karşılaştırması tamamlandı. Qwen3-q güvenilirlik nedeniyle canlı model olarak seçildi.
-- [x] **E2E:** `.venv\Scripts\python.exe -m pytest tests/test_e2e.py -q` — `12 passed`.
-- **T3c (sonraki):** `hub ui` gerçek oturum doğrulaması ayrı bir canlı kullanım çevrimi olarak kaldı.
-- **Kanıt:** `.omo/evidence/t3b_final_metrics.json`, `t3b_train_potion.json`, `t3b_train_qwen.json`, `t3b_pytest_e2e.txt` ve `t3b_sync_status.json`.
+- [x] **T5 — Sinyal-Öncelikli & Native LLM Yönlendirme + T3c UI Doğrulaması + Quickstart:**
+  - Varsayılan `routing_mode: "signal_native"` (`<1 ms` küçük grafikte; gerçek 476 düğümlü `Partispanya` grafiğinde ort. `1.17 ms`, `retry2` simülasyon `0.41 ms`, sıfır ONNX/fastembed yüklemesi).
+  - Deterministik `signals` (`retry_count`, `expert_required`, `read_only_constraint`, `active_task_inherited`, `blast_radius`) ve token-ekonomik `decision_policy` kartı eklendi.
+  - `fastembed` `pyproject.toml` içinde opsiyonel `[semantic]` extra'ya taşındı.
+  - `README.md` Quickstart ve `hub init` tavsiyesi (ilk planlama için güçlü `Orchestrator`) eklendi.
+  - `T3c`: Canlı `hub ui` sunucusundaki 11 ana HTTP endpoint (`/` + API) `200 OK` olarak doğrulandı (`.omo/evidence/t5_ui_verification.json`).
+  - Optimize sync uygulandı (`20261225T162624Z-099afe`).
+- [x] **E2E:** `.venv\Scripts\python.exe -m pytest tests/test_e2e.py -q` — `13 passed`.
+- **Kanıt:** `.omo/evidence/t5_summary.json`, `.omo/evidence/t5_ui_verification.json` (önceki: `t3b_final_metrics.json`, `t3b_pytest_e2e.txt`, `t3b_sync_status.json`).

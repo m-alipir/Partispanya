@@ -70,6 +70,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print(f"  Created: {', '.join(result['created'])}")
     if result.get("archived_bloat"):
         print(f"  Archived bloat: {', '.join(result['archived_bloat'])}")
+    print(
+        "  Tip: İlk planlama ve .agent-hub/STATE.md görev kuyruğu için güçlü bir Orchestrator model kullanın; "
+        "orchestrator-lock uygulama işlerini ucuz Worker'lara yönlendirir (sıfır lokal model indirmesi)."
+    )
     return 0
 
 
@@ -266,7 +270,7 @@ def _cmd_route(args: argparse.Namespace) -> int:
         print(json.dumps(decision, indent=2, ensure_ascii=False))
         return 0
 
-    print(f"Task Type       : {decision['task_type']} ({decision['model_source']})")
+    print(f"Task Type       : {decision['task_type']} ({decision['model_source']} | mode={decision.get('routing_mode', 'signal_native')})")
     print(f"Recommended Tier: {decision['recommended_tier']} -> {decision['recommended_models']}")
     if decision.get("blocked_models"):
         print(f"Blocked Models  : {decision['blocked_models']}")
@@ -274,6 +278,14 @@ def _cmd_route(args: argparse.Namespace) -> int:
     esc = decision.get("expert_escalation") or {}
     if esc:
         print(f"Expert Stage    : stage={esc.get('stage')} mode={esc.get('mode')} invoke_expert={esc.get('invoke_expert')}")
+    sigs = decision.get("signals") or {}
+    if sigs:
+        br = sigs.get("blast_radius")
+        br_txt = f"{br.get('affected_modules', 0)} modules/{br.get('neighbor_nodes', 0)} neighbors" if isinstance(br, dict) else "none"
+        print(
+            f"Signals         : read_only={sigs.get('read_only_constraint')} | "
+            f"inherited={sigs.get('active_task_inherited')} | blast={br_txt}"
+        )
     print(f"Complexity      : {decision['complexity_score']}% | Latency: {decision['latency_ms']:.3f} ms")
     print(f"Probabilities   : {decision['probabilities']}")
     return 0

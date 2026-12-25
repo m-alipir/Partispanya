@@ -35,6 +35,7 @@ def _mcp_server_params(cwd: Path, hub_home: Path) -> StdioServerParameters:
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["AGENT_HUB_DISABLE_ONNX"] = "1"
     return StdioServerParameters(
         command=sys.executable,
         args=["-m", "agent_hub.server"],
@@ -265,6 +266,7 @@ def test_e2e_cli_init_stats_doctor(tmp_path: Path) -> None:
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["AGENT_HUB_DISABLE_ONNX"] = "1"
 
     for cli_args in [
         ["init", "--root", str(proj), "--json"],
@@ -308,6 +310,7 @@ def test_e2e_5_decision_model_train_and_fast_routing(tmp_path: Path) -> None:
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["AGENT_HUB_DISABLE_ONNX"] = "1"
 
     # 1) Real `hub train` subprocess
     train_proc = subprocess.run(
@@ -581,6 +584,7 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["AGENT_HUB_DISABLE_ONNX"] = "1"
 
     proc = subprocess.Popen(
         [sys.executable, "-m", "agent_hub.cli", "ui", "--host", "127.0.0.1", "--port", str(port)],
@@ -1135,3 +1139,127 @@ def test_e2e_12_v4_router_outcomes_and_rtk_exec_filters(tmp_path: Path) -> None:
     json_out = compress_output("cat dump.json", json_raw)
     assert "+40 more items; use hub_raw" in json_out
     assert len(json_out) < len(json_raw)
+
+
+def test_e2e_13_signal_native_router_zero_onnx_and_signals(tmp_path: Path) -> None:
+    """T5: Default signal_native router runs <1ms, never loads ONNX/fastembed, and emits signals + decision_policy."""
+    hub_home = tmp_path / "hub_home"
+    models_dir = hub_home / "models"
+    models_dir.mkdir(parents=True)
+    # Place a semantic_router_onnx model file to prove signal_native strictly ignores it
+    (models_dir / "decision_model.json").write_text(
+        json.dumps(
+            {
+                "algorithm": "semantic_router_onnx",
+                "embedding_model": "Qwen/Qwen3-Embedding-0.6B-Q",
+                "semantic_head": {"invalid": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    proj = tmp_path / "proj"
+    hub_dir = proj / ".agent-hub"
+    hub_dir.mkdir(parents=True)
+    (hub_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "active_task": {
+                    "id": "T5",
+                    "title": "Signal-native router",
+                    "status": "in_progress",
+                    "retry_count": 2,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    old_home = os.environ.get("AGENT_HUB_HOME")
+    os.environ["AGENT_HUB_HOME"] = str(hub_home)
+    try:
+        from agent_hub.decision_router import classify_task, load_router_config
+
+        cfg = load_router_config()
+        assert cfg["routing_mode"] == "signal_native"
+
+        # Ensure semantic_embedder is NOT loaded by classify_task in default signal_native mode
+        had_sem = "agent_hub.semantic_embedder" in sys.modules
+        if had_sem:
+            saved_sem = sys.modules.pop("agent_hub.semantic_embedder")
+        try:
+            # 1) Read-only / negative constraint -> operational/light + blast_radius None (no graph.json)
+            ro = classify_task(
+                "decision_router.py dosyasını kontrol et, fixleme, refactor yapma, sadece raporla",
+                project_root=proj,
+            )
+            assert ro["routing_mode"] == "signal_native"
+            assert ro["model_source"] == "signal_native"
+            assert ro["task_type"] == "operational"
+            assert ro["recommended_tier"] == "light"
+            assert ro["signals"]["read_only_constraint"] is True
+            assert ro["signals"]["blast_radius"] is None
+            assert isinstance(ro["decision_policy"], dict)
+            assert ro["decision_policy"]["mode"] == "signal_native"
+            assert "roles" in ro["decision_policy"] and "rules" in ro["decision_policy"]
+            assert ro["decision_policy"]["active_action"] == "read_only_operational"
+            assert "agent_hub.semantic_embedder" not in sys.modules
+
+            # 2) retry >= 2 and >= 5 escalation
+            r2 = classify_task("hata devam ediyor", retry_count=2, project_root=proj)
+            assert r2["signals"]["expert_required"] is True
+            assert r2["signals"]["expert_mode"] == "read_only_diagnosis"
+            assert r2["expert_escalation"]["stage"] == 1
+
+            r5 = classify_task("hata devam ediyor", retry_count=5, project_root=proj)
+            assert r5["signals"]["expert_required"] is True
+            assert r5["signals"]["expert_mode"] == "surgical_edit"
+            assert r5["expert_escalation"]["stage"] == 2
+
+            # 3) Active task inheritance from state.json on short continuation message
+            cont = classify_task("devam", project_root=proj)
+            assert cont["signals"]["active_task_inherited"] is True
+            assert cont["signals"]["active_task"]["id"] == "T5"
+            assert cont["signals"]["retry_count"] == 2
+            assert cont["signals"]["expert_required"] is True
+
+            # 4) graphify blast_radius calculation when graphify-out/graph.json exists
+            g_dir = proj / "graphify-out"
+            g_dir.mkdir(parents=True)
+            (g_dir / "graph.json").write_text(
+                json.dumps(
+                    {
+                        "nodes": [
+                            {"id": "n1", "label": "Router", "source_file": "src/agent_hub/decision_router.py"},
+                            {"id": "n2", "label": "Server", "source_file": "src/agent_hub/server.py"},
+                            {"id": "n3", "label": "CLI", "source_file": "src/agent_hub/cli.py"},
+                        ],
+                        "links": [
+                            {"source": "n1", "target": "n2"},
+                            {"source": "n1", "target": "n3"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            br_res = classify_task("decision_router.py içindeki sinyalleri kontrol et", project_root=proj)
+            br = br_res["signals"]["blast_radius"]
+            assert isinstance(br, dict)
+            assert br["matched_nodes"] == 1
+            assert br["neighbor_nodes"] == 2
+            assert br["affected_modules"] == 3
+
+            # 5) Latency check: warm signal_native avg < 1.0 ms
+            times = [
+                classify_task("decision_router.py kontrol et", project_root=proj)["latency_ms"]
+                for _ in range(10)
+            ]
+            assert sum(times) / len(times) < 1.0, f"Expected <1ms avg, got {times}"
+        finally:
+            if had_sem:
+                sys.modules["agent_hub.semantic_embedder"] = saved_sem
+    finally:
+        if old_home is None:
+            os.environ.pop("AGENT_HUB_HOME", None)
+        else:
+            os.environ["AGENT_HUB_HOME"] = old_home

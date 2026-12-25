@@ -1,0 +1,128 @@
+{
+  "verified_at": "2026-12-25T16:24:47.199282+00:00",
+  "all_ok": true,
+  "endpoints": {
+    "index_html": {
+      "status": 200,
+      "bytes": 62599,
+      "has_html": true
+    },
+    "health": {
+      "status": 200,
+      "json": {
+        "status": "ok",
+        "service": "agent-hub-ui"
+      }
+    },
+    "stats": {
+      "status": 200,
+      "keys": [
+        "by_tier",
+        "by_tool",
+        "cache_hit_rate",
+        "cache_hits",
+        "estimated_tokens_saved",
+        "hook_decisions",
+        "hook_events",
+        "recent_hooks",
+        "savings_ratio_pct",
+        "top_costly",
+        "total_calls",
+        "total_raw_chars",
+        "total_returned_chars",
+        "total_saved_chars",
+        "warnings"
+      ]
+    },
+    "projects": {
+      "status": 200,
+      "count": 14
+    },
+    "project_roles": {
+      "status": 200,
+      "ok": true,
+      "platforms": [
+        "antigravity",
+        "codex",
+        "qwen"
+      ]
+    },
+    "project_state": {
+      "status": 200,
+      "ok": true,
+      "has_state_md": true
+    },
+    "sessions_xray": {
+      "status": 200,
+      "ok": true,
+      "keys": [
+        "model_distribution",
+        "ok",
+        "sessions",
+        "tier",
+        "token_threshold",
+        "total_scanned",
+        "warnings"
+      ]
+    },
+    "router_config": {
+      "status": 200,
+      "ok": true,
+      "routing_mode": "signal_native"
+    },
+    "router_simulate_readonly": {
+      "status": 200,
+      "ok": true,
+      "routing_mode": "signal_native",
+      "task_type": "operational",
+      "latency_ms": 4.263,
+      "signals": {
+        "retry_count": 0,
+        "expert_required": false,
+        "expert_stage": 0,
+        "expert_mode": "worker_only",
+        "read_only_constraint": true,
+        "matched_constraints": [
+          "fixleme",
+          "sadece rapor"
+        ],
+        "active_task_inherited": false,
+        "active_task": null,
+        "blast_radius": {
+          "matched_nodes": 27,
+          "neighbor_nodes": 23,
+          "affected_modules": 6,
+          "modules": [
+            "src/agent_hub/cli.py",
+            "src/agent_hub/config.py",
+            "src/agent_hub/decision_router.py",
+            "src/agent_hub/server.py",
+            "src/agent_hub/trainer.py"
+          ]
+        }
+      },
+      "has_decision_policy": true
+    },
+    "router_simulate_retry2": {
+      "status": 200,
+      "expert_required": true,
+      "expert_mode": "read_only_diagnosis",
+      "latency_ms": 0.41
+    },
+    "sync_status": {
+      "status": 200,
+      "ok": true,
+      "keys": [
+        "agents",
+        "antigravity_manual_snippet",
+        "antigravity_template_path",
+        "available",
+        "backup_count",
+        "backups",
+        "hub_home",
+        "ok",
+        "profile"
+      ]
+    }
+  }
+}

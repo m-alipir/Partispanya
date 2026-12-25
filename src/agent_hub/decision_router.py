@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import time
 from pathlib import Path
@@ -14,11 +15,19 @@ from agent_hub.config import get_models_dir, get_project_roles, normalize_role_m
 ROUTER_CONFIG_FILENAME = "router_config.json"
 DECISION_MODEL_FILENAME = "decision_model.json"
 
+ROUTING_MODE_SIGNAL_NATIVE = "signal_native"
+ROUTING_MODE_SEMANTIC_OPTIONAL = "semantic_optional"
+VALID_ROUTING_MODES: tuple[str, ...] = (
+    ROUTING_MODE_SIGNAL_NATIVE,
+    ROUTING_MODE_SEMANTIC_OPTIONAL,
+)
+
 CLASSES: tuple[str, ...] = ("operational", "standard", "architectural")
 OPERATIONAL_BLOCKED_DEFAULT: list[str] = ["sol", "terra", "astra", "opus", "o3"]
 
 DEFAULT_ROUTER_CONFIG: dict[str, Any] = {
     "version": 1,
+    "routing_mode": ROUTING_MODE_SIGNAL_NATIVE,
     "delegation_threshold": 75,
     "heavy_model_threshold": 75,
     "tier_models": {
@@ -32,8 +41,80 @@ DEFAULT_ROUTER_CONFIG: dict[str, Any] = {
 _TR_FOLD = str.maketrans("çğıöşüÇĞİÖŞÜ", "cgiosuCGIOSU")
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9çğıöşüÇĞİÖŞÜ_]+", re.UNICODE)
 
-# Cached trained model keyed by (resolved_path, mtime_ns)
+# Cached trained model keyed by (resolved_path, mtime_ns, size, allow_semantic)
 _MODEL_CACHE: dict[str, Any] = {"key": None, "data": None}
+# Cached graphify index keyed by (resolved_path, mtime_ns, size)
+_GRAPH_CACHE: dict[str, Any] = {"key": None, "index": None}
+# Cached active_task from state.json keyed by (resolved_path, mtime_ns, size)
+_STATE_TASK_CACHE: dict[str, Any] = {"key": None, "task": None}
+# Cached normalized role matrix keyed by (resolved_path, mtime_ns, size)
+_ROLES_CACHE: dict[str, Any] = {"key": None, "roles": None}
+
+# Deterministic read-only / negative constraint patterns (folded Turkish + English)
+_READ_ONLY_PHRASES: tuple[str, ...] = (
+    "fixleme",
+    "fix leme",
+    "refactor yapma",
+    "degistirme",
+    "duzenleme",
+    "kod yazma",
+    "koda dokunma",
+    "dokunma",
+    "sadece rapor",
+    "sadece kontrol",
+    "sadece oku",
+    "sadece goster",
+    "sadece listele",
+    "sadece analiz",
+    "salt okunur",
+    "salt-okunur",
+    "read only",
+    "read-only",
+    "do not edit",
+    "do not modify",
+    "dont edit",
+    "don't edit",
+    "dont fix",
+    "don't fix",
+    "no edits",
+    "report only",
+    "check only",
+    "git status",
+    "git diff",
+    "git log",
+)
+_READ_ONLY_WORD_RE = re.compile(r"\b(?:log|logs|loglar|loglara|loglari)\b", re.I)
+
+# Short continuation / approval prompts eligible for STATE.md active_task inheritance
+_CONTINUATION_PHRASES: tuple[str, ...] = (
+    "devam et",
+    "devam ettir",
+    "siradaki gorev",
+    "siradakine gec",
+    "go ahead",
+    "bitti mi",
+)
+_CONTINUATION_WORDS: frozenset[str] = frozenset({
+    "devam",
+    "siradaki",
+    "onay",
+    "onayliyorum",
+    "tamam",
+    "ok",
+    "okay",
+    "evet",
+    "yes",
+    "go",
+    "continue",
+    "proceed",
+    "next",
+    "basla",
+    "yap",
+    "uygula",
+    "aynen",
+    "olur",
+    "kabul",
+})
 
 # Deterministic keyword/phrase tables for cold-start and safety locks
 _OPERATIONAL_PHRASES: tuple[tuple[str, float], ...] = (
@@ -323,8 +404,16 @@ def _merge_router_config(raw: dict[str, Any] | None) -> dict[str, Any]:
     else:
         blocked = list(OPERATIONAL_BLOCKED_DEFAULT)
 
+    raw_mode = str(src.get("routing_mode") or ROUTING_MODE_SIGNAL_NATIVE).strip().lower()
+    routing_mode = (
+        raw_mode
+        if raw_mode in VALID_ROUTING_MODES
+        else ROUTING_MODE_SIGNAL_NATIVE
+    )
+
     return {
         "version": 1,
+        "routing_mode": routing_mode,
         "delegation_threshold": _clamp_int(
             src.get("delegation_threshold"),
             DEFAULT_ROUTER_CONFIG["delegation_threshold"],
@@ -430,7 +519,7 @@ def _decode_semantic_head(raw_head: dict[str, Any]) -> dict[str, Any] | None:
         return None
 
 
-def _load_trained_model() -> dict[str, Any] | None:
+def _load_trained_model(allow_semantic: bool = False) -> dict[str, Any] | None:
     path = get_decision_model_path()
     if not path.is_file():
         _MODEL_CACHE["key"] = None
@@ -438,26 +527,29 @@ def _load_trained_model() -> dict[str, Any] | None:
         return None
     try:
         stat = path.stat()
-        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size)
+        key = (str(path.resolve()), stat.st_mtime_ns, stat.st_size, bool(allow_semantic))
         if _MODEL_CACHE["key"] == key and _MODEL_CACHE["data"] is not None:
             return _MODEL_CACHE["data"]
         data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return None
         algo = str(data.get("algorithm") or "")
-        if algo == "semantic_router_onnx" and isinstance(data.get("semantic_head"), dict):
-            decoded_cat = _decode_semantic_head(data["semantic_head"])
-            if decoded_cat is not None:
-                decoded_del = (
-                    _decode_semantic_head(data["delegation_head"])
-                    if isinstance(data.get("delegation_head"), dict)
-                    else None
-                )
-                data["_decoded_semantic_head"] = decoded_cat
-                data["_decoded_delegation_head"] = decoded_del
-                _MODEL_CACHE["key"] = key
-                _MODEL_CACHE["data"] = data
-                return data
+        if algo == "semantic_router_onnx":
+            if not allow_semantic:
+                return None
+            if isinstance(data.get("semantic_head"), dict):
+                decoded_cat = _decode_semantic_head(data["semantic_head"])
+                if decoded_cat is not None:
+                    decoded_del = (
+                        _decode_semantic_head(data["delegation_head"])
+                        if isinstance(data.get("delegation_head"), dict)
+                        else None
+                    )
+                    data["_decoded_semantic_head"] = decoded_cat
+                    data["_decoded_delegation_head"] = decoded_del
+                    _MODEL_CACHE["key"] = key
+                    _MODEL_CACHE["data"] = data
+                    return data
             return None
         if (
             algo.startswith("multinomial_nb")
@@ -817,6 +909,259 @@ def _evaluate_expert_escalation(
     }
 
 
+def _detect_read_only_constraint(norm_text: str, words: list[str]) -> tuple[bool, list[str]]:
+    """Detect negative/read-only constraints that force operational/light routing."""
+    matched: list[str] = []
+    for phrase in _READ_ONLY_PHRASES:
+        if phrase in norm_text:
+            matched.append(phrase)
+    if norm_text and _READ_ONLY_WORD_RE.search(norm_text):
+        matched.append("log")
+    # Deduplicate while preserving order
+    unique = list(dict.fromkeys(matched))
+    return (len(unique) > 0, unique[:5])
+
+
+def _load_active_task_from_state(project_root: Path) -> dict[str, Any] | None:
+    """Read compact active_task metadata from .agent-hub/state.json if available (mtime-cached)."""
+    state_path = project_root / ".agent-hub" / "state.json"
+    try:
+        stat = state_path.stat()
+    except OSError:
+        return None
+    key = (str(state_path), stat.st_mtime_ns, stat.st_size)
+    if _STATE_TASK_CACHE["key"] == key:
+        return _STATE_TASK_CACHE["task"]
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    task = raw.get("active_task") if isinstance(raw, dict) else None
+    if not isinstance(task, dict):
+        _STATE_TASK_CACHE["key"] = key
+        _STATE_TASK_CACHE["task"] = None
+        return None
+    task_id = str(task.get("id") or "").strip()
+    title = str(task.get("title") or "").strip()
+    if not task_id and not title:
+        _STATE_TASK_CACHE["key"] = key
+        _STATE_TASK_CACHE["task"] = None
+        return None
+    try:
+        retry_val = max(0, int(task.get("retry_count", 0) or 0))
+    except (TypeError, ValueError):
+        retry_val = 0
+    result = {
+        "id": task_id,
+        "title": title,
+        "status": str(task.get("status") or "idle").strip(),
+        "retry_count": retry_val,
+    }
+    _STATE_TASK_CACHE["key"] = key
+    _STATE_TASK_CACHE["task"] = result
+    return result
+
+
+def _get_cached_project_roles(project_root: Path) -> dict[str, dict[str, str]]:
+    """Load project role matrix with mtime caching to keep signal_native <1ms."""
+    manifest_path = project_root / ".agent-hub" / "manifest.json"
+    try:
+        stat = manifest_path.stat()
+        key = (str(manifest_path), stat.st_mtime_ns, stat.st_size)
+        if _ROLES_CACHE["key"] == key and _ROLES_CACHE["roles"] is not None:
+            return _ROLES_CACHE["roles"]
+        roles = get_project_roles(project_root)
+        _ROLES_CACHE["key"] = key
+        _ROLES_CACHE["roles"] = roles
+        return roles
+    except OSError:
+        key = (str(manifest_path), -1, -1)
+        if _ROLES_CACHE["key"] == key and _ROLES_CACHE["roles"] is not None:
+            return _ROLES_CACHE["roles"]
+        roles = normalize_role_matrix(None)
+        _ROLES_CACHE["key"] = key
+        _ROLES_CACHE["roles"] = roles
+        return roles
+
+
+def _detect_active_task_inheritance(
+    norm_text: str,
+    words: list[str],
+    project_root: Path,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Check if a short continuation/approval prompt should inherit STATE.md active_task."""
+    if not words or len(words) > 6:
+        return (False, None)
+    phrase_hit = any(p in norm_text for p in _CONTINUATION_PHRASES)
+    word_hit = any(w in _CONTINUATION_WORDS for w in words)
+    if not (phrase_hit or word_hit):
+        return (False, None)
+    active_task = _load_active_task_from_state(project_root)
+    if active_task is None:
+        return (False, None)
+    return (True, active_task)
+
+
+def _load_graphify_index(project_root: Path) -> dict[str, Any] | None:
+    """Load and cache compact adjacency index from graphify-out/graph.json."""
+    out_override = (os.environ.get("GRAPHIFY_OUT") or "").strip()
+    out_dir = Path(out_override) if out_override else project_root / "graphify-out"
+    graph_path = out_dir / "graph.json"
+    if not graph_path.is_file():
+        return None
+    try:
+        stat = graph_path.stat()
+        key = (str(graph_path.resolve()), stat.st_mtime_ns, stat.st_size)
+        if _GRAPH_CACHE["key"] == key and _GRAPH_CACHE["index"] is not None:
+            return _GRAPH_CACHE["index"]
+        raw = json.loads(graph_path.read_text(encoding="utf-8"))
+        nodes = raw.get("nodes") if isinstance(raw, dict) else None
+        links = (raw.get("links") or raw.get("edges")) if isinstance(raw, dict) else None
+        if not isinstance(nodes, list):
+            return None
+        node_to_file: dict[str, str] = {}
+        file_to_nodes: dict[str, set[str]] = {}
+        stem_to_nodes: dict[str, set[str]] = {}
+        label_to_nodes: dict[str, set[str]] = {}
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            nid = str(node.get("id") or "").strip()
+            if not nid:
+                continue
+            sfile = str(node.get("source_file") or "").replace("\\", "/").strip()
+            if sfile:
+                node_to_file[nid] = sfile
+                lower_file = sfile.lower()
+                base = lower_file.rsplit("/", 1)[-1]
+                stem = base.rsplit(".", 1)[0] if "." in base else base
+                file_to_nodes.setdefault(base, set()).add(nid)
+                if len(stem) >= 3:
+                    stem_to_nodes.setdefault(stem, set()).add(nid)
+            label = str(node.get("norm_label") or node.get("label") or "").lower().strip()
+            if len(label) >= 4:
+                label_to_nodes.setdefault(label, set()).add(nid)
+        adj: dict[str, set[str]] = {}
+        if isinstance(links, list):
+            for link in links:
+                if not isinstance(link, dict):
+                    continue
+                src = str(link.get("source") or "").strip()
+                dst = str(link.get("target") or "").strip()
+                if src and dst and src != dst:
+                    adj.setdefault(src, set()).add(dst)
+                    adj.setdefault(dst, set()).add(src)
+        index = {
+            "node_to_file": node_to_file,
+            "file_to_nodes": file_to_nodes,
+            "stem_to_nodes": stem_to_nodes,
+            "label_to_nodes": label_to_nodes,
+            "adj": adj,
+        }
+        _GRAPH_CACHE["key"] = key
+        _GRAPH_CACHE["index"] = index
+        return index
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _compute_graphify_blast_radius(
+    text: str,
+    target_paths: list[str],
+    project_root: Path,
+) -> dict[str, Any] | None:
+    """Compute 1-hop graphify blast radius for files/modules mentioned in prompt."""
+    index = _load_graphify_index(project_root)
+    if index is None:
+        return None
+
+    matched_nodes: set[str] = set()
+    file_to_nodes: dict[str, set[str]] = index["file_to_nodes"]
+    stem_to_nodes: dict[str, set[str]] = index["stem_to_nodes"]
+    label_to_nodes: dict[str, set[str]] = index["label_to_nodes"]
+    node_to_file: dict[str, str] = index["node_to_file"]
+    adj: dict[str, set[str]] = index["adj"]
+
+    candidates: set[str] = set()
+    for p in target_paths:
+        norm_p = p.replace("\\", "/").lower().strip()
+        if norm_p:
+            candidates.add(norm_p.rsplit("/", 1)[-1])
+    for match in _PATH_RE.findall(text or ""):
+        norm_m = match.replace("\\", "/").lower().strip()
+        candidates.add(norm_m.rsplit("/", 1)[-1])
+    for tok in _TOKEN_RE.findall((text or "").lower()):
+        if len(tok) >= 4:
+            candidates.add(tok)
+
+    for cand in candidates:
+        if cand in file_to_nodes:
+            matched_nodes.update(file_to_nodes[cand])
+        if cand in stem_to_nodes:
+            matched_nodes.update(stem_to_nodes[cand])
+        if cand in label_to_nodes:
+            matched_nodes.update(label_to_nodes[cand])
+
+    if not matched_nodes:
+        return {
+            "matched_nodes": 0,
+            "neighbor_nodes": 0,
+            "affected_modules": 0,
+            "modules": [],
+        }
+
+    neighbors: set[str] = set()
+    for nid in matched_nodes:
+        neighbors.update(adj.get(nid, set()))
+    neighbors.difference_update(matched_nodes)
+
+    all_affected = matched_nodes | neighbors
+    modules = sorted({node_to_file[nid] for nid in all_affected if nid in node_to_file})
+    return {
+        "matched_nodes": len(matched_nodes),
+        "neighbor_nodes": len(neighbors),
+        "affected_modules": len(modules),
+        "modules": modules[:5],
+    }
+
+
+def _build_decision_policy(
+    routing_mode: str,
+    platform: str,
+    role_matrix: dict[str, dict[str, str]],
+    expert_escalation: dict[str, Any],
+    signals: dict[str, Any],
+) -> dict[str, Any]:
+    """Build compact, token-economic 3-role rule card for the main LLM."""
+    plat_key = (platform or "codex").strip().lower()
+    plat_roles = role_matrix.get(plat_key) or role_matrix.get("codex") or {}
+    if expert_escalation.get("invoke_expert"):
+        active_action = f"escalate_expert_{expert_escalation['mode']}"
+    elif signals.get("read_only_constraint"):
+        active_action = "read_only_operational"
+    elif signals.get("active_task_inherited"):
+        active_action = "resume_active_task"
+    else:
+        active_action = "delegate_or_execute_worker"
+
+    return {
+        "mode": routing_mode,
+        "active_action": active_action,
+        "roles": {
+            "orchestrator": f"{plat_roles.get('orchestrator', '')} | plan/STATE.md only; delegate edits with fork_context=false",
+            "worker": f"{plat_roles.get('worker', '')} | direct edits & tests for operational/standard tasks",
+            "expert": f"{plat_roles.get('expert', '')} | retry>=2 read-only diagnosis; retry>=5 single-point surgical edit",
+        },
+        "rules": [
+            "read_only_constraint -> operational/light; do not modify files.",
+            "retry_count>=2 -> expert (read-only); retry_count>=5 -> expert surgical edit.",
+            "active_task_inherited -> resume active STATE.md task without re-reading unchanged files.",
+            "blast_radius.affected_modules>=3 -> higher-risk change; verify dependencies before editing.",
+            "Main LLM decides final role/difficulty using signals above (zero required local model).",
+        ],
+    }
+
+
 def classify_task(
     prompt: str,
     target_paths: list[str] | None = None,
@@ -825,12 +1170,24 @@ def classify_task(
     platform: str = "codex",
     project_roles: dict[str, Any] | None = None,
     is_critical_review: bool = False,
+    project_root: str | Path | None = None,
+    routing_mode: str | None = None,
 ) -> dict[str, Any]:
-    """Classify a task locally with zero API calls in <30ms."""
+    """Classify a task locally with zero API calls.
+
+    Defaults to `signal_native` (<1 ms, zero ONNX/fastembed loading or downloads).
+    Legacy ONNX semantic classification runs only when `routing_mode="semantic_optional"`.
+    """
     cfg = load_router_config()
-    trained_model = _load_trained_model()
+    raw_mode = (routing_mode or cfg.get("routing_mode") or ROUTING_MODE_SIGNAL_NATIVE).strip().lower()
+    effective_mode = (
+        raw_mode if raw_mode in VALID_ROUTING_MODES else ROUTING_MODE_SIGNAL_NATIVE
+    )
+    allow_semantic = effective_mode == ROUTING_MODE_SEMANTIC_OPTIONAL
+    trained_model = _load_trained_model(allow_semantic=allow_semantic)
     if (
-        trained_model is not None
+        allow_semantic
+        and trained_model is not None
         and trained_model.get("algorithm") == "semantic_router_onnx"
     ):
         from agent_hub.semantic_embedder import DEFAULT_EMBEDDING_MODEL, get_embedder
@@ -838,6 +1195,11 @@ def classify_task(
         get_embedder(str(trained_model.get("embedding_model") or DEFAULT_EMBEDDING_MODEL))
 
     started = time.perf_counter()
+    if project_root:
+        rp = Path(project_root)
+        root_path = rp if rp.is_absolute() else rp.expanduser().resolve()
+    else:
+        root_path = Path.cwd()
     text = prompt or ""
     norm_text = _normalize_text(text)
     words = norm_text.split() if norm_text else []
@@ -845,13 +1207,23 @@ def classify_task(
     paths = [p for p in (target_paths or []) if p]
     effective_file_count = max(int(file_count or 0), len(paths))
 
+    # Extract deterministic engineering signals (<1 ms)
+    read_only_hit, matched_constraints = _detect_read_only_constraint(norm_text, words)
+    active_inherited, inherited_task = _detect_active_task_inheritance(norm_text, words, root_path)
+    blast_radius = _compute_graphify_blast_radius(text, paths, root_path)
+
+    effective_retry_count = max(0, int(retry_count or 0))
+    if active_inherited and inherited_task is not None:
+        effective_retry_count = max(effective_retry_count, int(inherited_task.get("retry_count", 0) or 0))
+
     rule_scores, op_guard, arch_signal = _score_cold_start(norm_text, words)
     rule_probs = _softmax_probs(rule_scores)
 
     learned_delegate_prob: float | None = None
 
     if (
-        trained_model is not None
+        allow_semantic
+        and trained_model is not None
         and trained_model.get("algorithm") == "semantic_router_onnx"
         and text.strip()
     ):
@@ -859,7 +1231,7 @@ def classify_task(
             trained_model,
             text,
             file_count=effective_file_count,
-            retry_count=retry_count,
+            retry_count=effective_retry_count,
             tier="medium",
         )
         if sem_probs is not None:
@@ -879,7 +1251,7 @@ def classify_task(
                 norm_sum = sum(probs.values()) or 1.0
                 probs = {c: v / norm_sum for c, v in probs.items()}
         else:
-            model_source = "cold_start"
+            model_source = "signal_native"
             probs = rule_probs
     elif trained_model is not None and features:
         nb_probs = _predict_nb(trained_model, features)
@@ -901,10 +1273,19 @@ def classify_task(
             norm_sum = sum(probs.values()) or 1.0
             probs = {c: v / norm_sum for c, v in probs.items()}
     else:
-        model_source = "cold_start"
+        model_source = "signal_native" if effective_mode == ROUTING_MODE_SIGNAL_NATIVE else "cold_start"
         probs = rule_probs
 
-    task_type = max(CLASSES, key=lambda c: probs.get(c, 0.0))
+    # Deterministic read-only / negative constraint override -> operational
+    if read_only_hit:
+        probs = dict(probs)
+        probs["operational"] = max(probs.get("operational", 0.0), 0.85)
+        probs["architectural"] = min(probs.get("architectural", 0.0), 0.05)
+        norm_sum = sum(probs.values()) or 1.0
+        probs = {c: v / norm_sum for c, v in probs.items()}
+        task_type = "operational"
+    else:
+        task_type = max(CLASSES, key=lambda c: probs.get(c, 0.0))
 
     delegation_score = _compute_delegation_score(
         norm_text=norm_text,
@@ -927,8 +1308,10 @@ def classify_task(
         word_count=len(words),
         heavy_threshold=heavy_threshold,
     )
+    if read_only_hit:
+        complexity_score = min(complexity_score, 35)
 
-    if task_type == "operational" and complexity_score < 50:
+    if read_only_hit or (task_type == "operational" and complexity_score < 50):
         recommended_tier = "light"
     elif task_type == "architectural" or complexity_score >= heavy_threshold:
         recommended_tier = "heavy"
@@ -961,18 +1344,38 @@ def classify_task(
     role_matrix = (
         normalize_role_matrix(project_roles)
         if project_roles is not None
-        else get_project_roles()
+        else _get_cached_project_roles(root_path)
     )
     expert_escalation = _evaluate_expert_escalation(
-        retry_count=retry_count,
+        retry_count=effective_retry_count,
         is_critical_review=is_critical_review,
         platform=platform,
         role_matrix=role_matrix,
     )
 
+    signals: dict[str, Any] = {
+        "retry_count": effective_retry_count,
+        "expert_required": bool(expert_escalation["invoke_expert"]),
+        "expert_stage": int(expert_escalation["stage"]),
+        "expert_mode": str(expert_escalation["mode"]),
+        "read_only_constraint": read_only_hit,
+        "matched_constraints": matched_constraints,
+        "active_task_inherited": active_inherited,
+        "active_task": inherited_task,
+        "blast_radius": blast_radius,
+    }
+    decision_policy = _build_decision_policy(
+        routing_mode=effective_mode,
+        platform=platform,
+        role_matrix=role_matrix,
+        expert_escalation=expert_escalation,
+        signals=signals,
+    )
+
     latency_ms = round((time.perf_counter() - started) * 1000.0, 3)
 
     return {
+        "routing_mode": effective_mode,
         "task_type": task_type,
         "delegation_score": delegation_score,
         "should_delegate": should_delegate,
@@ -984,6 +1387,8 @@ def classify_task(
         "handoff_plan": handoff_plan,
         "role_matrix": role_matrix,
         "expert_escalation": expert_escalation,
+        "signals": signals,
+        "decision_policy": decision_policy,
         "latency_ms": latency_ms,
         "model_source": model_source,
     }

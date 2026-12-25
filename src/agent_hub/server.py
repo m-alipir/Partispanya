@@ -147,6 +147,7 @@ def hub_project(
             platform=platform,
             project_roles=cfg.resolved_roles(),
             is_critical_review=is_critical_review,
+            project_root=cfg.root,
         )
         text = json.dumps(decision, ensure_ascii=False)
         log_telemetry(
