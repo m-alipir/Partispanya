@@ -1,47 +1,171 @@
-# Partispanya (`agent-hub`)
+<p align="center">
+  <strong>English</strong> | <a href="README.tr.md">Türkçe</a>
+</p>
 
-Token kanamasını ve maraton sohbet maliyetini deterministik olarak frenleyen yerel MCP sunucusu, CLI ve hook köprüsü.
+<p align="center">
+  <img src="docs/assets/hero-banner.svg" alt="Partispanya (agent-hub) banner" width="100%" />
+</p>
 
-- **Sıfır zorunlu lokal model indirmesi:** Varsayılan yönlendirme modu `signal_native` (`<1 ms`, sıfır ONNX/fastembed yüklemesi).
-- **5 sabit MCP aracı (Prompt Cache dostu):** `hub_read`, `hub_exec`, `hub_search`, `hub_project`, `hub_raw`.
-- **3-Rol Matrisi (`Orchestrator` / `Worker` / `Expert`):** `orchestrator-lock`, iki kademeli `Expert` eskalasyonu (`retry >= 2` salt-okunur teşhis, `retry >= 5` dar cerrah) ve `.agent-hub/STATE.md` süreklilik defteri.
+<p align="center">
+  A local MCP server, CLI, and hook bridge that stops token bleed and keeps AI coding agents disciplined.<br />
+  <strong>5 fixed tools</strong> · <strong>Prompt-cache safe</strong> · <strong>3-role orchestration</strong> · <strong>Zero required local model downloads.</strong>
+</p>
+
+<br />
+
+<table>
+  <tr>
+    <td align="center" width="25%">
+      <h1>99.1%</h1>
+      <sub><strong><code>hub_read</code> Cache Savings</strong><br />6,482 → 59 chars (1,620 → 15 est. tokens)</sub>
+    </td>
+    <td align="center" width="25%">
+      <h1>90.2%</h1>
+      <sub><strong><code>hub_exec</code> Filter Savings</strong><br />11,938 → 1,170 chars across pip, build &amp; JSON</sub>
+    </td>
+    <td align="center" width="25%">
+      <h1>1.15 ms</h1>
+      <sub><strong><code>signal_native</code> Routing</strong><br />avg over 100 runs · min 0.756 ms</sub>
+    </td>
+    <td align="center" width="25%">
+      <h1>0 MB</h1>
+      <sub><strong>Required Model Size</strong><br />5 fixed MCP tools · zero downloads</sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
+  <img src="https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2ea44f" alt="Platforms" />
+  <img src="https://img.shields.io/badge/Protocol-MCP-f97316" alt="MCP" />
+  <img src="https://img.shields.io/badge/Tools-5%20Fixed-1f6feb" alt="5 Fixed Tools" />
+  <img src="https://img.shields.io/badge/Local%20Model-0%20MB%20Required-fb923c" alt="Zero Model Download" />
+  <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" />
+</p>
 
 ---
 
-## Quickstart
+## Install with Your AI Agent
 
-Yeni bir projeye başlarken ilk planlamayı ve `.agent-hub/STATE.md` görev kuyruğunu oluşturmak için **güçlü bir `Orchestrator` model** kullanmanız tavsiye edilir. Uygulama adımlarını `orchestrator-lock` otomatik olarak ucuz `Worker` alt ajanlarına yönlendirir.
+Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let your agent set everything up in one shot:
+
+```text
+Install Partispanya (agent-hub) in this repo:
+1. Run `pip install -e .` (do NOT install `[semantic]` unless asked — default routing needs 0 MB of local models).
+2. Run `hub init` to create `.agent-hub/` and detect the project tier.
+3. Run `hub sync --apply --profile optimized` to back up and wire MCP/hook configs cleanly (never overwrite protected global files without asking).
+4. Verify with `pytest tests/test_e2e.py -q` and `hub route "check git status only, do not edit" --json`.
+```
+
+### Classic CLI Quickstart
 
 ```bash
-# 1. Kurulum (sıfır lokal model indirmesi)
+# 1. Install (zero local model downloads)
 pip install -e .
 
-# 2. Proje iskeletini oluştur (.agent-hub/ ve tier algılama)
+# 2. Initialize project ledger (.agent-hub/) and detect tier
 hub init
 
-# 3. İstemci adaptörlerini ve hook'ları eşitle
+# 3. Sync MCP server and hook adapters (creates automatic .bak backups)
 hub sync --apply --profile optimized
 
-# 4. Yerel kontrol panelini aç (projeler, 3-rol matrisi, STATE.md, Kota X-Ray, router sinyalleri)
+# 4. Launch the local control panel (projects, roles, STATE.md, Quota X-Ray, router signals)
 hub ui
 ```
 
-> **Opsiyonel Semantic Router:** Varsayılan akışta hiçbir büyük model indirilmez. Eski ONNX/fastembed sınıflandırıcısını denemek isteyenler `pip install -e ".[semantic]"` kurup `~/.agent-hub/models/router_config.json` içinde `"routing_mode": "semantic_optional"` ayarlayabilir.
+> [!TIP]
+> When starting a new project, use a **strong `Orchestrator` model** for initial architecture planning and creating the `.agent-hub/STATE.md` task queue. Once planning is locked, `orchestrator-lock` automatically routes execution and tests to low-cost `Worker` sub-agents.
+
+> [!IMPORTANT]
+> **100% local & prompt-cache safe:** No external telemetry, no required model server, and all hooks/logs stay on your machine under `~/.agent-hub/`. Exactly **5 fixed MCP tools** (`hub_read`, `hub_exec`, `hub_search`, `hub_project`, `hub_raw`) keep the top prefix stable so API prompt caching (up to **90% input discount**) stays intact.
 
 ---
 
-## Temel Komutlar
+## Architecture
 
-- `hub route "görev metni" --json` — Deterministik sinyaller (`retry_count`, `read_only_constraint`, `active_task_inherited`, `blast_radius`) ve ana LLM için kısa `decision_policy` kartını `<1 ms`'de döndürür.
-- `hub state --seal` — `.agent-hub/state.json` ve `.agent-hub/STATE.md` defterini `git status` / `git diff --stat` ile mühürler.
-- `hub stats` — Token tasarruf ve hook telemetri özetini gösterir.
-- `hub doctor` — Kurulum, MCP bağlantıları ve hook şablonlarını doğrular.
-- `hub sync --rollback <backup-id>` — Son `hub sync --apply` yedeğine geri döner.
+```mermaid
+flowchart LR
+    U["User / Orchestrator"] --> M["5 Fixed MCP Tools<br/>hub_read · hub_exec · hub_search<br/>hub_project · hub_raw"]
+    U --> H["PreToolUse / SessionStart<br/>signal_native (&lt;2 ms)"]
+    M --> W["Single or Parallel Workers"]
+    H --> W
+    W --> WT["hub worktree<br/>.worktrees/&lt;task-id&gt; (wt/*)"]
+    WT --> S["Stop Hook Seal<br/>.agent-hub/STATE.md"]
+    S -->|"retry &gt;= 2 / &gt;= 5"| E["Expert Escalation<br/>Diagnose → Surgical Edit"]
+```
 
-## Test
+---
+
+## 3-Role Matrix & Escalation
+
+Configured per project and platform in `.agent-hub/manifest.json` (editable in `hub ui`):
+
+| Role | Responsibility | Guardrail |
+| :--- | :--- | :--- |
+| **`Orchestrator`** | Planning, architecture decisions, `.agent-hub/STATE.md` queue | `orchestrator-lock` blocks direct edits & heavy loops; delegates with `fork_context: false` |
+| **`Worker`** | Direct coding, tests, and operational commands | Fast & low-cost execution on scoped tasks |
+| **`Expert`** | Unblocking stuck tasks | `retry >= 2`: **read-only diagnosis** · `retry >= 5`: **single-point surgical edit** |
+
+### Deterministic `signal_native` Routing
+
+Instead of downloading a heavy local embedding model, `hub route` emits real engineering signals + a compact `decision_policy` card for the LLM you already have open:
+
+- `retry_count >= 2` / `>= 5` → mandatory `Expert` escalation stage
+- `read_only_constraint` (`"do not edit"`, `"report only"`, `"fixleme"`, `git status`, `log`) → forced `operational` / `light`
+- `active_task_inherited` → short continuation prompts (`"continue"`, `"devam"`, `"ok"`) inherit the active `.agent-hub/STATE.md` task
+- `blast_radius` → 1-hop `graphify-out/graph.json` impact count (or `null` when no graph exists)
+
+*(Optional legacy semantic router: install `pip install -e ".[semantic]"` and set `"routing_mode": "semantic_optional"` in `~/.agent-hub/models/router_config.json`.)*
+
+---
+
+## Parallel Workers with `hub worktree`
+
+Skip worktrees for a single `Worker`. When **2+ Workers** edit code in parallel, isolate each branch:
 
 ```bash
+hub worktree create t1-api           # creates .worktrees/t1-api on branch wt/t1-api
+hub worktree list                    # shows active worktrees, branches & dirty status
+hub worktree merge t1-api --delete   # clean --no-ff merge (aborts safely on conflict)
+hub worktree clean t1-api            # remove worktree and branch
+```
+
+---
+
+## Local Dashboard (`hub ui`)
+
+Run `hub ui` to open the lightweight local Starlette panel (no background daemon after exit):
+
+- Token savings & hook telemetry analytics
+- Project tier & 3-role matrix editor (`codex` / `antigravity` / `qwen`)
+- `.agent-hub/STATE.md` task queue & handoff seal
+- Session & Quota X-Ray (flags marathon sessions exceeding tier thresholds)
+- Live `signal_native` router simulator & adapter sync status
+
+---
+
+## Reproduce Benchmarks & Tests
+
+All headline metrics above are generated directly by [`scripts/benchmark.py`](scripts/benchmark.py) on real code paths with zero network calls:
+
+```bash
+# Re-run benchmarks on your machine
+python scripts/benchmark.py
+python scripts/benchmark.py --json
+
+# Full end-to-end test suite (real MCP stdio, hooks, worktrees, live hub ui)
 pytest tests/test_e2e.py -q
 ```
 
-Daha fazla mimari detay için [`BLUEPRINT.md`](BLUEPRINT.md) ve [`HANDOFF.md`](HANDOFF.md) dosyalarına bakın.
+Measured breakdown from `scripts/benchmark.py --json`:
+
+| Benchmark | Raw | After | Saved |
+| :--- | ---: | ---: | ---: |
+| `hub_read` unchanged re-read | 6,482 chars (~1,620 tok) | 59 chars (~15 tok) | **99.1%** |
+| `hub_exec` (`pip install` log) | 2,937 chars | 101 chars | **96.6%** |
+| `hub_exec` (`dotnet build` warnings) | 2,842 chars | 182 chars | **93.6%** |
+| `hub_exec` (80-item JSON dump) | 6,159 chars | 887 chars | **85.6%** |
+| `hub_exec` total | 11,938 chars | 1,170 chars | **90.2%** |
+| `signal_native` routing (100 runs) | — | **1.15 ms avg** (min 0.756 ms) | **0 MB model** |
+
+See [`BLUEPRINT.md`](BLUEPRINT.md) for the full design specification. Licensed under [MIT](LICENSE).

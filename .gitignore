@@ -15,11 +15,12 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
-# Local runtime state
+# Local runtime state & private session ledger
 .agent-hub/
 .omo/
 .worktrees/
 graphify-out/
+HANDOFF.md
 *.sqlite3
 *.sqlite3-journal
 *.sqlite3-wal
