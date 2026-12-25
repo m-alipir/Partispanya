@@ -306,11 +306,14 @@ def _safe_classify_task(prompt: str, file_count: int) -> dict[str, Any]:
     }
 
 
-def _safe_train_model() -> dict[str, Any]:
+def _safe_train_model(embedding_model: str | None = None) -> dict[str, Any]:
     try:
         from agent_hub.trainer import train_decision_model  # type: ignore[import-not-found]
 
-        res = train_decision_model()
+        kwargs: dict[str, Any] = {}
+        if embedding_model:
+            kwargs["embedding_model"] = embedding_model
+        res = train_decision_model(**kwargs)
         if isinstance(res, dict):
             return {"ok": True, **res}
         return {"ok": True, "result": res}
@@ -605,8 +608,47 @@ async def handle_router_simulate(request: Request) -> JSONResponse:
     return JSONResponse(_safe_classify_task(prompt, file_count))
 
 
-async def handle_router_train(_request: Request) -> JSONResponse:
-    return JSONResponse(_safe_train_model())
+async def handle_router_train(request: Request) -> JSONResponse:
+    body = await _read_json_body(request)
+    emb_model = str(body.get("embedding_model") or "").strip() or None
+    return JSONResponse(_safe_train_model(embedding_model=emb_model))
+
+
+async def handle_router_get_outcomes(request: Request) -> JSONResponse:
+    from agent_hub.telemetry import load_routing_outcomes
+
+    try:
+        limit = max(1, min(1000, int(request.query_params.get("limit", "100"))))
+    except (TypeError, ValueError):
+        limit = 100
+    items = load_routing_outcomes(limit=limit)
+    return JSONResponse({"ok": True, "count": len(items), "outcomes": items})
+
+
+async def handle_router_post_outcome(request: Request) -> JSONResponse:
+    from agent_hub.telemetry import log_routing_outcome
+
+    body = await _read_json_body(request)
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return JSONResponse({"ok": False, "error": "prompt alanı gerekli."}, status_code=400)
+    resolved_delegate_raw = body.get("resolved_delegate")
+    resolved_delegate = bool(resolved_delegate_raw) if isinstance(resolved_delegate_raw, bool) else None
+    record = log_routing_outcome(
+        prompt=prompt,
+        chosen_role=str(body.get("chosen_role") or body.get("role") or "worker"),
+        test_status=str(body.get("test_status") or "UNKNOWN"),
+        predicted_category=str(body.get("predicted_category") or ""),
+        retry_count=int(body.get("retry_count", 0) or 0),
+        file_count=int(body.get("file_count", 0) or 0),
+        tier=str(body.get("tier") or "medium"),
+        resolved_category=body.get("resolved_category"),
+        resolved_delegate=resolved_delegate,
+        model_used=str(body.get("model_used") or ""),
+        tokens_used=int(body.get("tokens_used", 0) or 0),
+        source="ui",
+    )
+    return JSONResponse({"ok": True, "outcome": record})
 
 
 async def handle_sync_status(_request: Request) -> JSONResponse:
@@ -697,6 +739,8 @@ def create_app() -> Starlette:
         Route("/api/router/config", handle_post_router_config, methods=["POST"]),
         Route("/api/router/simulate", handle_router_simulate, methods=["POST"]),
         Route("/api/router/train", handle_router_train, methods=["POST"]),
+        Route("/api/router/outcomes", handle_router_get_outcomes, methods=["GET"]),
+        Route("/api/router/outcome", handle_router_post_outcome, methods=["POST"]),
         Route("/api/sync/status", handle_sync_status, methods=["GET"]),
         Route("/api/sync/preview", handle_sync_preview, methods=["POST"]),
         Route("/api/sync/apply", handle_sync_apply, methods=["POST"]),

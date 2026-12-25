@@ -284,6 +284,10 @@ def get_telemetry_log_path() -> Path:
     return get_logs_dir() / "telemetry.jsonl"
 
 
+def get_outcomes_log_path() -> Path:
+    return get_logs_dir() / "outcomes.jsonl"
+
+
 def get_cache_db_path() -> Path:
     return get_hub_home() / "cache.sqlite3"
 

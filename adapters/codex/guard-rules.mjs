@@ -30,7 +30,7 @@ export const EDIT_TOOLS = new Set([
 ]);
 
 const HEAVY_TEST_CMD_RE =
-  /\b(?:pytest|py\.test|python(?:3)?\s+-m\s+pytest|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|npx\s+(?:vitest|jest|playwright)|cargo\s+test|go\s+test|dotnet\s+test|mvn\s+test|gradle\s+test)\b/i;
+  /\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test)\b/i;
 const DIRECT_EDIT_CMD_RE =
   /^(?:set-content|add-content|out-file|clear-content|new-item|remove-item|move-item|copy-item|tee|touch|apply_patch)(?=\s|$)|\bsed\s+-i\b|\bperl\s+-i\b|\bgit\s+(?:commit|push|reset|checkout|merge|rebase|cherry-pick|stash)\b/i;
 const REDIRECT_WRITE_RE = /(?:^|[^>&12])>{1,2}\s*(?!&|\/dev\/null\b|\$null\b)\S+/i;
@@ -314,15 +314,89 @@ function getSessionElapsedMinutes(options, projectRoot) {
   return Math.max(0, (Date.now() - startedMs) / 60000);
 }
 
+function splitRawSegments(command) {
+  const segments = [];
+  let current = "";
+  let quote = null;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    const next = i + 1 < command.length ? command[i + 1] : "";
+    const prev = i > 0 ? command[i - 1] : "";
+    if (quote) {
+      current += ch;
+      if (ch === quote && prev !== "`" && prev !== "\\") {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      const trimmed = current.trim();
+      if (trimmed) segments.push(trimmed);
+      current = "";
+      i++;
+      continue;
+    }
+    if (
+      ch === ";" ||
+      ch === "|" ||
+      ch === "\r" ||
+      ch === "\n" ||
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}"
+    ) {
+      const trimmed = current.trim();
+      if (trimmed) segments.push(trimmed);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  const trimmed = current.trim();
+  if (trimmed) segments.push(trimmed);
+  return segments;
+}
+
+function normalizeSegmentForLock(rawSeg) {
+  const trimmed = rawSeg.trim().replace(/^(?:&|\.|do|then|else)\s+/i, "").trim();
+  if (!trimmed) return "";
+  if (trimmed[0] === "'" || trimmed[0] === '"') {
+    const quote = trimmed[0];
+    let closeIdx = -1;
+    for (let i = 1; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      const prev = trimmed[i - 1];
+      if (ch === quote && prev !== "`" && prev !== "\\") {
+        closeIdx = i;
+        break;
+      }
+    }
+    if (closeIdx > 0) {
+      const inner = trimmed.slice(1, closeIdx);
+      const rest = trimmed.slice(closeIdx + 1);
+      const base = inner.split(/[\\/]/).filter(Boolean).pop() || inner;
+      return `${base}${stripQuotedLiterals(rest)}`;
+    }
+  }
+  return stripQuotedLiterals(trimmed);
+}
+
 function isHeavyOrEditCommand(command) {
   if (!command || !command.trim()) return false;
-  const stripped = stripQuotedLiterals(command);
-  const segments = splitSegments(stripped);
-  for (const seg of segments) {
+  const rawSegments = splitRawSegments(command);
+  for (const rawSeg of rawSegments) {
+    const seg = normalizeSegmentForLock(rawSeg);
     if (HEAVY_TEST_CMD_RE.test(seg) || DIRECT_EDIT_CMD_RE.test(seg)) {
       return true;
     }
   }
+  const stripped = stripQuotedLiterals(command);
   return REDIRECT_WRITE_RE.test(stripped);
 }
 
@@ -383,7 +457,7 @@ export function evaluateOrchestratorLock({ toolName = "", command = "", model = 
     return {
       blocked: true,
       rule: "orchestrator-lock",
-      reason: `Blocked by orchestrator-lock: active model '${activeModel}' cannot call direct edit tool '${toolName}'. Delegate to worker (fork_context: false).`,
+      reason: `Blocked by orchestrator-lock: active model '${activeModel}' cannot call direct edit tool '${toolName}'. Delegate to lazycodex-worker-medium (gpt-6-luna) with fork_turns="none" (fork_context: false).`,
     };
   }
 
@@ -391,7 +465,7 @@ export function evaluateOrchestratorLock({ toolName = "", command = "", model = 
     return {
       blocked: true,
       rule: "orchestrator-lock",
-      reason: `Blocked by orchestrator-lock: active model '${activeModel}' cannot run heavy test/edit shell commands directly. Delegate to worker (fork_context: false).`,
+      reason: `Blocked by orchestrator-lock: active model '${activeModel}' cannot run heavy test/edit shell commands directly. Delegate to lazycodex-worker-medium (gpt-6-luna) with fork_turns="none" (fork_context: false).`,
     };
   }
 

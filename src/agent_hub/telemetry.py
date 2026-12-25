@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from agent_hub.config import get_hooks_log_path, get_telemetry_log_path
+from agent_hub.config import get_hooks_log_path, get_outcomes_log_path, get_telemetry_log_path
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -80,6 +80,96 @@ def log_hook_event(
     }
     _append_jsonl(get_hooks_log_path(), record)
     return record
+
+
+def derive_outcome_labels(
+    predicted_category: str | None,
+    chosen_role: str | None,
+    retry_count: int = 0,
+    test_status: str = "UNKNOWN",
+    resolved_category: str | None = None,
+    resolved_delegate: bool | None = None,
+) -> tuple[str | None, bool | None]:
+    """Derive RouteLLM-style corrected (category, should_delegate) labels from real execution outcomes."""
+    valid_cats = ("operational", "standard", "architectural")
+    pred = str(predicted_category or "").strip().lower()
+    role = str(chosen_role or "").strip().lower()
+    status = str(test_status or "UNKNOWN").strip().upper()
+    retries = max(0, int(retry_count or 0))
+
+    explicit_cat = str(resolved_category or "").strip().lower()
+    if explicit_cat in valid_cats:
+        return explicit_cat, resolved_delegate
+
+    if resolved_delegate is not None:
+        derived_cat = pred if pred in valid_cats else ("architectural" if resolved_delegate else "standard")
+        return derived_cat, bool(resolved_delegate)
+
+    # Over-routed correction: Worker solved an 'architectural' task cleanly on first try
+    if role == "worker" and retries == 0 and status == "PASS" and pred == "architectural":
+        return "standard", False
+
+    # Hard-task escalation: Expert was needed or Worker hit >=2 retries
+    if role == "expert" or (role == "worker" and retries >= 2):
+        return "architectural", True
+
+    # Clean pass confirmation
+    if status == "PASS" and retries == 0 and pred in valid_cats:
+        return pred, None
+
+    return None, None
+
+
+def log_routing_outcome(
+    prompt: str,
+    chosen_role: str = "worker",
+    test_status: str = "UNKNOWN",
+    predicted_category: str = "",
+    retry_count: int = 0,
+    file_count: int = 0,
+    tier: str = "medium",
+    resolved_category: str | None = None,
+    resolved_delegate: bool | None = None,
+    model_used: str = "",
+    tokens_used: int = 0,
+    source: str = "manual",
+) -> dict[str, Any]:
+    """Append a routing outcome record (RouteLLM closed-loop feedback) to outcomes.jsonl."""
+    clean_prompt = " ".join((prompt or "").strip().split())
+    derived_cat, derived_del = derive_outcome_labels(
+        predicted_category=predicted_category,
+        chosen_role=chosen_role,
+        retry_count=retry_count,
+        test_status=test_status,
+        resolved_category=resolved_category,
+        resolved_delegate=resolved_delegate,
+    )
+    record: dict[str, Any] = {
+        "ts": datetime.now(timezone.utc).isoformat(),
+        "prompt": clean_prompt,
+        "predicted_category": str(predicted_category or "").strip().lower(),
+        "chosen_role": str(chosen_role or "").strip().lower(),
+        "model_used": str(model_used or "").strip(),
+        "retry_count": max(0, int(retry_count or 0)),
+        "file_count": max(0, int(file_count or 0)),
+        "tier": str(tier or "medium").strip().lower(),
+        "test_status": str(test_status or "UNKNOWN").strip().upper(),
+        "tokens_used": max(0, int(tokens_used or 0)),
+        "resolved_category": derived_cat,
+        "resolved_delegate": derived_del,
+        "explicit": bool(resolved_category or resolved_delegate is not None),
+        "source": str(source or "manual").strip(),
+    }
+    _append_jsonl(get_outcomes_log_path(), record)
+    return record
+
+
+def load_routing_outcomes(limit: int = 500) -> list[dict[str, Any]]:
+    """Load recent routing outcome records from outcomes.jsonl."""
+    records = _iter_jsonl(get_outcomes_log_path())
+    if limit > 0 and len(records) > limit:
+        return records[-limit:]
+    return records
 
 
 def summarize_telemetry() -> dict[str, Any]:

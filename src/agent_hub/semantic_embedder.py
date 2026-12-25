@@ -18,8 +18,24 @@ from typing import Any, Sequence
 
 from agent_hub.config import get_models_dir
 
-DEFAULT_EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+PRIMARY_EMBEDDING_MODEL = "Qwen/Qwen3-Embedding-0.6B-Q"
+FAST_EMBEDDING_MODEL = "minishlab/potion-multilingual-128M"
+LEGACY_EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+DEFAULT_EMBEDDING_MODEL = FAST_EMBEDDING_MODEL
+EMBEDDING_PRESETS: dict[str, str] = {
+    "qwen3-q": PRIMARY_EMBEDDING_MODEL,
+    "potion-multi": FAST_EMBEDDING_MODEL,
+    "minilm": LEGACY_EMBEDDING_MODEL,
+}
 EMBED_CACHE_FILENAME = "embed_cache.sqlite3"
+
+
+def resolve_embedding_model_name(name: str | None) -> str:
+    """Resolve short preset aliases to full fastembed model identifiers."""
+    if not name or not str(name).strip():
+        return DEFAULT_EMBEDDING_MODEL
+    cleaned = str(name).strip()
+    return EMBEDDING_PRESETS.get(cleaned.lower(), cleaned)
 
 _LOCK = threading.Lock()
 _EMBEDDER_CACHE: dict[str, Any] = {}
@@ -47,6 +63,7 @@ def is_fastembed_available() -> bool:
 
 def get_embedder(model_name: str = DEFAULT_EMBEDDING_MODEL) -> Any | None:
     """Load and cache the ONNX TextEmbedding model in-process, or return None on failure."""
+    model_name = resolve_embedding_model_name(model_name)
     if not is_fastembed_available():
         return None
     if model_name in _EMBEDDER_FAILED:
@@ -126,6 +143,7 @@ def embed_texts(
     use_cache: bool = True,
 ) -> Any | None:
     """Return L2-normalized float32 numpy array of shape (N, D), or None if unavailable."""
+    model_name = resolve_embedding_model_name(model_name)
     if not texts:
         return None
     try:
@@ -214,6 +232,7 @@ def embed_query(
     use_cache: bool = False,
 ) -> Any | None:
     """Embed a single query string into an L2-normalized 1D float32 numpy vector."""
+    model_name = resolve_embedding_model_name(model_name)
     mat = embed_texts([text], model_name=model_name, use_cache=use_cache)
     if mat is None or mat.shape[0] == 0:
         return None

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 READ_MAX_BYTES = 16 * 1024
@@ -51,7 +52,7 @@ VALUE_FLAGS = frozenset({
 DEFAULT_ORCHESTRATOR_PATTERNS = ("carbon", "neon", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra")
 DEFAULT_WORKER_PATTERNS = ("helium", "hydrogen", "flash", "gpt-6-luna")
 HEAVY_TEST_CMD_RE = re.compile(
-    r"\b(?:pytest|py\.test|python(?:3)?\s+-m\s+pytest|npm\s+(?:run\s+)?test|pnpm\s+(?:run\s+)?test|yarn\s+test|npx\s+(?:vitest|jest|playwright)|cargo\s+test|go\s+test|dotnet\s+test|mvn\s+test|gradle\s+test)\b",
+    r"\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test)\b",
     re.I,
 )
 DIRECT_EDIT_CMD_RE = re.compile(
@@ -209,6 +210,26 @@ def _is_orchestrator_model(model: str) -> bool:
     return any(pat in low for pat in DEFAULT_ORCHESTRATOR_PATTERNS)
 
 
+def _normalize_segment_for_lock(raw_seg: str) -> str:
+    norm = _normalize_stage(raw_seg)
+    if not norm:
+        return ""
+    if norm[0] in ("'", '"'):
+        quote = norm[0]
+        close_idx = -1
+        for i in range(1, len(norm)):
+            if norm[i] == quote and norm[i - 1] not in ("`", "\\"):
+                close_idx = i
+                break
+        if close_idx > 0:
+            inner = norm[1:close_idx]
+            rest = norm[close_idx + 1 :]
+            parts = [p for p in re.split(r"[\\/]", inner) if p]
+            base = parts[-1] if parts else inner
+            return f"{base}{_strip_quoted(rest)}"
+    return _strip_quoted(norm)
+
+
 def _evaluate_orchestrator_lock(tool_name: str, command: str, model: str) -> tuple[str, str | None, str | None]:
     if not _is_orchestrator_model(model):
         return ("allow", None, None)
@@ -221,12 +242,12 @@ def _evaluate_orchestrator_lock(tool_name: str, command: str, model: str) -> tup
         )
 
     if command.strip():
+        raw_segments = _split_quotes_aware(
+            command,
+            ("&&", "||", ";", "|", "\r", "\n", "(", ")", "{", "}"),
+        )
+        segments = [_normalize_segment_for_lock(s) for s in raw_segments if s.strip()]
         stripped = _strip_quoted(command)
-        segments = [
-            _normalize_stage(s)
-            for s in re.split(r"(?:&&|\|\||[;|\r\n(){}])+", stripped)
-            if s.strip()
-        ]
         if any(HEAVY_TEST_CMD_RE.search(seg) or DIRECT_EDIT_CMD_RE.search(seg) for seg in segments) or REDIRECT_WRITE_RE.search(stripped):
             return (
                 "deny",
@@ -374,25 +395,406 @@ def _evaluate_read_file(args: dict, cwd: str) -> dict:
     return {"decision": "allow"}
 
 
+ARCH_HEAD_LINES = 18
+MAX_STATE_LINES = 44
+
+
+def _get_hub_home() -> Path:
+    raw = os.environ.get("AGENT_HUB_HOME")
+    return Path(raw) if raw else (Path.home() / ".agent-hub")
+
+
+def _resolve_cwd(payload: dict) -> str:
+    if isinstance(payload, dict):
+        cwd = payload.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            return cwd.strip()
+        ws = payload.get("workspacePaths")
+        if isinstance(ws, list):
+            for item in ws:
+                if isinstance(item, str) and item.strip():
+                    return item.strip()
+    return os.getcwd()
+
+
+def _find_project_root(start_dir: str) -> Path | None:
+    try:
+        current = Path(start_dir).resolve()
+    except OSError:
+        current = Path(start_dir)
+    for _ in range(20):
+        if (current / ".agent-hub").is_dir():
+            return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return None
+
+
+def _read_text_safe(file_path: Path, max_lines: int = 0) -> str:
+    try:
+        if not file_path.is_file():
+            return ""
+        text = file_path.read_text(encoding="utf-8").strip()
+        if max_lines > 0 and text:
+            return "\n".join(text.splitlines()[:max_lines])
+        return text
+    except OSError:
+        return ""
+
+
+def _read_json_safe(file_path: Path) -> dict:
+    try:
+        data = json.loads(file_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def _run_git(cwd: Path, args: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=2.5,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _read_latest_telemetry_status(project_root: Path) -> dict:
+    hub_home = _get_hub_home()
+    candidates = [
+        project_root / ".agent-hub" / "telemetry.jsonl",
+        hub_home / "telemetry.jsonl",
+        hub_home / "logs" / "telemetry.jsonl",
+    ]
+    test_re = re.compile(r"\b(?:pytest|test|cargo|npm|vitest|jest)\b", re.I)
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            size = candidate.stat().st_size
+            read_size = min(size, 8192)
+            with candidate.open("rb") as fh:
+                if size > read_size:
+                    fh.seek(size - read_size)
+                chunk = fh.read(read_size).decode("utf-8", errors="ignore")
+            lines = [ln for ln in chunk.splitlines() if ln.strip()]
+            for line in reversed(lines):
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                kind = str(rec.get("type") or rec.get("event") or rec.get("tool") or "").lower()
+                cmd = str(rec.get("cmd") or rec.get("command") or "")
+                if "test" in kind or "exec" in kind or test_re.search(cmd):
+                    exit_code = rec.get("exit_code")
+                    if not isinstance(exit_code, int):
+                        exit_code = rec.get("exitCode") if isinstance(rec.get("exitCode"), int) else None
+                    status = rec.get("status")
+                    if not status:
+                        status = "passed" if exit_code == 0 else (f"failed({exit_code})" if exit_code is not None else "unknown")
+                    return {
+                        "status": str(status),
+                        "exit_code": exit_code,
+                        "cmd": cmd[:120],
+                        "ts": rec.get("ts"),
+                    }
+        except OSError:
+            continue
+    return {"status": "unknown", "exit_code": None, "cmd": "", "ts": None}
+
+
+def _build_auto_continue_directive(state: dict) -> str:
+    cp = state.get("auto_checkpoint") if isinstance(state.get("auto_checkpoint"), dict) else {}
+    git_status_short = cp.get("git_status_short")
+    git_status_list = cp.get("git_status")
+    dirty = (
+        bool(cp.get("is_dirty"))
+        or bool(cp.get("dirty"))
+        or (isinstance(git_status_short, str) and bool(git_status_short.strip()))
+        or (isinstance(git_status_list, list) and len(git_status_list) > 0)
+    )
+    last_test = cp.get("last_test") if isinstance(cp.get("last_test"), dict) else {}
+    raw_test_status = cp.get("last_test_status") or last_test.get("status") or ""
+    test_status = str(raw_test_status).lower()
+    failed_test = (
+        "fail" in test_status
+        or (isinstance(last_test.get("exit_code"), int) and last_test.get("exit_code") != 0)
+    )
+
+    if dirty or failed_test:
+        reasons = []
+        if dirty:
+            reasons.append("dirty git working tree")
+        if failed_test:
+            reasons.append(f"failed last test ({raw_test_status or 'non-zero exit'})")
+        return f"Smart Auto-Continue: Detected {' and '.join(reasons)}. Inspect and fix those first before starting new tasks."
+
+    active_raw = state.get("active_task")
+    active = active_raw if isinstance(active_raw, str) else (json.dumps(active_raw, ensure_ascii=False) if active_raw else "")
+    next_q = state.get("next_queue")
+    first_queue = ""
+    if isinstance(next_q, list) and next_q:
+        item = next_q[0]
+        first_queue = item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+    target = active or first_queue
+    if target:
+        return f"Smart Auto-Continue: Working tree is clean. Start immediately on `{target}` without asking for confirmation."
+    return "Smart Auto-Continue: Working tree is clean and no queued task is recorded."
+
+
+def _render_state_md(state: dict) -> str:
+    cp = state.get("auto_checkpoint") if isinstance(state.get("auto_checkpoint"), dict) else {}
+    locked_raw = state.get("locked_decisions")
+    locked = locked_raw[:6] if isinstance(locked_raw, list) else []
+    locked_lines = [f"- {d}" for d in locked] if locked else ["- (none)"]
+
+    status_raw = cp.get("git_status_short")
+    if isinstance(status_raw, str) and status_raw.strip():
+        status_lines = [f"- `{ln}`" for ln in status_raw.strip().splitlines()[:6]]
+    else:
+        status_lines = ["- clean"]
+
+    diff_raw = cp.get("git_diff_stat")
+    if isinstance(diff_raw, str) and diff_raw.strip():
+        diff_lines = [f"- {ln}" for ln in diff_raw.strip().splitlines()[:4]]
+    else:
+        diff_lines = ["- no unstaged diff"]
+
+    queue_raw = state.get("next_queue")
+    queue = queue_raw[:5] if isinstance(queue_raw, list) else []
+    if queue:
+        queue_lines = [
+            f"{idx + 1}. {item if isinstance(item, str) else (item.get('title') if isinstance(item, dict) and item.get('title') else json.dumps(item, ensure_ascii=False))}"
+            for idx, item in enumerate(queue)
+        ]
+    else:
+        queue_lines = ["- (empty)"]
+
+    at = state.get("active_task")
+    if isinstance(at, str):
+        active_task = at
+    elif isinstance(at, dict):
+        prefix = f"[{at['id']}] " if at.get("id") else ""
+        title = at.get("title") or "(none)"
+        retry = at.get("retry_count", 0)
+        status = at.get("status") or "idle"
+        active_task = f"{prefix}{title} (retry={retry}, status={status})"
+    else:
+        active_task = "(none)"
+
+    ts = cp.get("ts") or datetime.now(timezone.utc).isoformat()
+    branch = cp.get("git_branch") or "unknown"
+    dirty_str = "yes" if cp.get("is_dirty") else "no"
+    test_status = cp.get("last_test_status") or "UNKNOWN"
+    test_summary = f" ({cp['last_test_summary']})" if cp.get("last_test_summary") else ""
+
+    lines = [
+        "# STATE (auto-generated)",
+        f"- Updated: {ts} | Branch: {branch} | Dirty: {dirty_str}",
+        f"- Last Test/Exec: {test_status}{test_summary}",
+        "## Locked Decisions",
+        *locked_lines,
+        "## Active Task",
+        f"- {active_task}",
+        "## Next Queue",
+        *queue_lines,
+        "## Auto Checkpoint",
+        *status_lines,
+        *diff_lines,
+    ]
+    return "\n".join(lines[:MAX_STATE_LINES]) + "\n"
+
+
+def _handle_session_start(payload: dict, cwd: str) -> dict:
+    ts = datetime.now(timezone.utc).isoformat()
+    project_root = _find_project_root(cwd)
+    if project_root is None:
+        _append_log({
+            "ts": ts,
+            "agent": "antigravity",
+            "hook": "SessionStart",
+            "decision": "allow",
+            "has_state_md": False,
+            "has_arch_md": False,
+            "context_chars": 0,
+        })
+        return {}
+
+    hub_dir = project_root / ".agent-hub"
+    state_md = _read_text_safe(hub_dir / "STATE.md")
+    arch_head = _read_text_safe(hub_dir / "arch.md", ARCH_HEAD_LINES)
+    state_json = _read_json_safe(hub_dir / "state.json")
+    directive = _build_auto_continue_directive(state_json)
+
+    sections = []
+    if state_md:
+        sections.append(state_md)
+    if arch_head:
+        sections.append(f"## Arch Summary\n{arch_head}")
+    sections.append(f"## Directive\n{directive}")
+    additional_context = "\n\n".join(sections)
+
+    _append_log({
+        "ts": ts,
+        "agent": "antigravity",
+        "hook": "SessionStart",
+        "decision": "allow",
+        "has_state_md": bool(state_md),
+        "has_arch_md": bool(arch_head),
+        "context_chars": len(additional_context),
+    })
+
+    return {
+        "injectSteps": [
+            {
+                "systemMessage": {
+                    "systemMessage": additional_context,
+                }
+            }
+        ]
+    }
+
+
+def _handle_stop(payload: dict, cwd: str) -> dict:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    project_root = _find_project_root(cwd)
+    if project_root is None:
+        _append_log({
+            "ts": now_iso,
+            "agent": "antigravity",
+            "hook": "Stop",
+            "decision": "allow",
+            "dirty": False,
+            "last_test_status": "unknown",
+            "state_md": False,
+        })
+        return {"decision": "allow"}
+
+    hub_dir = project_root / ".agent-hub"
+    state_json_path = hub_dir / "state.json"
+    state_md_path = hub_dir / "STATE.md"
+
+    git_branch = _run_git(project_root, ["rev-parse", "--abbrev-ref", "HEAD"])
+    status_raw = _run_git(project_root, ["status", "--short"])
+    diff_stat_raw = _run_git(project_root, ["diff", "--stat"])
+    git_status = [ln for ln in status_raw.splitlines() if ln.strip()]
+    git_diff_stat = [ln for ln in diff_stat_raw.splitlines() if ln.strip()]
+    last_test = _read_latest_telemetry_status(project_root)
+    raw_status = str(last_test.get("status") or "")
+    if raw_status == "passed":
+        normalized_test_status = "PASS"
+    elif raw_status.startswith("failed"):
+        normalized_test_status = "FAIL"
+    else:
+        normalized_test_status = "UNKNOWN"
+
+    state = _read_json_safe(state_json_path)
+    existing_cp = state.get("auto_checkpoint") if isinstance(state.get("auto_checkpoint"), dict) else {}
+    last_outcome_sig = str(existing_cp.get("last_outcome_sig") or "")
+
+    try:
+        at = state.get("active_task") if isinstance(state.get("active_task"), dict) else None
+        title = str(at.get("title") or "").strip() if at else ""
+        status = str(at.get("status") or "").lower() if at else ""
+        retries = max(0, int(at.get("retry_count") or 0)) if at else 0
+        is_completed_pass = status in ("done", "completed") and normalized_test_status == "PASS"
+        is_escalated = retries >= 2
+        if title and (is_completed_pass or is_escalated):
+            sig = f"{at.get('id') or ''}|{title}|{status}|{retries}|{normalized_test_status}"
+            if sig != last_outcome_sig:
+                outcome_path = _get_hub_home() / "logs" / "outcomes.jsonl"
+                outcome_path.parent.mkdir(parents=True, exist_ok=True)
+                rec = {
+                    "ts": now_iso,
+                    "prompt": title,
+                    "predicted_category": "",
+                    "chosen_role": "expert" if is_escalated else "worker",
+                    "retry_count": retries,
+                    "file_count": len(at.get("target_files")) if isinstance(at.get("target_files"), list) else 0,
+                    "tier": "medium",
+                    "test_status": normalized_test_status,
+                    "resolved_category": "architectural" if is_escalated else None,
+                    "resolved_delegate": True if is_escalated else None,
+                    "explicit": False,
+                    "source": "antigravity-stop",
+                }
+                with outcome_path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                last_outcome_sig = sig
+    except Exception:
+        pass
+
+    state["auto_checkpoint"] = {
+        "ts": now_iso,
+        "git_branch": git_branch,
+        "git_status_short": "\n".join(git_status[:20]),
+        "git_diff_stat": "\n".join(git_diff_stat[:12]),
+        "is_dirty": len(git_status) > 0,
+        "last_test_status": normalized_test_status,
+        "last_test_summary": last_test.get("cmd") or "",
+        "session_warning": existing_cp.get("session_warning") or "",
+        "last_outcome_sig": last_outcome_sig,
+        "source": "antigravity-stop",
+    }
+
+    try:
+        hub_dir.mkdir(parents=True, exist_ok=True)
+        state_json_path.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        state_md_path.write_text(_render_state_md(state), encoding="utf-8")
+    except OSError:
+        pass
+
+    _append_log({
+        "ts": now_iso,
+        "agent": "antigravity",
+        "hook": "Stop",
+        "decision": "allow",
+        "dirty": len(git_status) > 0,
+        "last_test_status": raw_status or "unknown",
+        "state_md": state_md_path.is_file(),
+    })
+
+    return {"decision": "allow"}
+
+
 def main() -> None:
+    cli_args = sys.argv[1:]
     try:
         raw = sys.stdin.read()
-        if not raw.strip():
-            sys.stdout.write(json.dumps({"decision": "allow"}))
-            return
-        payload = json.loads(raw)
+        payload = json.loads(raw) if raw.strip() else {}
     except Exception:
-        sys.stdout.write(json.dumps({"decision": "allow"}))
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+
+    cwd = _resolve_cwd(payload)
+    hook_event = str(payload.get("hookEventName") or "")
+
+    if "--session-start" in cli_args or hook_event == "SessionStart":
+        sys.stdout.write(json.dumps(_handle_session_start(payload, cwd)))
         return
 
-    tool_call = payload.get("toolCall") if isinstance(payload, dict) else None
+    if "--stop" in cli_args or hook_event == "Stop":
+        sys.stdout.write(json.dumps(_handle_stop(payload, cwd)))
+        return
+
+    tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         sys.stdout.write(json.dumps({"decision": "allow"}))
         return
 
     tool_name = str(tool_call.get("name") or "")
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    cwd = str(payload.get("cwd") or os.getcwd())
     active_model = _detect_active_model(payload)
     ts = datetime.now(timezone.utc).isoformat()
 

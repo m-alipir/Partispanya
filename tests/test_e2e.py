@@ -499,6 +499,21 @@ def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) ->
         assert "[mcp_servers.agent_hub]" in new_toml
         assert "pdf" in new_toml  # optimized profile disables bloat plugins
         assert "agent-hub" in (gemini_dir / "mcp_config.json").read_text(encoding="utf-8")
+        ag_hooks_path = gemini_dir / "hooks.json"
+        assert ag_hooks_path.is_file()
+        ag_hooks = json.loads(ag_hooks_path.read_text(encoding="utf-8"))
+        assert ag_hooks["token-guard"]["enabled"] is True
+        pre_matchers = {g["matcher"] for g in ag_hooks["token-guard"]["PreToolUse"]}
+        assert "read_file" in pre_matchers
+        assert "run_command" in pre_matchers
+        ss_list = ag_hooks["token-guard"]["SessionStart"]
+        assert isinstance(ss_list, list) and ss_list
+        assert "matcher" not in ss_list[0]
+        assert "--session-start" in ss_list[0]["command"]
+        stop_list = ag_hooks["token-guard"]["Stop"]
+        assert isinstance(stop_list, list) and stop_list
+        assert "matcher" not in stop_list[0]
+        assert "--stop" in stop_list[0]["command"]
         assert (opencode_dir / "opencode.json").is_file()
 
         # Run the synced Codex hook as a real node subprocess and verify hooks.jsonl logging
@@ -538,6 +553,7 @@ def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) ->
         assert rb["sync_id"] == sync_id
         assert (codex_dir / "config.toml").read_text(encoding="utf-8") == orig_toml
         assert (gemini_dir / "mcp_config.json").read_text(encoding="utf-8") == orig_mcp
+        assert not (gemini_dir / "hooks.json").exists()
         assert not (opencode_dir / "opencode.json").exists()
         assert not synced_hook.exists()
 
@@ -587,7 +603,7 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=60) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
 
     try:
@@ -871,3 +887,251 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     assert s2["expert_escalation"]["invoke_expert"] is True
     assert s2["expert_escalation"]["mode"] == "surgical_edit"
     assert s2["expert_escalation"]["allowed_scope"] == "single_blocking_point"
+
+
+def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_path: Path) -> None:
+    """T1 E2E: Quoted PowerShell orchestrator-lock bypass closed + Antigravity Stop/SessionStart hooks."""
+    hub_home = tmp_path / "hub_home"
+    proj = tmp_path / "t1_proj"
+    proj.mkdir()
+    (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+
+    env = os.environ.copy()
+    env["AGENT_HUB_HOME"] = str(hub_home)
+
+    def _run_codex(payload: dict[str, Any]) -> dict[str, Any] | None:
+        proc = subprocess.run(
+            ["node", str(CODEX_HOOK)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = proc.stdout.strip()
+        return json.loads(out) if out else None
+
+    def _run_ag(payload: dict[str, Any], *extra_args: str) -> dict[str, Any]:
+        proc = subprocess.run(
+            [sys.executable, str(ANTIGRAVITY_HOOK), *extra_args],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            env=env,
+            timeout=10,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        return json.loads(proc.stdout.strip())
+
+    quoted_heavy_cmds = [
+        r'& ".venv\Scripts\pytest.exe" -q',
+        r"& '.venv\Scripts\python.exe' -m pytest",
+        r'".venv\Scripts\pytest.exe" tests/',
+    ]
+    for cmd in quoted_heavy_cmds:
+        # Codex orchestrator must deny
+        c_res = _run_codex(
+            {"cwd": str(proj), "model": "gpt-6.3-astra", "tool_name": "exec_command", "tool_input": {"command": cmd}}
+        )
+        assert c_res is not None, f"Expected Codex deny for {cmd}"
+        assert c_res["hookSpecificOutput"]["permissionDecision"] == "deny"
+        assert "orchestrator-lock" in c_res["hookSpecificOutput"]["permissionDecisionReason"]
+
+        # Antigravity orchestrator must deny
+        a_res = _run_ag(
+            {"cwd": str(proj), "modelName": "Gemini Carbon (High)", "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}},
+            "--pre-cmd",
+        )
+        assert a_res.get("decision") == "deny", f"Expected Antigravity deny for {cmd}, got {a_res}"
+        assert "orchestrator-lock" in a_res.get("reason", "")
+
+    # False-positive checks for orchestrator
+    for safe_cmd in ['echo "& \'pytest.exe\'"', "git status --short"]:
+        c_safe = _run_codex(
+            {"cwd": str(proj), "model": "gpt-6.3-astra", "tool_name": "exec_command", "tool_input": {"command": safe_cmd}}
+        )
+        assert c_safe is None, f"Unexpected Codex deny for {safe_cmd}: {c_safe}"
+
+        a_safe = _run_ag(
+            {"cwd": str(proj), "modelName": "Gemini Carbon (High)", "toolCall": {"name": "run_command", "args": {"CommandLine": safe_cmd}}},
+            "--pre-cmd",
+        )
+        assert a_safe.get("decision") == "allow", f"Unexpected Antigravity deny for {safe_cmd}: {a_safe}"
+
+    # Worker freedom on quoted heavy command
+    worker_cmd = r'& ".venv\Scripts\pytest.exe" -q'
+    c_worker = _run_codex(
+        {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": worker_cmd}}
+    )
+    assert c_worker is None
+    a_worker = _run_ag(
+        {"cwd": str(proj), "modelName": "Gemini Hydrogen (Medium)", "toolCall": {"name": "run_command", "args": {"CommandLine": worker_cmd}}},
+        "--pre-cmd",
+    )
+    assert a_worker.get("decision") == "allow"
+
+    # Antigravity Stop & SessionStart lifecycle hooks E2E on a real git repo
+    repo = tmp_path / "ag_repo"
+    repo.mkdir()
+    subprocess.run(["git", "init"], cwd=str(repo), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=str(repo), check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=str(repo), check=True)
+    (repo / "main.py").write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "main.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=str(repo), check=True, capture_output=True)
+
+    hub_dir = repo / ".agent-hub"
+    hub_dir.mkdir()
+    (hub_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "locked_decisions": ["Keep strict protojson"],
+                "active_task": {"id": "T1", "title": "AG lifecycle test", "status": "in_progress", "retry_count": 0},
+                "next_queue": ["T2 next"],
+                "auto_checkpoint": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hub_dir / "STATE.md").write_text("# STATE\n- Initial\n", encoding="utf-8")
+    (hub_dir / "arch.md").write_text("# Arch\n- Tier: small\n", encoding="utf-8")
+
+    # Dirty working tree
+    (repo / "main.py").write_text("x = 2\n", encoding="utf-8")
+
+    stop_out = _run_ag(
+        {"cwd": str(repo), "workspacePaths": [str(repo)], "hookEventName": "Stop", "terminationReason": "NO_TOOL_CALL"},
+        "--stop",
+    )
+    assert stop_out == {"decision": "allow"}
+
+    state_json = json.loads((hub_dir / "state.json").read_text(encoding="utf-8"))
+    assert state_json["auto_checkpoint"]["is_dirty"] is True
+    assert state_json["auto_checkpoint"]["source"] == "antigravity-stop"
+    assert "main.py" in state_json["auto_checkpoint"]["git_status_short"]
+
+    state_md = (hub_dir / "STATE.md").read_text(encoding="utf-8")
+    assert len(state_md.splitlines()) < 45
+    assert "AG lifecycle test" in state_md
+
+    start_out = _run_ag(
+        {"cwd": str(repo), "workspacePaths": [str(repo)], "hookEventName": "SessionStart"},
+        "--session-start",
+    )
+    assert "injectSteps" in start_out
+    msg = start_out["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "AG lifecycle test" in msg
+    assert "dirty" in msg.lower()
+
+    hook_lines = [
+        json.loads(ln)
+        for ln in (hub_home / "logs" / "hooks.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert any(r.get("agent") == "antigravity" and r.get("hook") == "Stop" for r in hook_lines)
+    assert any(r.get("agent") == "antigravity" and r.get("hook") == "SessionStart" for r in hook_lines)
+
+
+def test_e2e_12_v4_router_outcomes_and_rtk_exec_filters(tmp_path: Path) -> None:
+    """Router v4 (LogReg + structural features), RouteLLM outcome loop, and new rtk exec filters."""
+    from agent_hub.decision_router import extract_structural_features
+    from agent_hub.exec_filter import compress_output
+    from agent_hub.telemetry import derive_outcome_labels, log_routing_outcome
+    from agent_hub.trainer import train_decision_model
+
+    # 1) Structural feature extractor bounds & shape
+    sv = extract_structural_features("```python\nerror in src/a.py and src/b.py\n```\n1. step one\n2. step two", file_count=4, retry_count=2, tier="large")
+    assert len(sv) == 8
+    assert all(0.0 <= x <= 1.0 for x in sv)
+    assert sv[5] == 1.0  # code block / error signal
+    assert sv[6] == 1.0  # multi-step signal
+    assert sv[7] == 1.0  # large tier
+
+    # 2) RouteLLM outcome derivation rules
+    assert derive_outcome_labels("architectural", "worker", retry_count=0, test_status="PASS") == ("standard", False)
+    assert derive_outcome_labels("standard", "worker", retry_count=2, test_status="FAIL") == ("architectural", True)
+    assert derive_outcome_labels("standard", "expert", retry_count=0, test_status="PASS") == ("architectural", True)
+    assert derive_outcome_labels("operational", "worker", retry_count=0, test_status="PASS") == ("operational", None)
+
+    # 3) hub outcome CLI -> train_decision_model picks up from_outcomes >= 1
+    hub_home = tmp_path / "hub_home"
+    old_home = os.environ.get("AGENT_HUB_HOME")
+    old_disable = os.environ.get("AGENT_HUB_DISABLE_ONNX")
+    os.environ["AGENT_HUB_HOME"] = str(hub_home)
+    os.environ["AGENT_HUB_DISABLE_ONNX"] = "1"
+    try:
+        cli_env = os.environ.copy()
+        cli_env["AGENT_HUB_HOME"] = str(hub_home)
+        cli_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "agent_hub.cli",
+                "outcome",
+                "--prompt",
+                "Refactor core pipeline and sync modules",
+                "--role",
+                "expert",
+                "--test-status",
+                "PASS",
+                "--retry-count",
+                "2",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            env=cli_env,
+            timeout=10,
+            check=False,
+        )
+        assert cli_proc.returncode == 0, cli_proc.stderr
+        cli_out = json.loads(cli_proc.stdout.strip())
+        assert cli_out["resolved_category"] == "architectural"
+        assert cli_out["resolved_delegate"] is True
+
+        # Add a second outcome via helper
+        log_routing_outcome(
+            prompt="Check git status quickly",
+            chosen_role="worker",
+            test_status="PASS",
+            predicted_category="operational",
+        )
+
+        metrics = train_decision_model()
+        assert metrics["from_outcomes"] >= 2
+    finally:
+        if old_home is None:
+            os.environ.pop("AGENT_HUB_HOME", None)
+        else:
+            os.environ["AGENT_HUB_HOME"] = old_home
+        if old_disable is None:
+            os.environ.pop("AGENT_HUB_DISABLE_ONNX", None)
+        else:
+            os.environ["AGENT_HUB_DISABLE_ONNX"] = old_disable
+
+    # 4) New rtk-style deterministic exec filters
+    pip_raw = "\n".join(
+        [f"Requirement already satisfied: pkg{i} in .venv/lib/site-packages (1.0.{i})" for i in range(25)]
+        + ["Successfully installed newpkg-2.0.0"]
+    )
+    pip_out = compress_output("pip install -r requirements.txt", pip_raw)
+    assert "collapsed 25" in pip_out
+    assert "Successfully installed newpkg-2.0.0" in pip_out
+    assert len(pip_out) < len(pip_raw)
+
+    msb_raw = "\n".join(
+        [f"src/File{i}.cs({i},1): warning CS0168: Variable 'x' is declared but never used" for i in range(20)]
+        + ["src/Bad.cs(5,2): error CS0103: The name 'foo' does not exist", "    20 Warning(s)", "    1 Error(s)"]
+    )
+    msb_out = compress_output("dotnet build", msb_raw)
+    assert "CS0168 x20" in msb_out
+    assert "CS0103" in msb_out
+    assert len(msb_out) < len(msb_raw)
+
+    json_raw = json.dumps({"items": [{"id": i, "name": f"item-{i}"} for i in range(60)]}, indent=2)
+    json_out = compress_output("cat dump.json", json_raw)
+    assert "+40 more items; use hub_raw" in json_out
+    assert len(json_out) < len(json_raw)

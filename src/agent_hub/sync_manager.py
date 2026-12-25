@@ -115,6 +115,18 @@ class SyncTargets:
         return self.antigravity_dir / "mcp_config.json"
 
     @property
+    def antigravity_hooks_dir(self) -> Path:
+        return self.antigravity_dir / "hooks"
+
+    @property
+    def antigravity_hooks_json_path(self) -> Path:
+        return self.antigravity_dir / "hooks.json"
+
+    @property
+    def antigravity_installed_guard_path(self) -> Path:
+        return self.antigravity_hooks_dir / "token_guard.py"
+
+    @property
     def antigravity_template_path(self) -> Path:
         return self.resolved_adapters_dir / "antigravity" / "token_guard.py"
 
@@ -197,23 +209,60 @@ def _toml_str(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _format_antigravity_guard_command(guard_path: Path, flag: str) -> str:
+    path_str = guard_path.as_posix()
+    if " " in path_str:
+        path_str = f'"{path_str}"'
+    return f"python {path_str} {flag}"
+
+
+def _build_antigravity_token_guard_block(guard_path: Path) -> dict[str, Any]:
+    return {
+        "enabled": True,
+        "PreToolUse": [
+            {
+                "matcher": "read_file",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": _format_antigravity_guard_command(guard_path, "--pre-read"),
+                        "timeout": 5,
+                    }
+                ],
+            },
+            {
+                "matcher": "run_command",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": _format_antigravity_guard_command(guard_path, "--pre-cmd"),
+                        "timeout": 5,
+                    }
+                ],
+            },
+        ],
+        "SessionStart": [
+            {
+                "type": "command",
+                "command": _format_antigravity_guard_command(guard_path, "--session-start"),
+                "timeout": 5,
+            }
+        ],
+        "Stop": [
+            {
+                "type": "command",
+                "command": _format_antigravity_guard_command(guard_path, "--stop"),
+                "timeout": 5,
+            }
+        ],
+    }
+
+
 def _build_antigravity_manual_snippet(targets: SyncTargets) -> dict[str, Any]:
     template_path = targets.antigravity_template_path
-    py_cmd = targets.resolved_python
+    installed_path = targets.antigravity_installed_guard_path
     hooks_fragment = {
-        "hooks": {
-            "PreToolUse": [
-                {
-                    "matcher": "run_command|read_file",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": f'"{py_cmd}" "{template_path}"',
-                        }
-                    ],
-                }
-            ]
-        }
+        "token-guard": _build_antigravity_token_guard_block(installed_path),
     }
     return {
         "protected": True,
@@ -222,6 +271,7 @@ def _build_antigravity_manual_snippet(targets: SyncTargets) -> dict[str, Any]:
             "automatically. Copy the template manually and merge the hooks.json fragment."
         ),
         "template_path": str(template_path),
+        "copy_command": f'Copy-Item "{template_path}" "{installed_path}" -Force',
         "hooks_json": hooks_fragment,
     }
 
@@ -396,6 +446,91 @@ def _load_json_object(path: Path) -> dict[str, Any]:
     return data
 
 
+def _upsert_antigravity_pre_tool_group(
+    groups: list[Any],
+    matcher: str,
+    cmd_str: str,
+) -> list[Any]:
+    handler = {"type": "command", "command": cmd_str, "timeout": 5}
+    for group in groups:
+        if isinstance(group, dict) and group.get("matcher") == matcher:
+            inner = group.get("hooks")
+            if not isinstance(inner, list):
+                inner = []
+            replaced = False
+            for idx, item in enumerate(inner):
+                if isinstance(item, dict) and "token_guard.py" in str(item.get("command", "")):
+                    inner[idx] = handler
+                    replaced = True
+                    break
+            if not replaced:
+                inner.append(handler)
+            group["hooks"] = inner
+            return groups
+    groups.append({"matcher": matcher, "hooks": [handler]})
+    return groups
+
+
+def _upsert_antigravity_flat_handler(
+    handlers: list[Any],
+    cmd_str: str,
+    flag: str,
+) -> list[Any]:
+    handler = {"type": "command", "command": cmd_str, "timeout": 5}
+    for idx, item in enumerate(handlers):
+        if isinstance(item, dict):
+            existing_cmd = str(item.get("command", ""))
+            if "token_guard.py" in existing_cmd and flag in existing_cmd:
+                handlers[idx] = handler
+                return handlers
+    handlers.append(handler)
+    return handlers
+
+
+def _update_antigravity_hooks_json(existing_path: Path, guard_path: Path) -> str:
+    data = _load_json_object(existing_path)
+    tg = data.get("token-guard")
+    if not isinstance(tg, dict):
+        tg = {}
+    tg["enabled"] = True
+
+    pre_tool = tg.get("PreToolUse")
+    if not isinstance(pre_tool, list):
+        pre_tool = []
+    pre_tool = _upsert_antigravity_pre_tool_group(
+        pre_tool,
+        "read_file",
+        _format_antigravity_guard_command(guard_path, "--pre-read"),
+    )
+    pre_tool = _upsert_antigravity_pre_tool_group(
+        pre_tool,
+        "run_command",
+        _format_antigravity_guard_command(guard_path, "--pre-cmd"),
+    )
+    tg["PreToolUse"] = pre_tool
+
+    session_start = tg.get("SessionStart")
+    if not isinstance(session_start, list):
+        session_start = []
+    tg["SessionStart"] = _upsert_antigravity_flat_handler(
+        session_start,
+        _format_antigravity_guard_command(guard_path, "--session-start"),
+        "--session-start",
+    )
+
+    stop_handlers = tg.get("Stop")
+    if not isinstance(stop_handlers, list):
+        stop_handlers = []
+    tg["Stop"] = _upsert_antigravity_flat_handler(
+        stop_handlers,
+        _format_antigravity_guard_command(guard_path, "--stop"),
+        "--stop",
+    )
+
+    data["token-guard"] = tg
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
 def _update_antigravity_mcp_json(existing_path: Path, python_executable: str) -> str:
     data = _load_json_object(existing_path)
     servers = data.get("mcpServers")
@@ -481,6 +616,17 @@ def _plan_writes(
                 agent="antigravity",
                 target_path=ag_path,
                 new_bytes=updated.encode("utf-8"),
+            )
+        )
+        ag_hooks_path = targets.antigravity_hooks_json_path
+        ag_hooks_updated = _update_antigravity_hooks_json(
+            ag_hooks_path, targets.antigravity_installed_guard_path
+        )
+        planned.append(
+            _PlannedWrite(
+                agent="antigravity",
+                target_path=ag_hooks_path,
+                new_bytes=ag_hooks_updated.encode("utf-8"),
             )
         )
 
@@ -593,6 +739,7 @@ def _agent_status(agent: str, targets: SyncTargets, profile: str) -> dict[str, A
         info["hooks_dir"] = str(targets.codex_hooks_dir)
     elif agent == "antigravity":
         info["config_path"] = str(targets.antigravity_mcp_config_path)
+        info["hooks_json_path"] = str(targets.antigravity_hooks_json_path)
         info["token_guard_protected"] = True
         info["manual_snippet"] = _build_antigravity_manual_snippet(targets)
     elif agent == "opencode":

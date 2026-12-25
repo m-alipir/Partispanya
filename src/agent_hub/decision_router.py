@@ -363,16 +363,56 @@ def save_router_config(cfg: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+STRUCT_FEATURE_DIM = 8
+STRUCT_FEATURE_SCALE = 0.35
+_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/][^\s\"'`]+|[.\w-]+(?:[\\/][.\w-]+)+|\b[\w-]+\.(?:py|mjs|js|ts|tsx|cs|json|md|toml|yaml|yml)\b)")
+_ERROR_SIGNAL_RE = re.compile(
+    r"\b(?:error|exception|traceback|failed|failure|crash|bug|deadlock|race condition|hata|çökme|kırık)\b",
+    re.I,
+)
+_MULTI_STEP_RE = re.compile(
+    r"(?:\b(?:and then|after that|step \d|first.*then|sonra|ardından|hem\s+.+\s+hem)\b|\n\s*(?:\d+\.|[-*])\s+)",
+    re.I | re.S,
+)
+
+
+def extract_structural_features(
+    text: str,
+    file_count: int = 0,
+    retry_count: int = 0,
+    tier: str = "medium",
+) -> list[float]:
+    """Extract 8 bounded [0, 1] structural task signals for the hybrid router head."""
+    raw = text or ""
+    path_hits = len(_PATH_RE.findall(raw))
+    eff_files = max(0, int(file_count or 0), path_hits)
+    eff_retries = max(0, int(retry_count or 0))
+    tier_val = {"small": 0.0, "medium": 0.5, "large": 1.0}.get(str(tier or "medium").lower(), 0.5)
+    return [
+        min(math.log1p(len(raw)) / 7.0, 1.0),
+        min(len(raw.split()) / 60.0, 1.0),
+        min(path_hits / 5.0, 1.0),
+        min(eff_files / 15.0, 1.0),
+        min(eff_retries / 5.0, 1.0),
+        1.0 if ("```" in raw or _ERROR_SIGNAL_RE.search(raw)) else 0.0,
+        1.0 if _MULTI_STEP_RE.search(raw) else 0.0,
+        tier_val,
+    ]
+
+
 def _decode_semantic_head(raw_head: dict[str, Any]) -> dict[str, Any] | None:
     try:
         import numpy as np
         from agent_hub.semantic_embedder import decode_matrix_b64
 
+        centroids = decode_matrix_b64(raw_head["centroids"])
+        head_type = str(raw_head.get("head_type") or "ridge_hybrid")
+        default_temp = 1.0 if head_type == "logreg_hybrid" else 0.15
         return {
             "classes": list(raw_head["classes"]),
             "W": decode_matrix_b64(raw_head["W"]),
             "b": np.asarray(raw_head["b"], dtype=np.float32),
-            "centroids": decode_matrix_b64(raw_head["centroids"]),
+            "centroids": centroids,
             "exemplar_X": decode_matrix_b64(raw_head["exemplar_X"]),
             "exemplar_y": np.asarray(raw_head["exemplar_y"], dtype=np.int64),
             "exemplar_w": np.asarray(raw_head["exemplar_w"], dtype=np.float32),
@@ -380,6 +420,11 @@ def _decode_semantic_head(raw_head: dict[str, Any]) -> dict[str, Any] | None:
             "knn_temp": float(raw_head.get("knn_temp", 0.05)),
             "centroid_temp": float(raw_head.get("centroid_temp", 0.07)),
             "blend": list(raw_head.get("blend", [0.55, 0.35, 0.10])),
+            "emb_dim": int(raw_head.get("emb_dim", centroids.shape[1])),
+            "struct_dim": int(raw_head.get("struct_dim", 0)),
+            "struct_scale": float(raw_head.get("struct_scale", STRUCT_FEATURE_SCALE)),
+            "logit_temp": float(raw_head.get("logit_temp", default_temp)),
+            "head_type": head_type,
         }
     except Exception:
         return None
@@ -490,13 +535,27 @@ def _score_cold_start(norm_text: str, words: list[str]) -> tuple[dict[str, float
     return scores, op_guard, arch_signal
 
 
-def _predict_semantic_head(head: dict[str, Any], q_vec: Any) -> dict[str, float]:
+def _predict_semantic_head(
+    head: dict[str, Any],
+    q_vec: Any,
+    struct_vec: list[float] | None = None,
+) -> dict[str, float]:
     import numpy as np
 
     classes: list[str] = head["classes"]
     c = len(classes)
 
-    logits = (q_vec @ head["W"] + head["b"]) / 0.15
+    struct_dim = int(head.get("struct_dim", 0) or 0)
+    if struct_dim > 0 and struct_vec is not None and len(struct_vec) == struct_dim:
+        s_arr = np.asarray(struct_vec, dtype=np.float32) * float(head.get("struct_scale", STRUCT_FEATURE_SCALE))
+        lin_vec = np.concatenate([q_vec, s_arr])
+    elif struct_dim > 0 and head["W"].shape[0] == q_vec.shape[0] + struct_dim:
+        lin_vec = np.concatenate([q_vec, np.zeros((struct_dim,), dtype=np.float32)])
+    else:
+        lin_vec = q_vec
+
+    logit_temp = max(float(head.get("logit_temp", 0.15)), 1e-4)
+    logits = (lin_vec @ head["W"] + head["b"]) / logit_temp
     logits = logits - float(np.max(logits))
     exp_l = np.exp(np.clip(logits, -50.0, 0.0))
     log_probs = exp_l / max(float(np.sum(exp_l)), 1e-12)
@@ -530,6 +589,9 @@ def _predict_semantic_head(head: dict[str, Any], q_vec: Any) -> dict[str, float]
 def _predict_semantic(
     model: dict[str, Any],
     text: str,
+    file_count: int = 0,
+    retry_count: int = 0,
+    tier: str = "medium",
 ) -> tuple[dict[str, float] | None, float | None]:
     """Run single ONNX embedding forward pass and return (class_probs, delegate_prob)."""
     from agent_hub.semantic_embedder import DEFAULT_EMBEDDING_MODEL, embed_query
@@ -542,11 +604,16 @@ def _predict_semantic(
     if q_vec is None:
         return None, None
 
-    cat_probs = _predict_semantic_head(cat_head, q_vec)
+    expected_dim = int(cat_head.get("emb_dim", cat_head["centroids"].shape[1]))
+    if q_vec.shape[0] != expected_dim:
+        return None, None
+
+    struct_vec = extract_structural_features(text, file_count=file_count, retry_count=retry_count, tier=tier)
+    cat_probs = _predict_semantic_head(cat_head, q_vec, struct_vec=struct_vec)
     del_prob: float | None = None
     del_head = model.get("_decoded_delegation_head")
     if isinstance(del_head, dict):
-        d_probs = _predict_semantic_head(del_head, q_vec)
+        d_probs = _predict_semantic_head(del_head, q_vec, struct_vec=struct_vec)
         del_prob = float(d_probs.get("delegate", 0.5))
     return cat_probs, del_prob
 
@@ -788,7 +855,13 @@ def classify_task(
         and trained_model.get("algorithm") == "semantic_router_onnx"
         and text.strip()
     ):
-        sem_probs, sem_del_prob = _predict_semantic(trained_model, text)
+        sem_probs, sem_del_prob = _predict_semantic(
+            trained_model,
+            text,
+            file_count=effective_file_count,
+            retry_count=retry_count,
+            tier="medium",
+        )
         if sem_probs is not None:
             model_source = "trained"
             learned_delegate_prob = sem_del_prob

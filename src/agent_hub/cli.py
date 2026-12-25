@@ -33,7 +33,7 @@ from agent_hub.sync_manager import (
     preview_sync,
     rollback_sync,
 )
-from agent_hub.telemetry import summarize_telemetry
+from agent_hub.telemetry import log_routing_outcome, summarize_telemetry
 from agent_hub.trainer import export_unlabeled_prompts, train_decision_model
 
 
@@ -181,11 +181,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_train(args: argparse.Namespace) -> int:
-    metrics = train_decision_model(
-        sessions_dir=args.sessions_dir,
-        telemetry_path=args.telemetry,
-        gold_file=args.gold_file,
-    )
+    kwargs: dict[str, Any] = {
+        "sessions_dir": args.sessions_dir,
+        "telemetry_path": args.telemetry,
+        "gold_file": args.gold_file,
+    }
+    if getattr(args, "embedding_model", None):
+        kwargs["embedding_model"] = args.embedding_model
+    metrics = train_decision_model(**kwargs)
     if args.json:
         print(json.dumps(metrics, indent=2, ensure_ascii=False))
         return 0
@@ -196,11 +199,40 @@ def _cmd_train(args: argparse.Namespace) -> int:
     print(
         f"  Samples total   : {metrics.get('samples_total', 0)} "
         f"(seeds={metrics.get('from_seeds', 0)}, gold={metrics.get('from_gold', 0)}, "
+        f"outcomes={metrics.get('from_outcomes', 0)}, "
         f"sessions={metrics.get('from_sessions', 0)}, telemetry={metrics.get('from_telemetry', 0)})"
     )
     print(f"  CV accuracy     : {float(metrics.get('cv_accuracy', metrics.get('accuracy', 0.0))) * 100:.1f}%")
     print(f"  Avg latency     : {metrics.get('avg_latency_ms', 0.0):.3f} ms")
     print(f"  Model path      : {metrics.get('model_path', '')}")
+    return 0
+
+
+def _cmd_outcome(args: argparse.Namespace) -> int:
+    resolved_delegate: bool | None = None
+    if args.resolved_delegate == "true":
+        resolved_delegate = True
+    elif args.resolved_delegate == "false":
+        resolved_delegate = False
+
+    record = log_routing_outcome(
+        prompt=args.prompt,
+        chosen_role=args.role,
+        test_status=args.test_status,
+        predicted_category=args.predicted_category,
+        retry_count=args.retry_count,
+        file_count=args.file_count,
+        tier=args.tier,
+        resolved_category=args.resolved_category,
+        resolved_delegate=resolved_delegate,
+        model_used=args.model_used,
+        tokens_used=args.tokens_used,
+        source="cli",
+    )
+    if args.json:
+        print(json.dumps(record, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Recorded outcome: resolved_category={record['resolved_category']} resolved_delegate={record['resolved_delegate']}")
     return 0
 
 
@@ -328,8 +360,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_train.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
     p_train.add_argument("--telemetry", default=None, help="Optional telemetry.jsonl path.")
     p_train.add_argument("--gold-file", default=None, help="Optional gold_training.jsonl path (default: ~/.agent-hub/models/gold_training.jsonl).")
+    p_train.add_argument("--embedding-model", default=None, help="Embedding preset (qwen3-q, potion-multi, minilm) or full model id.")
     p_train.add_argument("--json", action="store_true", help="Output training metrics as JSON.")
     p_train.set_defaults(func=_cmd_train)
+
+    p_out = sub.add_parser("outcome", help="Record a RouteLLM closed-loop routing outcome for future hub train runs.")
+    p_out.add_argument("--prompt", required=True, help="Task prompt text.")
+    p_out.add_argument("--role", default="worker", choices=["orchestrator", "worker", "expert"], help="Role that executed the task.")
+    p_out.add_argument("--test-status", default="UNKNOWN", help="Test outcome (PASS, FAIL, UNKNOWN).")
+    p_out.add_argument("--predicted-category", default="", help="Router's initial predicted category.")
+    p_out.add_argument("--retry-count", type=int, default=0, help="Number of retries needed.")
+    p_out.add_argument("--file-count", type=int, default=0, help="Number of files involved.")
+    p_out.add_argument("--tier", default="medium", choices=["small", "medium", "large"], help="Project tier.")
+    p_out.add_argument("--resolved-category", default=None, choices=["operational", "standard", "architectural"], help="Explicit corrected category.")
+    p_out.add_argument("--resolved-delegate", default=None, choices=["true", "false"], help="Explicit corrected delegation label.")
+    p_out.add_argument("--model-used", default="", help="Model name actually used.")
+    p_out.add_argument("--tokens-used", type=int, default=0, help="Approximate tokens consumed.")
+    p_out.add_argument("--json", action="store_true", help="Output recorded outcome as JSON.")
+    p_out.set_defaults(func=_cmd_outcome)
 
     p_exp = sub.add_parser("export-prompts", help="Extract clean unique user prompts (<80KB) from Codex sessions for Teacher labeling.")
     p_exp.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")

@@ -187,6 +187,42 @@ async function main() {
 
   const state = readJson(stateJsonPath);
   const existingCp = state.auto_checkpoint && typeof state.auto_checkpoint === "object" ? state.auto_checkpoint : {};
+  let lastOutcomeSig = typeof existingCp.last_outcome_sig === "string" ? existingCp.last_outcome_sig : "";
+
+  try {
+    const at = state.active_task && typeof state.active_task === "object" ? state.active_task : null;
+    const title = at && typeof at.title === "string" ? at.title.trim() : "";
+    const status = at ? String(at.status || "").toLowerCase() : "";
+    const retries = at ? Math.max(0, Number(at.retry_count || 0)) : 0;
+    const isCompletedPass = (status === "done" || status === "completed") && normalizedTestStatus === "PASS";
+    const isEscalated = retries >= 2;
+    if (title && (isCompletedPass || isEscalated)) {
+      const sig = `${at.id || ""}|${title}|${status}|${retries}|${normalizedTestStatus}`;
+      if (sig !== lastOutcomeSig) {
+        const outcomePath = path.join(getHubHome(), "logs", "outcomes.jsonl");
+        fs.mkdirSync(path.dirname(outcomePath), { recursive: true });
+        const rec = {
+          ts: nowIso,
+          prompt: title,
+          predicted_category: "",
+          chosen_role: isEscalated ? "expert" : "worker",
+          retry_count: retries,
+          file_count: Array.isArray(at.target_files) ? at.target_files.length : 0,
+          tier: "medium",
+          test_status: normalizedTestStatus,
+          resolved_category: isEscalated ? "architectural" : null,
+          resolved_delegate: isEscalated ? true : null,
+          explicit: false,
+          source: "codex-stop",
+        };
+        fs.appendFileSync(outcomePath, `${JSON.stringify(rec)}\n`, "utf8");
+        lastOutcomeSig = sig;
+      }
+    }
+  } catch {
+    // Outcome logging must never break the Stop hook.
+  }
+
   state.auto_checkpoint = {
     ts: nowIso,
     git_branch: gitBranch,
@@ -196,6 +232,7 @@ async function main() {
     last_test_status: normalizedTestStatus,
     last_test_summary: lastTest.cmd || "",
     session_warning: existingCp.session_warning || "",
+    last_outcome_sig: lastOutcomeSig,
     source: "codex-stop",
   };
 

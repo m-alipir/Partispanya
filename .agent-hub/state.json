@@ -1,0 +1,64 @@
+{
+  "locked_decisions": [
+    "5 sabit MCP aracı (hub_read, hub_exec, hub_search, hub_project, hub_raw) ve sabit üst prefix korunur; API prompt cache bozulmaz.",
+    "Orchestrator lock kalır; yönlendirme mesajları lazycodex-worker-medium (gpt-6-luna), fork_turns=\"none\" ve fork_context: false içerir.",
+    "Expert escalation iki kademelidir: retry>=2 salt-okunur teşhis, retry>=5 dar cerrahi düzeltme.",
+    "AGENTS.md dosyaları ve global Antigravity token_guard.py kullanıcı talimatı olmadan değiştirilmez.",
+    "Canlı semantic router modeli Qwen/Qwen3-Embedding-0.6B-Q; gold holdout ayrı tutulur ve eğitimden çıkarılır."
+  ],
+  "active_task": {
+    "id": "T3b",
+    "title": "Gold corpus curation, independent evaluation, and live decision model selection",
+    "target_files": [
+      "adapters/codex/guard-rules.mjs",
+      ".agent-hub/state.json",
+      ".agent-hub/STATE.md",
+      "HANDOFF.md"
+    ],
+    "acceptance_criteria": [
+      "Training corpus 240 rows balanced at 80 per category; separate real holdout 30 rows at 10 per category; overlap 0",
+      "Qwen3-q 5-fold OOF 208/240 (86.67%); independent holdout 16/30 (53.33%)",
+      "Qwen3-q left in live decision_model.json; average CLI latency 1690.62 ms; standard holdout class 1/10",
+      "Optimized live sync applied to Codex, Antigravity, and OpenCode without writing protected token_guard.py",
+      "tests/test_e2e.py passes 12/12"
+    ],
+    "retry_count": 1,
+    "status": "completed"
+  },
+  "next_queue": [
+    {
+      "id": "T3c",
+      "title": "hub UI real-session usage and visual acceptance",
+      "status": "queued"
+    }
+  ],
+  "auto_checkpoint": {
+    "ts": "2026-12-25T15:23:53.219589+00:00",
+    "git_branch": "main",
+    "git_status_short": "",
+    "git_diff_stat": "",
+    "is_dirty": false,
+    "last_test_status": "passed",
+    "last_test_summary": ".venv\\Scripts\\python.exe -m pytest tests/test_e2e.py -q — 12 passed",
+    "session_warning": "",
+    "last_outcome_sig": "",
+    "source": "t3b-worker"
+  },
+  "completed_tasks": [
+    {
+      "id": "T1",
+      "status": "completed",
+      "title": "Hook lock text and optimized live sync"
+    },
+    {
+      "id": "T2",
+      "status": "completed",
+      "title": "Project setup and agent-hub connection work"
+    },
+    {
+      "id": "T3b",
+      "status": "completed",
+      "title": "Clean gold corpus, fixed real holdout, two-model evaluation, and live model selection"
+    }
+  ]
+}

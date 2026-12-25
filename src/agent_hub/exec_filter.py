@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -516,6 +517,98 @@ def _collapse_whitespace(output: str) -> str:
     return "\n".join(out)
 
 
+_INSTALL_NOISE_RE = re.compile(
+    r"^(?:Requirement already satisfied:|Using cached |Downloading |Collecting |Preparing metadata|Getting requirements|Installing build dependencies|Building wheel|added \d+ packages|up to date in )",
+    re.I,
+)
+_MSBUILD_WARN_RE = re.compile(r"\bwarning\s+(CS\d+|MSB\d+|NU\d+)\b", re.I)
+_MSBUILD_ERR_RE = re.compile(r"\berror\s+(CS\d+|MSB\d+|NU\d+)\b|\bBuild FAILED\b|\bBuild succeeded\b", re.I)
+
+
+def _filter_install_output(output: str) -> str:
+    """Collapse repetitive pip/uv/npm/pnpm/dotnet restore noise while keeping errors and summary."""
+    lines = output.splitlines()
+    if len(lines) < 12:
+        return _collapse_whitespace(output)
+    kept: list[str] = []
+    skipped = 0
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        if _INSTALL_NOISE_RE.search(s):
+            skipped += 1
+            continue
+        kept.append(_truncate_chars(line, 220))
+    if skipped > 0:
+        kept.insert(0, f"[install filter: collapsed {skipped} verbose progress/satisfied lines]")
+    return _never_worse(output, "\n".join(kept))
+
+
+def _filter_msbuild_output(output: str) -> str:
+    """Deduplicate repeated MSBuild/dotnet CSxxxx warnings by code+count; keep all unique errors."""
+    lines = output.splitlines()
+    if len(lines) < 15:
+        return _collapse_whitespace(output)
+    warn_counts: dict[str, int] = {}
+    warn_sample: dict[str, str] = {}
+    kept: list[str] = []
+    seen_errors: set[str] = set()
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        m_err = _MSBUILD_ERR_RE.search(s)
+        if m_err:
+            norm = _normalize_log_line(s)
+            if norm not in seen_errors:
+                seen_errors.add(norm)
+                kept.append(_truncate_chars(line, 220))
+            continue
+        m_warn = _MSBUILD_WARN_RE.search(s)
+        if m_warn:
+            code = m_warn.group(1).upper()
+            warn_counts[code] = warn_counts.get(code, 0) + 1
+            warn_sample.setdefault(code, _truncate_chars(s, 180))
+            continue
+        if re.search(r"\b(?:\d+\s+Warning\(s\)|\d+\s+Error\(s\)|Time Elapsed)\b", s, re.I):
+            kept.append(_truncate_chars(line, 220))
+    if warn_counts:
+        summary = ["[msbuild warnings summary]"]
+        for code, count in sorted(warn_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            summary.append(f"  {code} x{count}: {warn_sample[code]}")
+        kept = summary + kept
+    return _never_worse(output, "\n".join(kept))
+
+
+def _compact_json_node(node: Any, max_list: int = 20) -> Any:
+    if isinstance(node, list):
+        if len(node) > max_list:
+            head = [_compact_json_node(item, max_list=max_list) for item in node[:max_list]]
+            head.append(f"... (+{len(node) - max_list} more items; use hub_raw)")
+            return head
+        return [_compact_json_node(item, max_list=max_list) for item in node]
+    if isinstance(node, dict):
+        return {k: _compact_json_node(v, max_list=max_list) for k, v in node.items()}
+    return node
+
+
+def _filter_json_dump(output: str) -> str:
+    """Compact large pretty-printed JSON payloads and cap long arrays (>20 items)."""
+    if len(output) <= 2500 or len(output.splitlines()) <= 40:
+        return output
+    stripped = output.strip()
+    if not ((stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))):
+        return output
+    try:
+        parsed = json.loads(stripped)
+    except Exception:
+        return output
+    compacted = _compact_json_node(parsed, max_list=20)
+    rendered = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
+    return _never_worse(output, rendered)
+
+
 def compress_output(command: str, output: str) -> str:
     """Strip ANSI codes and compress command output using rtk-derived filters."""
     cleaned = strip_ansi(output)
@@ -539,6 +632,15 @@ def compress_output(command: str, output: str) -> str:
     ):
         return _filter_generic_test_output(cleaned)
 
+    if any(
+        tok in cmd
+        for tok in ("pip install", "uv sync", "uv pip", "npm install", "pnpm install", "yarn install", "dotnet restore")
+    ):
+        return _filter_install_output(cleaned)
+
+    if "dotnet build" in cmd or "msbuild" in cmd:
+        return _filter_msbuild_output(cleaned)
+
     if cmd.startswith(("rg ", "grep ", "findstr ")):
         grouped, count = _group_search_lines(cleaned)
         return _never_worse(cleaned, grouped) if count > 0 else _collapse_whitespace(cleaned)
@@ -552,7 +654,6 @@ def compress_output(command: str, output: str) -> str:
             "pnpm build",
             "yarn build",
             "tsc",
-            "dotnet build",
             "make ",
             "gradle",
             "mvn ",
@@ -560,6 +661,10 @@ def compress_output(command: str, output: str) -> str:
         )
     ):
         return _analyze_logs(cleaned)
+
+    json_compacted = _filter_json_dump(cleaned)
+    if json_compacted != cleaned:
+        return json_compacted
 
     # Generic fallback: if output is large and log-like, summarize; otherwise collapse blank lines.
     if len(cleaned.splitlines()) >= 40:

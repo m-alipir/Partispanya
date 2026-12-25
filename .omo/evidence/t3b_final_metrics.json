@@ -1,0 +1,109 @@
+{
+  "train_count": 240,
+  "train_distribution": {
+    "operational": 80,
+    "standard": 80,
+    "architectural": 80
+  },
+  "cv_count": 240,
+  "cv_distribution": {
+    "operational": 80,
+    "standard": 80,
+    "architectural": 80
+  },
+  "holdout_count": 30,
+  "holdout_distribution": {
+    "operational": 10,
+    "standard": 10,
+    "architectural": 10
+  },
+  "overlap": 0,
+  "models": {
+    "potion-multi": {
+      "resolved_model": "minishlab/potion-multilingual-128M",
+      "cv5_accuracy": 0.7042,
+      "cv5_confusion_matrix": {
+        "operational": {
+          "operational": 49,
+          "standard": 19,
+          "architectural": 12
+        },
+        "standard": {
+          "operational": 18,
+          "standard": 55,
+          "architectural": 7
+        },
+        "architectural": {
+          "operational": 8,
+          "standard": 7,
+          "architectural": 65
+        }
+      },
+      "cv5_correct": 169,
+      "holdout_accuracy": 0.4333,
+      "confusion_matrix": {
+        "operational": {
+          "operational": 7,
+          "standard": 3,
+          "architectural": 0
+        },
+        "standard": {
+          "operational": 4,
+          "standard": 3,
+          "architectural": 3
+        },
+        "architectural": {
+          "operational": 6,
+          "standard": 1,
+          "architectural": 3
+        }
+      },
+      "holdout_uncached_inference_seconds_after_warmup": 0.0119,
+      "fit_seconds": 0.5744,
+      "total_seconds": 0.5863
+    },
+    "qwen3-q": {
+      "resolved_model": "Qwen/Qwen3-Embedding-0.6B-Q",
+      "cv5_accuracy": 0.8667,
+      "cv5_confusion_matrix": {
+        "operational": {
+          "operational": 68,
+          "standard": 10,
+          "architectural": 2
+        },
+        "standard": {
+          "operational": 10,
+          "standard": 66,
+          "architectural": 4
+        },
+        "architectural": {
+          "operational": 3,
+          "standard": 3,
+          "architectural": 74
+        }
+      },
+      "cv5_correct": 208,
+      "holdout_accuracy": 0.5333,
+      "confusion_matrix": {
+        "operational": {
+          "operational": 9,
+          "standard": 1,
+          "architectural": 0
+        },
+        "standard": {
+          "operational": 4,
+          "standard": 1,
+          "architectural": 5
+        },
+        "architectural": {
+          "operational": 3,
+          "standard": 1,
+          "architectural": 6
+        }
+      },
+      "holdout_uncached_inference_seconds_after_warmup": 62.3619,
+      "fit_seconds": 12.1528,
+      "total_seconds": 74.5147
+    }
+  }
+}

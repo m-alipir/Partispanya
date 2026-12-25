@@ -1,0 +1,252 @@
+{
+  "hub_home": "C:\\Users\\Mali\\.agent-hub",
+  "profile": "optimized",
+  "agents": {
+    "codex": {
+      "status": "active",
+      "files": [
+        {
+          "path": "C:\\Users\\Mali\\.codex\\config.toml",
+          "exists": true,
+          "status": "active"
+        },
+        {
+          "path": "C:\\Users\\Mali\\.codex\\hooks\\codex-pre-cmd.mjs",
+          "exists": true,
+          "status": "active"
+        },
+        {
+          "path": "C:\\Users\\Mali\\.codex\\hooks\\guard-rules.mjs",
+          "exists": true,
+          "status": "active"
+        },
+        {
+          "path": "C:\\Users\\Mali\\.codex\\hooks\\codex-session-start.mjs",
+          "exists": true,
+          "status": "active"
+        },
+        {
+          "path": "C:\\Users\\Mali\\.codex\\hooks\\codex-stop.mjs",
+          "exists": true,
+          "status": "active"
+        },
+        {
+          "path": "C:\\Users\\Mali\\.codex\\hooks.json",
+          "exists": true,
+          "status": "active"
+        }
+      ],
+      "config_path": "C:\\Users\\Mali\\.codex\\config.toml",
+      "hooks_dir": "C:\\Users\\Mali\\.codex\\hooks"
+    },
+    "antigravity": {
+      "status": "active",
+      "files": [
+        {
+          "path": "C:\\Users\\Mali\\.gemini\\config\\mcp_config.json",
+          "exists": true,
+          "status": "active"
+        },
+        {
+          "path": "C:\\Users\\Mali\\.gemini\\config\\hooks.json",
+          "exists": true,
+          "status": "active"
+        }
+      ],
+      "config_path": "C:\\Users\\Mali\\.gemini\\config\\mcp_config.json",
+      "hooks_json_path": "C:\\Users\\Mali\\.gemini\\config\\hooks.json",
+      "token_guard_protected": true,
+      "manual_snippet": {
+        "protected": true,
+        "reason": "Antigravity token_guard.py is system-protected and will not be overwritten automatically. Copy the template manually and merge the hooks.json fragment.",
+        "template_path": "C:\\Users\\Mali\\Documents\\Agy Projects\\Partispanya\\adapters\\antigravity\\token_guard.py",
+        "copy_command": "Copy-Item \"C:\\Users\\Mali\\Documents\\Agy Projects\\Partispanya\\adapters\\antigravity\\token_guard.py\" \"C:\\Users\\Mali\\.gemini\\config\\hooks\\token_guard.py\" -Force",
+        "hooks_json": {
+          "token-guard": {
+            "enabled": true,
+            "PreToolUse": [
+              {
+                "matcher": "read_file",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --pre-read",
+                    "timeout": 5
+                  }
+                ]
+              },
+              {
+                "matcher": "run_command",
+                "hooks": [
+                  {
+                    "type": "command",
+                    "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --pre-cmd",
+                    "timeout": 5
+                  }
+                ]
+              }
+            ],
+            "SessionStart": [
+              {
+                "type": "command",
+                "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --session-start",
+                "timeout": 5
+              }
+            ],
+            "Stop": [
+              {
+                "type": "command",
+                "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --stop",
+                "timeout": 5
+              }
+            ]
+          }
+        }
+      }
+    },
+    "opencode": {
+      "status": "active",
+      "files": [
+        {
+          "path": "C:\\Users\\Mali\\.config\\opencode\\opencode.json",
+          "exists": true,
+          "status": "active"
+        }
+      ],
+      "config_path": "C:\\Users\\Mali\\.config\\opencode\\opencode.json"
+    }
+  },
+  "antigravity_template_path": "C:\\Users\\Mali\\Documents\\Agy Projects\\Partispanya\\adapters\\antigravity\\token_guard.py",
+  "antigravity_manual_snippet": {
+    "protected": true,
+    "reason": "Antigravity token_guard.py is system-protected and will not be overwritten automatically. Copy the template manually and merge the hooks.json fragment.",
+    "template_path": "C:\\Users\\Mali\\Documents\\Agy Projects\\Partispanya\\adapters\\antigravity\\token_guard.py",
+    "copy_command": "Copy-Item \"C:\\Users\\Mali\\Documents\\Agy Projects\\Partispanya\\adapters\\antigravity\\token_guard.py\" \"C:\\Users\\Mali\\.gemini\\config\\hooks\\token_guard.py\" -Force",
+    "hooks_json": {
+      "token-guard": {
+        "enabled": true,
+        "PreToolUse": [
+          {
+            "matcher": "read_file",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --pre-read",
+                "timeout": 5
+              }
+            ]
+          },
+          {
+            "matcher": "run_command",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --pre-cmd",
+                "timeout": 5
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "type": "command",
+            "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --session-start",
+            "timeout": 5
+          }
+        ],
+        "Stop": [
+          {
+            "type": "command",
+            "command": "python C:/Users/Mali/.gemini/config/hooks/token_guard.py --stop",
+            "timeout": 5
+          }
+        ]
+      }
+    }
+  },
+  "backups": [
+    {
+      "sync_id": "20261225T151807Z-786a12",
+      "created_at": "2026-12-25T15:18:07.553691+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "antigravity",
+        "opencode"
+      ],
+      "file_count": 9,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261225T151807Z-786a12"
+    },
+    {
+      "sync_id": "20261225T145626Z-df1a17",
+      "created_at": "2026-12-25T14:56:26.323112+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "antigravity",
+        "opencode"
+      ],
+      "file_count": 9,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261225T145626Z-df1a17"
+    },
+    {
+      "sync_id": "20261225T145238Z-3e9d3b",
+      "created_at": "2026-12-25T14:52:39.003693+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "opencode"
+      ],
+      "file_count": 7,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261225T145238Z-3e9d3b"
+    },
+    {
+      "sync_id": "20261225T142431Z-a5eb3a",
+      "created_at": "2026-12-25T14:24:31.634577+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "antigravity",
+        "opencode"
+      ],
+      "file_count": 9,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261225T142431Z-a5eb3a"
+    },
+    {
+      "sync_id": "20261225T134532Z-601f48",
+      "created_at": "2026-12-25T13:45:32.490038+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "antigravity",
+        "opencode"
+      ],
+      "file_count": 9,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261225T134532Z-601f48"
+    },
+    {
+      "sync_id": "20261223T185627Z-5d75b1",
+      "created_at": "2026-12-23T18:56:27.146291+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "antigravity",
+        "opencode"
+      ],
+      "file_count": 8,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261223T185627Z-5d75b1"
+    },
+    {
+      "sync_id": "20261223T170455Z-075e62",
+      "created_at": "2026-12-23T17:04:55.090364+00:00",
+      "profile": "optimized",
+      "agents": [
+        "codex",
+        "antigravity",
+        "opencode"
+      ],
+      "file_count": 6,
+      "backup_dir": "C:\\Users\\Mali\\.agent-hub\\backups\\20261223T170455Z-075e62"
+    }
+  ]
+}

@@ -1,0 +1,204 @@
+{
+  "status": "verified",
+  "live_sync": {
+    "sync_id": "20261225T151807Z-786a12",
+    "profile": "optimized",
+    "agents": [
+      "codex",
+      "antigravity",
+      "opencode"
+    ],
+    "token_guard_protected": true,
+    "status_artifact": ".omo/evidence/t3b_sync_status.json"
+  },
+  "training": {
+    "path": "C:\\Users\\Mali\\.agent-hub\\models\\gold_training.jsonl",
+    "count": 240,
+    "distribution": {
+      "operational": 80,
+      "standard": 80,
+      "architectural": 80
+    },
+    "sha256": "a7fa58a0721b2af6631b842e3f2d78f5f708afa4e8bcc15d65f4ba2ef55641fb",
+    "holdout_overlap": 0,
+    "schema_keys": [
+      "category",
+      "delegation_target_score",
+      "prompt",
+      "should_delegate",
+      "weight"
+    ]
+  },
+  "holdout": {
+    "path": "C:\\Users\\Mali\\.agent-hub\\models\\gold_holdout.jsonl",
+    "count": 30,
+    "distribution": {
+      "operational": 10,
+      "standard": 10,
+      "architectural": 10
+    },
+    "sha256": "8ffd6941899e7b8f4965405c019d72ee89cbf4b8cedd1aed5a3c583972034525",
+    "source": "real user records; source line 7 recovered from local Codex user session"
+  },
+  "backup": {
+    "path": "C:\\Users\\Mali\\.agent-hub\\models\\gold_training.jsonl.bak",
+    "sha256": "ac3331e0b87502734b4d73bc00bfa0855a1e550a2124f73531fff5f7a8823e3c"
+  },
+  "live_model": {
+    "path": "C:\\Users\\Mali\\.agent-hub\\models\\decision_model.json",
+    "embedding_model": "Qwen/Qwen3-Embedding-0.6B-Q",
+    "sha256": "e13c96739550ffcb7e50f475d3c7cf830ec0f912c07eb71e68448d3b62fbd259",
+    "cli_metrics": {
+      "algorithm": "semantic_router_onnx",
+      "embedding_model": "Qwen/Qwen3-Embedding-0.6B-Q",
+      "samples_total": 316,
+      "from_sessions": 0,
+      "from_telemetry": 0,
+      "from_seeds": 76,
+      "from_gold": 240,
+      "from_outcomes": 0,
+      "from_extra": 0,
+      "accuracy": 0.8667,
+      "cv_accuracy": 0.8667,
+      "avg_latency_ms": 1690.62,
+      "model_path": "C:\\Users\\Mali\\.agent-hub\\models\\decision_model.json",
+      "trained_at": "2026-12-25T15:15:55.558761+00:00"
+    },
+    "holdout_matrix": {
+      "operational": {
+        "operational": 9,
+        "standard": 1,
+        "architectural": 0
+      },
+      "standard": {
+        "operational": 4,
+        "standard": 1,
+        "architectural": 5
+      },
+      "architectural": {
+        "operational": 3,
+        "standard": 1,
+        "architectural": 6
+      }
+    }
+  },
+  "measurements": {
+    "train_count": 240,
+    "train_distribution": {
+      "operational": 80,
+      "standard": 80,
+      "architectural": 80
+    },
+    "cv_count": 240,
+    "cv_distribution": {
+      "operational": 80,
+      "standard": 80,
+      "architectural": 80
+    },
+    "holdout_count": 30,
+    "holdout_distribution": {
+      "operational": 10,
+      "standard": 10,
+      "architectural": 10
+    },
+    "overlap": 0,
+    "models": {
+      "potion-multi": {
+        "resolved_model": "minishlab/potion-multilingual-128M",
+        "cv5_accuracy": 0.7042,
+        "cv5_confusion_matrix": {
+          "operational": {
+            "operational": 49,
+            "standard": 19,
+            "architectural": 12
+          },
+          "standard": {
+            "operational": 18,
+            "standard": 55,
+            "architectural": 7
+          },
+          "architectural": {
+            "operational": 8,
+            "standard": 7,
+            "architectural": 65
+          }
+        },
+        "cv5_correct": 169,
+        "holdout_accuracy": 0.4333,
+        "confusion_matrix": {
+          "operational": {
+            "operational": 7,
+            "standard": 3,
+            "architectural": 0
+          },
+          "standard": {
+            "operational": 4,
+            "standard": 3,
+            "architectural": 3
+          },
+          "architectural": {
+            "operational": 6,
+            "standard": 1,
+            "architectural": 3
+          }
+        },
+        "holdout_uncached_inference_seconds_after_warmup": 0.0119,
+        "fit_seconds": 0.5744,
+        "total_seconds": 0.5863
+      },
+      "qwen3-q": {
+        "resolved_model": "Qwen/Qwen3-Embedding-0.6B-Q",
+        "cv5_accuracy": 0.8667,
+        "cv5_confusion_matrix": {
+          "operational": {
+            "operational": 68,
+            "standard": 10,
+            "architectural": 2
+          },
+          "standard": {
+            "operational": 10,
+            "standard": 66,
+            "architectural": 4
+          },
+          "architectural": {
+            "operational": 3,
+            "standard": 3,
+            "architectural": 74
+          }
+        },
+        "cv5_correct": 208,
+        "holdout_accuracy": 0.5333,
+        "confusion_matrix": {
+          "operational": {
+            "operational": 9,
+            "standard": 1,
+            "architectural": 0
+          },
+          "standard": {
+            "operational": 4,
+            "standard": 1,
+            "architectural": 5
+          },
+          "architectural": {
+            "operational": 3,
+            "standard": 1,
+            "architectural": 6
+          }
+        },
+        "holdout_uncached_inference_seconds_after_warmup": 62.3619,
+        "fit_seconds": 12.1528,
+        "total_seconds": 74.5147
+      }
+    }
+  },
+  "e2e": {
+    "invocation": ".venv\\Scripts\\python.exe -m pytest tests/test_e2e.py -q",
+    "result": "12 passed",
+    "artifact": ".omo/evidence/t3b_pytest_e2e.txt"
+  },
+  "model_training_artifacts": [
+    ".omo/evidence/t3b_train_potion.json",
+    ".omo/evidence/t3b_train_qwen.json"
+  ],
+  "no_prompt_content_in_repo": true
+}
