@@ -8,7 +8,7 @@
 
 <p align="center">
   A local MCP server, CLI, and hook bridge that stops token bleed and keeps AI coding agents disciplined.<br />
-  <strong>5 fixed tools</strong> · <strong>Prompt-cache safe</strong> · <strong>3-role orchestration</strong> · <strong>Zero required local model downloads.</strong>
+  <strong>5 fixed tools</strong> · <strong>Prompt-cache safe</strong> · <strong>3-role orchestration.</strong>
 </p>
 
 <br />
@@ -28,8 +28,8 @@
       <sub><strong><code>signal_native</code> Routing</strong><br />avg over 100 runs · min 0.756 ms</sub>
     </td>
     <td align="center" width="25%">
-      <h1>0 MB</h1>
-      <sub><strong>Required Model Size</strong><br />5 fixed MCP tools · zero downloads</sub>
+      <h1>5 Tools</h1>
+      <sub><strong>Fixed MCP Surface</strong><br />Prompt-cache safe · zero tool bloat</sub>
     </td>
   </tr>
 </table>
@@ -39,7 +39,6 @@
   <img src="https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2ea44f" alt="Platforms" />
   <img src="https://img.shields.io/badge/Protocol-MCP-f97316" alt="MCP" />
   <img src="https://img.shields.io/badge/Tools-5%20Fixed-1f6feb" alt="5 Fixed Tools" />
-  <img src="https://img.shields.io/badge/Local%20Model-0%20MB%20Required-fb923c" alt="Zero Model Download" />
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" />
 </p>
 
@@ -51,7 +50,7 @@ Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let y
 
 ```text
 Install Partispanya (agent-hub) in this repo:
-1. Run `pip install -e .` (do NOT install `[semantic]` unless asked — default routing needs 0 MB of local models).
+1. Run `pip install -e .`.
 2. Run `hub init` to create `.agent-hub/` and detect the project tier.
 3. Run `hub sync --apply --profile optimized` to back up and wire MCP/hook configs cleanly (never overwrite protected global files without asking).
 4. Verify with `pytest tests/test_e2e.py -q` and `hub route "check git status only, do not edit" --json`.
@@ -60,7 +59,7 @@ Install Partispanya (agent-hub) in this repo:
 ### Classic CLI Quickstart
 
 ```bash
-# 1. Install (zero local model downloads)
+# 1. Install
 pip install -e .
 
 # 2. Initialize project ledger (.agent-hub/) and detect tier
@@ -166,6 +165,6 @@ Measured breakdown from `scripts/benchmark.py --json`:
 | `hub_exec` (`dotnet build` warnings) | 2,842 chars | 182 chars | **93.6%** |
 | `hub_exec` (80-item JSON dump) | 6,159 chars | 887 chars | **85.6%** |
 | `hub_exec` total | 11,938 chars | 1,170 chars | **90.2%** |
-| `signal_native` routing (100 runs) | — | **1.15 ms avg** (min 0.756 ms) | **0 MB model** |
+| `signal_native` routing (100 runs) | — | **1.15 ms avg** (min 0.756 ms) | **deterministic** |
 
 See [`BLUEPRINT.md`](BLUEPRINT.md) for the full design specification. Licensed under [MIT](LICENSE).

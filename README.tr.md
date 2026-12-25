@@ -8,7 +8,7 @@
 
 <p align="center">
   Token kanamasını durduran ve AI kodlama ajanlarını disiplinli tutan yerel MCP sunucusu, CLI ve hook köprüsü.<br />
-  <strong>5 sabit araç</strong> · <strong>Prompt cache dostu</strong> · <strong>3-rol orkestrasyon</strong> · <strong>Sıfır zorunlu lokal model indirmesi.</strong>
+  <strong>5 sabit araç</strong> · <strong>Prompt cache dostu</strong> · <strong>3-rol orkestrasyon.</strong>
 </p>
 
 <br />
@@ -28,8 +28,8 @@
       <sub><strong><code>signal_native</code> Yönlendirme</strong><br />100 çalıştırma ort. · min 0.756 ms</sub>
     </td>
     <td align="center" width="25%">
-      <h1>0 MB</h1>
-      <sub><strong>Zorunlu Model Boyutu</strong><br />5 sabit MCP aracı · sıfır indirme</sub>
+      <h1>5 Araç</h1>
+      <sub><strong>Sabit MCP Yüzeyi</strong><br />Prompt-cache dostu · sıfır araç şişmesi</sub>
     </td>
   </tr>
 </table>
@@ -39,7 +39,6 @@
   <img src="https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2ea44f" alt="Platforms" />
   <img src="https://img.shields.io/badge/Protocol-MCP-f97316" alt="MCP" />
   <img src="https://img.shields.io/badge/Tools-5%20Fixed-1f6feb" alt="5 Fixed Tools" />
-  <img src="https://img.shields.io/badge/Local%20Model-0%20MB%20Required-fb923c" alt="Zero Model Download" />
   <img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT" />
 </p>
 
@@ -51,7 +50,7 @@ Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına ya
 
 ```text
 Bu repoda Partispanya (agent-hub) kur:
-1. `pip install -e .` çalıştır (özellikle istenmedikçe `[semantic]` kurma — varsayılan yönlendirme 0 MB lokal model ister).
+1. `pip install -e .` çalıştır.
 2. `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır.
 3. `hub sync --apply --profile optimized` ile MCP ve hook adaptörlerini yedekli olarak eşitle (korumalı global dosyalara sormadan yazma).
 4. `pytest tests/test_e2e.py -q` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
@@ -60,7 +59,7 @@ Bu repoda Partispanya (agent-hub) kur:
 ### Klasik CLI Quickstart
 
 ```bash
-# 1. Kurulum (sıfır lokal model indirmesi)
+# 1. Kurulum
 pip install -e .
 
 # 2. Proje defterini (.agent-hub/) ve proje vitesini oluştur
@@ -166,6 +165,6 @@ pytest tests/test_e2e.py -q
 | `hub_exec` (`dotnet build` uyarıları) | 2,842 kr | 182 kr | **%93.6** |
 | `hub_exec` (80 öğeli JSON çıktısı) | 6,159 kr | 887 kr | **%85.6** |
 | `hub_exec` toplam | 11,938 kr | 1,170 kr | **%90.2** |
-| `signal_native` yönlendirme (100 tur) | — | **1.15 ms ort.** (min 0.756 ms) | **0 MB model** |
+| `signal_native` yönlendirme (100 tur) | — | **1.15 ms ort.** (min 0.756 ms) | **deterministik** |
 
 Mimari ayrıntılar için [`BLUEPRINT.md`](BLUEPRINT.md) dosyasına bakın. [MIT](LICENSE) lisansı ile sunulur.
