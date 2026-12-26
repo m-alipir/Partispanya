@@ -209,6 +209,39 @@ function getModel(payload) {
   );
 }
 
+function getMissingManifestFields(manifest) {
+  const missing = [];
+  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
+    return ["schema_version", "preset", "session_start_mode", "role_policies.researcher"];
+  }
+  if (
+    typeof manifest.schema_version !== "number" ||
+    !Number.isFinite(manifest.schema_version) ||
+    manifest.schema_version < 2
+  ) {
+    missing.push("schema_version");
+  }
+  if (typeof manifest.preset !== "string" || !manifest.preset.trim()) {
+    missing.push("preset");
+  }
+  if (typeof manifest.session_start_mode !== "string" || !manifest.session_start_mode.trim()) {
+    missing.push("session_start_mode");
+  }
+  const rolePolicies = manifest.role_policies;
+  const researcher =
+    rolePolicies && typeof rolePolicies === "object" && !Array.isArray(rolePolicies)
+      ? rolePolicies.researcher
+      : undefined;
+  if (
+    researcher === undefined ||
+    researcher === null ||
+    (typeof researcher === "string" && !researcher.trim())
+  ) {
+    missing.push("role_policies.researcher");
+  }
+  return missing;
+}
+
 function getSessionStartMode(manifest) {
   if (!manifest || typeof manifest !== "object") return "passive_brief";
   const top = String(manifest.session_start_mode || "").trim().toLowerCase();
@@ -337,6 +370,8 @@ async function main() {
   const archHead = readTextSafe(path.join(hubDir, "arch.md"), ARCH_HEAD_LINES);
   const stateJson = readJsonSafe(path.join(hubDir, "state.json"));
   const manifestJson = readJsonSafe(path.join(hubDir, "manifest.json"));
+  const missingManifestFields = getMissingManifestFields(manifestJson);
+  const needsUpgrade = missingManifestFields.length > 0;
   const sessionStartMode = getSessionStartMode(manifestJson);
   const directive = buildDirective(stateJson, sessionStartMode);
 
@@ -344,6 +379,11 @@ async function main() {
   if (stateMd) sections.push(stateMd);
   if (archHead) sections.push(`## Arch Summary\n${archHead}`);
   sections.push(`## Directive\n${directive}`);
+  if (needsUpgrade) {
+    sections.push(
+      `Upgrade Notice: This repo uses an older .agent-hub/manifest.json schema (missing: ${missingManifestFields.join(", ")}). Mention to the user in one sentence that they can safely run \`hub upgrade\` (non-destructive) when convenient.`
+    );
+  }
   const additionalContext = sections.join("\n\n");
 
   const out = {
@@ -364,6 +404,8 @@ async function main() {
     has_state_md: Boolean(stateMd),
     has_arch_md: Boolean(archHead),
     session_start_mode: sessionStartMode,
+    needs_upgrade: needsUpgrade,
+    missing_manifest_fields: missingManifestFields,
     context_chars: additionalContext.length,
     duration_ms: Date.now() - startMs,
   });

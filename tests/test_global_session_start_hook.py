@@ -196,3 +196,84 @@ def test_existing_manifest_behavior_unchanged(tmp_path: Path) -> None:
     assert len(logs) == 1
     assert logs[0]["decision"] == "allow"
     assert logs[0]["session_start_mode"] == "passive_brief"
+
+
+def test_legacy_manifest_emits_upgrade_notice_and_writes_zero_files(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    _write_global_config(fake_home, {"install_mode": "project_only"})
+
+    repo = tmp_path / "legacy-repo"
+    hub = repo / ".agent-hub"
+    hub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (hub / "manifest.json").write_text(
+        json.dumps({"schema_version": 1, "name": "legacy-repo", "tier": "small"}),
+        encoding="utf-8",
+    )
+    (hub / "STATE.md").write_text("# STATE\n- Ready\n", encoding="utf-8")
+    before_tree = _snapshot_tree(repo)
+
+    proc = _run_session_start({"cwd": str(repo)}, fake_home)
+    assert proc.returncode == 0
+    assert _snapshot_tree(repo) == before_tree
+
+    data = json.loads(proc.stdout)
+    ctx = data["hookSpecificOutput"]["additionalContext"]
+    notice_lines = [line for line in ctx.splitlines() if line.startswith("Upgrade Notice:")]
+    assert len(notice_lines) == 1
+    notice = notice_lines[0]
+    assert "`hub upgrade`" in notice
+    assert "non-destructive" in notice
+    for field in ("schema_version", "preset", "session_start_mode", "role_policies.researcher"):
+        assert field in notice
+
+    logs = _read_logs(fake_home)
+    assert len(logs) == 1
+    assert logs[0]["decision"] == "allow"
+    assert logs[0]["needs_upgrade"] is True
+    assert logs[0]["missing_manifest_fields"] == [
+        "schema_version",
+        "preset",
+        "session_start_mode",
+        "role_policies.researcher",
+    ]
+
+
+def test_v2_manifest_does_not_emit_upgrade_notice(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    _write_global_config(fake_home, {"install_mode": "project_only"})
+
+    repo = tmp_path / "modern-repo"
+    hub = repo / ".agent-hub"
+    hub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    (hub / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "name": "modern-repo",
+                "tier": "small",
+                "preset": "solo",
+                "session_start_mode": "passive_brief",
+                "role_policies": {"researcher": {"model": "fast"}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (hub / "STATE.md").write_text("# STATE\n- Ready\n", encoding="utf-8")
+    before_tree = _snapshot_tree(repo)
+
+    proc = _run_session_start({"cwd": str(repo)}, fake_home)
+    assert proc.returncode == 0
+    assert _snapshot_tree(repo) == before_tree
+
+    data = json.loads(proc.stdout)
+    ctx = data["hookSpecificOutput"]["additionalContext"]
+    assert "Upgrade Notice:" not in ctx
+    assert "hub upgrade" not in ctx
+
+    logs = _read_logs(fake_home)
+    assert len(logs) == 1
+    assert logs[0]["decision"] == "allow"
+    assert logs[0]["needs_upgrade"] is False
+    assert logs[0]["missing_manifest_fields"] == []
