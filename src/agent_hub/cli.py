@@ -70,10 +70,22 @@ _PLATFORM_MAP: dict[str, str] = {
 }
 
 
+def _parse_yes_no(raw: str, default: bool = True) -> bool:
+    val = raw.strip().lower()
+    if not val:
+        return default
+    if val in {"y", "yes", "e", "evet"}:
+        return True
+    if val in {"n", "no", "h", "hayir", "hayır"}:
+        return False
+    return default
+
+
 def _run_role_wizard(
     default_platform: str | None = None,
-) -> tuple[str, dict[str, RoleValue]] | None:
-    """Interactive 2-step role wizard for `hub init` / `hub init --configure`."""
+    ask_skill: bool = True,
+) -> tuple[str, dict[str, RoleValue], bool] | None:
+    """Interactive 3-step role & skill wizard for `hub init` / `hub init --configure`."""
     print("\nSelect platform:")
     for idx, (_key, label) in enumerate(_PLATFORM_CHOICES, start=1):
         print(f"  {idx}) {label}")
@@ -116,13 +128,27 @@ def _run_role_wizard(
                 if norm is not None:
                     selected[role_key] = norm
 
-    return plat_key, selected
+    install_skill = False
+    if ask_skill:
+        try:
+            raw_skill = input(
+                f"[3/3] Install multi-agent-orchestration skill for {plat_key}? [Y/n] (Enter = Yes): "
+            )
+        except (EOFError, KeyboardInterrupt):
+            return None
+        install_skill = _parse_yes_no(raw_skill, default=True)
+
+    return plat_key, selected, install_skill
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    from agent_hub.skill_loader import install_orchestration_skill
+
     result = init_project(root=args.root, archive_bloat=args.archive_bloat)
 
     cli_platform = getattr(args, "platform", None)
+    flag_install_skill = bool(getattr(args, "install_skill", False))
+    flag_no_skill = bool(getattr(args, "no_skill", False))
     cli_overrides: dict[str, RoleValue] = {}
     for role_key in ("orchestrator", "expert", "worker"):
         raw_val = getattr(args, role_key, None)
@@ -141,21 +167,39 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     configured_platform: str | None = None
     configured_roles: dict[str, RoleValue] | None = None
+    wizard_install_skill: bool | None = None
 
     if has_cli_role_flags:
         target_plat = (cli_platform or "codex").strip().lower()
         configured_platform = target_plat
         configured_roles = update_platform_roles(args.root, target_plat, cli_overrides)
     elif should_run_wizard:
-        wizard_res = _run_role_wizard()
+        ask_skill = not (flag_install_skill or flag_no_skill)
+        wizard_res = _run_role_wizard(ask_skill=ask_skill)
         if wizard_res is not None:
-            target_plat, selected_roles = wizard_res
+            target_plat, selected_roles, wizard_install_skill = wizard_res
             configured_platform = target_plat
             configured_roles = update_platform_roles(args.root, target_plat, selected_roles)
 
     if configured_platform is not None and configured_roles is not None:
         result["configured_platform"] = configured_platform
         result["configured_roles"] = configured_roles
+
+    should_install_skill = False
+    if flag_no_skill:
+        should_install_skill = False
+    elif flag_install_skill:
+        should_install_skill = True
+    elif cli_platform is not None:
+        should_install_skill = True
+    elif wizard_install_skill is not None:
+        should_install_skill = wizard_install_skill
+
+    installed_skill_path: str | None = None
+    if should_install_skill:
+        skill_plat = configured_platform or cli_platform or "codex"
+        installed_skill_path = str(install_orchestration_skill(skill_plat))
+        result["installed_skill"] = installed_skill_path
 
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -182,6 +226,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
             f"expert={format_role_value(configured_roles['expert'])}, "
             f"worker={format_role_value(configured_roles['worker'])}"
         )
+    if installed_skill_path is not None:
+        print(f"  Installed skill: {installed_skill_path}")
     if result.get("created"):
         print(f"  Created: {', '.join(result['created'])}")
     if result.get("archived_bloat"):
@@ -546,6 +592,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--orchestrator", default=None, help="Orchestrator model(s), comma-separated for multi-model.")
     p_init.add_argument("--expert", default=None, help="Expert model(s), comma-separated for multi-model.")
     p_init.add_argument("--worker", default=None, help="Worker model(s), comma-separated for multi-model.")
+    skill_group = p_init.add_mutually_exclusive_group()
+    skill_group.add_argument(
+        "--install-skill",
+        action="store_true",
+        help="Install bundled multi-agent-orchestration skill for the target platform.",
+    )
+    skill_group.add_argument(
+        "--no-skill",
+        action="store_true",
+        help="Skip installing bundled multi-agent-orchestration skill.",
+    )
     p_init.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_init.set_defaults(func=_cmd_init)
 

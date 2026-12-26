@@ -52,8 +52,9 @@ Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına ya
 Bu repoda Partispanya (agent-hub) kur:
 1. `pip install -e .` çalıştır.
 2. `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (kullanıcıya varsayılan model rollerini koruyup korumayacağını veya kendi platform/aboneliğine göre tek ya da virgülle birden fazla modelle özelleştirmek isteyip istemediğini sor).
-3. `hub sync --apply --profile optimized` ile MCP ve hook adaptörlerini yedekli olarak eşitle (korumalı global dosyalara sormadan yazma).
-4. `pytest tests/test_e2e.py -q` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
+3. Kurulum sırasında kullanıcıya `multi-agent-orchestration` skill'ini seçtiği platforma kurmak isteyip istemediğini sor (varsayılan: Evet; `--no-skill` ile atlanabilir).
+4. `hub sync --apply --profile optimized` ile MCP ve hook adaptörlerini yedekli olarak eşitle (korumalı global dosyalara sormadan yazma).
+5. `pytest tests/test_e2e.py -q` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
 ```
 
 ### Klasik CLI Quickstart

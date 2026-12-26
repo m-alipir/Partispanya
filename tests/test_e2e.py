@@ -1388,9 +1388,15 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
     monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
     proj = tmp_path / "wizard_proj"
     proj.mkdir()
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
     env["AGENT_HUB_HOME"] = str(hub_home)
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
     proc = subprocess.run(
         [
             sys.executable,
@@ -1442,16 +1448,16 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr(sys, "stdin", _FakeTTY())
 
-    # 5a) Antigravity + Default (Enter)
-    inputs = iter(["2", ""])
+    # 5a) Antigravity + Default (Enter) + skip skill (n)
+    inputs = iter(["2", "", "n"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs))
     assert hub_main(["init", "--root", str(proj), "--configure"]) == 0
     m_def = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert m_def["roles"]["antigravity"] == DEFAULT_ROLE_MATRIX["antigravity"]
     assert m_def["roles"]["codex"]["worker"] == "custom-codex-worker"
 
-    # 5b) Claude + Custom (single + multi-model + Enter default)
-    inputs_custom = iter(["4", "2", "opus-5.6-fast", "", "sonnet-5.6, gpt-6-luna"])
+    # 5b) Claude + Custom (single + multi-model + Enter default) + skip skill (n)
+    inputs_custom = iter(["4", "2", "opus-5.6-fast", "", "sonnet-5.6, gpt-6-luna", "n"])
     monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs_custom))
     assert hub_main(["init", "--root", str(proj), "--configure"]) == 0
     m_cust = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1523,3 +1529,97 @@ def test_universal_multi_agent_skill_and_fanout_guardrail(tmp_path: Path) -> Non
     rules = routed["decision_policy"]["rules"]
     assert any("1 worker" in r.lower() and "parallel" in r.lower() for r in rules), rules
     assert any("hub worktree create" in r for r in rules), rules
+
+
+def test_hub_init_skill_install_all_platforms_and_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify optional multi-agent-orchestration skill installation during hub init."""
+    from agent_hub.cli import main as hub_main
+    from agent_hub.skill_loader import (
+        get_bundled_skill_path,
+        install_orchestration_skill,
+    )
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    hub_home = tmp_path / "hub_home"
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
+
+    bundled_content = get_bundled_skill_path().read_text(encoding="utf-8")
+
+    # 1) All 4 platforms write to the exact expected target path and leave existing skills untouched
+    expected = {
+        "antigravity": fake_home / ".gemini" / "config" / "skills" / "multi-agent-orchestration" / "SKILL.md",
+        "codex": fake_home / ".codex" / "skills" / "multi-agent-orchestration" / "SKILL.md",
+        "claude": fake_home / ".claude" / "skills" / "multi-agent-orchestration" / "SKILL.md",
+        "qwen": fake_home / ".agents" / "skills" / "multi-agent-orchestration" / "SKILL.md",
+    }
+    sentinel_files: dict[Path, str] = {}
+    for plat, target in expected.items():
+        other = target.parent.parent / "keep-existing-skill" / "SKILL.md"
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other_text = f"sentinel-{plat}"
+        other.write_text(other_text, encoding="utf-8")
+        sentinel_files[other] = other_text
+
+        installed = install_orchestration_skill(plat, home_dir=fake_home)
+        assert installed == target
+        assert target.is_file()
+        assert target.read_text(encoding="utf-8") == bundled_content
+
+    for other, other_text in sentinel_files.items():
+        assert other.read_text(encoding="utf-8") == other_text
+
+    # 2) Clean fake home for CLI flag and wizard tests
+    clean_home = tmp_path / "clean_home"
+    clean_home.mkdir()
+    monkeypatch.setenv("HOME", str(clean_home))
+    monkeypatch.setenv("USERPROFILE", str(clean_home))
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    # 2a) Bare `hub init --yes` without --platform must NOT write to home dir
+    assert hub_main(["init", "--root", str(proj), "--yes", "--json"]) == 0
+    bare_out = json.loads(capsys.readouterr().out)
+    assert "installed_skill" not in bare_out
+    assert list(clean_home.rglob("SKILL.md")) == []
+
+    # 2b) `--yes --platform codex --no-skill` skips installation
+    assert hub_main(["init", "--root", str(proj), "--yes", "--platform", "codex", "--no-skill", "--json"]) == 0
+    noskill_out = json.loads(capsys.readouterr().out)
+    assert "installed_skill" not in noskill_out
+    assert not (clean_home / ".codex" / "skills" / "multi-agent-orchestration" / "SKILL.md").exists()
+
+    # 2c) `--yes --platform codex` installs by default
+    assert hub_main(["init", "--root", str(proj), "--yes", "--platform", "codex", "--json"]) == 0
+    yes_out = json.loads(capsys.readouterr().out)
+    codex_target = clean_home / ".codex" / "skills" / "multi-agent-orchestration" / "SKILL.md"
+    assert yes_out["installed_skill"] == str(codex_target)
+    assert codex_target.is_file()
+
+    # 3) Interactive wizard: Enter (Yes) installs, 'n' (No) skips
+    class _FakeTTY:
+        def isatty(self) -> bool:
+            return True
+
+    monkeypatch.setattr(sys, "stdin", _FakeTTY())
+
+    # 3a) Antigravity + Default + Enter (Yes)
+    inputs_yes = iter(["2", "", ""])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs_yes))
+    assert hub_main(["init", "--root", str(proj), "--configure"]) == 0
+    stdout_yes = capsys.readouterr().out
+    agy_target = clean_home / ".gemini" / "config" / "skills" / "multi-agent-orchestration" / "SKILL.md"
+    assert agy_target.is_file()
+    assert str(agy_target) in stdout_yes
+
+    # 3b) Claude + Default + 'n' (No)
+    inputs_no = iter(["4", "", "n"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(inputs_no))
+    assert hub_main(["init", "--root", str(proj), "--configure"]) == 0
+    capsys.readouterr()
+    claude_target = clean_home / ".claude" / "skills" / "multi-agent-orchestration" / "SKILL.md"
+    assert not claude_target.exists()

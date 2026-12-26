@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -322,3 +323,55 @@ def load_skill_body(
         "returned_lines": len(sliced),
         "truncated": truncated,
     }
+
+
+ORCHESTRATION_SKILL_NAME = "multi-agent-orchestration"
+
+PLATFORM_SKILL_RELATIVE_DIRS: dict[str, str] = {
+    "antigravity": ".gemini/config/skills",
+    "codex": ".codex/skills",
+    "claude": ".claude/skills",
+    "qwen": ".agents/skills",
+}
+
+
+def get_bundled_skill_path(skill_name: str = ORCHESTRATION_SKILL_NAME) -> Path:
+    """Return path to a bundled skill SKILL.md inside this repository."""
+    return Path(__file__).resolve().parents[2] / "skills" / skill_name / "SKILL.md"
+
+
+def get_platform_skill_target(
+    platform: str,
+    skill_name: str = ORCHESTRATION_SKILL_NAME,
+    home_dir: str | Path | None = None,
+) -> Path:
+    """Resolve target SKILL.md path for a supported platform."""
+    plat_key = (platform or "").strip().lower()
+    if plat_key not in PLATFORM_SKILL_RELATIVE_DIRS:
+        valid = ", ".join(sorted(PLATFORM_SKILL_RELATIVE_DIRS))
+        raise ValueError(f"Unsupported platform {platform!r}; expected one of: {valid}")
+    if home_dir is not None:
+        base = Path(home_dir).expanduser()
+    else:
+        env_home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+        base = Path(env_home).expanduser() if env_home else Path.home()
+    return base / PLATFORM_SKILL_RELATIVE_DIRS[plat_key] / skill_name / "SKILL.md"
+
+
+def install_orchestration_skill(
+    platform: str,
+    home_dir: str | Path | None = None,
+    source_path: str | Path | None = None,
+) -> Path:
+    """Safely copy bundled multi-agent-orchestration SKILL.md for one platform.
+
+    Only writes `<platform_skills_dir>/multi-agent-orchestration/SKILL.md` and
+    never modifies or removes any other skill files.
+    """
+    src = Path(source_path) if source_path is not None else get_bundled_skill_path(ORCHESTRATION_SKILL_NAME)
+    if not src.is_file():
+        raise FileNotFoundError(f"Bundled skill not found: {src}")
+    dest = get_platform_skill_target(platform, skill_name=ORCHESTRATION_SKILL_NAME, home_dir=home_dir)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(src, dest)
+    return dest

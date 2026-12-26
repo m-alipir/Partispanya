@@ -52,8 +52,9 @@ Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let y
 Install Partispanya (agent-hub) in this repo:
 1. Run `pip install -e .`.
 2. Run `hub init` to create `.agent-hub/` and detect the project tier (ask the user whether to keep the default model roles for their platform or customize them — single model or comma-separated list).
-3. Run `hub sync --apply --profile optimized` to back up and wire MCP/hook configs cleanly (never overwrite protected global files without asking).
-4. Verify with `pytest tests/test_e2e.py -q` and `hub route "check git status only, do not edit" --json`.
+3. During setup, ask the user whether to install the `multi-agent-orchestration` skill for their selected platform (default: Yes; skipped with `--no-skill`).
+4. Run `hub sync --apply --profile optimized` to back up and wire MCP/hook configs cleanly (never overwrite protected global files without asking).
+5. Verify with `pytest tests/test_e2e.py -q` and `hub route "check git status only, do not edit" --json`.
 ```
 
 ### Classic CLI Quickstart
