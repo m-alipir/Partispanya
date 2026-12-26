@@ -44,6 +44,7 @@ from agent_hub.state_manager import (
 )
 from agent_hub.sync_manager import (
     DEFAULT_PROFILE,
+    SUPPORTED_AGENTS,
     SUPPORTED_PROFILES,
     apply_sync,
     get_sync_status,
@@ -669,36 +670,240 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _launch_ui_background(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = True,
+) -> tuple[int, str, str]:
+    """Spawn `hub ui` detached in the background and optionally open the browser."""
+    url = f"http://{host}:{port}/"
+    cmd = [
+        sys.executable,
+        "-m",
+        "agent_hub.cli",
+        "ui",
+        "--host",
+        host,
+        "--port",
+        str(port),
+    ]
+    popen_kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+    if open_browser:
+        webbrowser.open(url)
+    stop_cmd = f"Stop-Process -Id {proc.pid}" if os.name == "nt" else f"kill {proc.pid}"
+    return proc.pid, url, stop_cmd
+
+
+def _parse_agent_list(raw: str) -> list[str]:
+    selected: list[str] = []
+    for part in raw.split(","):
+        name = part.strip().lower()
+        if not name:
+            continue
+        if name not in SUPPORTED_AGENTS:
+            valid = ", ".join(SUPPORTED_AGENTS)
+            raise ValueError(f"Unsupported agent {name!r}; expected one of: {valid}")
+        if name not in selected:
+            selected.append(name)
+    return selected
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    from agent_hub.skill_loader import (
+        PLATFORM_SKILL_RELATIVE_DIRS,
+        install_orchestration_skill,
+    )
+
+    as_json = bool(getattr(args, "json", False))
+    non_interactive = bool(getattr(args, "yes", False)) or as_json
+    interactive = not non_interactive
+    no_skill = bool(getattr(args, "no_skill", False))
+    no_ui = bool(getattr(args, "no_ui", False))
+
+    # Step 1: Install mode
+    mode_choices = list(INSTALL_MODES)
+    mode_map = {str(idx): name for idx, name in enumerate(mode_choices, start=1)}
+    mode_map.update({name: name for name in mode_choices})
+
+    selected_mode: str = args.mode or mode_choices[0]
+    if interactive and not args.mode:
+        print("Step 1/4: Select global install mode:")
+        for idx, name in enumerate(mode_choices, start=1):
+            suffix = " [default]" if idx == 1 else ""
+            print(f"  {idx}. {name}{suffix}")
+        try:
+            raw_mode = input(f"Install mode [1-{len(mode_choices)}] (Enter = {mode_choices[0]}): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nSetup aborted.")
+            return 130
+        if raw_mode:
+            if raw_mode not in mode_map:
+                print(f"Invalid install mode {raw_mode!r}; using default {mode_choices[0]}.")
+            else:
+                selected_mode = mode_map[raw_mode]
+
+    try:
+        mode_cfg = set_install_mode(selected_mode)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    # Step 2: Detect available agents
+    initial_doctor = run_doctor()
+    agent_order = ("codex", "claude", "antigravity", "opencode")
+    agent_probes = initial_doctor.get("agents", {}) if isinstance(initial_doctor, dict) else {}
+    detected_agents = [
+        name for name in agent_order if str(agent_probes.get(name, {}).get("status", "")).upper() == "AVAILABLE"
+    ]
+
+    selected_agents: list[str]
+    if args.agents is not None:
+        try:
+            selected_agents = _parse_agent_list(args.agents)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        selected_agents = list(detected_agents)
+        if interactive:
+            default_label = ",".join(detected_agents) if detected_agents else "none"
+            print("\nStep 2/4: Select target agents:")
+            for name in agent_order:
+                st = str(agent_probes.get(name, {}).get("status", "UNAVAILABLE"))
+                print(f"  - {name}: {st}")
+            try:
+                raw_agents = input(
+                    f"Agents comma-separated (Enter = {default_label}): "
+                ).strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nSetup aborted.")
+                return 130
+            if raw_agents:
+                try:
+                    selected_agents = _parse_agent_list(raw_agents)
+                except ValueError as exc:
+                    print(f"Error: {exc}", file=sys.stderr)
+                    return 2
+
+    # Step 3: Sync profile & orchestration skill
+    selected_profile: str = args.profile or DEFAULT_PROFILE
+    if interactive and args.profile is None:
+        print("\nStep 3/4: Sync profile & orchestration skill:")
+        print("  1. safe [default]")
+        print("  2. optimized")
+        try:
+            raw_prof = input(f"Sync profile [1-2] (Enter = {DEFAULT_PROFILE}): ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nSetup aborted.")
+            return 130
+        if raw_prof in {"2", "optimized"}:
+            selected_profile = "optimized"
+        elif raw_prof in {"", "1", "safe"}:
+            selected_profile = "safe"
+
+    should_install_skill = not no_skill
+    if interactive and not no_skill:
+        try:
+            raw_skill = input(
+                "Install multi-agent-orchestration skill for selected agents? [Y/n] (Enter = Yes): "
+            )
+        except (EOFError, KeyboardInterrupt):
+            print("\nSetup aborted.")
+            return 130
+        should_install_skill = _parse_yes_no(raw_skill, default=True)
+
+    installed_skills: dict[str, str] = {}
+    skipped_skills: list[str] = []
+    if should_install_skill:
+        for agent_name in selected_agents:
+            if agent_name in PLATFORM_SKILL_RELATIVE_DIRS:
+                installed_skills[agent_name] = str(install_orchestration_skill(agent_name))
+            else:
+                skipped_skills.append(agent_name)
+
+    # Step 4: Apply sync & doctor summary
+    if interactive:
+        print("\nStep 4/4: Applying sync and verifying health...")
+    sync_result = apply_sync(profile=selected_profile, include_agents=selected_agents)
+    final_doctor = run_doctor()
+    summary = final_doctor.get("summary", {}) if isinstance(final_doctor, dict) else {}
+    health_summary = {
+        "available": int(summary.get("available", 0)),
+        "degraded": int(summary.get("degraded", 0)),
+        "unavailable": int(summary.get("unavailable", 0)),
+    }
+
+    # Step 5: Optional background UI launch (interactive only)
+    ui_info: dict[str, object] | None = None
+    if interactive and not no_ui:
+        try:
+            raw_ui = input("Launch Agent Hub UI in background now? [y/N] ")
+        except (EOFError, KeyboardInterrupt):
+            raw_ui = ""
+        if _parse_yes_no(raw_ui, default=False):
+            pid, url, stop_cmd = _launch_ui_background(host="127.0.0.1", port=8765, open_browser=True)
+            ui_info = {"started": True, "pid": pid, "url": url, "stop_command": stop_cmd}
+            print(f"Agent Hub UI started in background: {url} (PID: {pid})")
+            print(f"Stop command: {stop_cmd}")
+
+    payload: dict[str, object] = {
+        "mode": mode_cfg.get("install_mode", selected_mode),
+        "detected_agents": detected_agents,
+        "selected_agents": selected_agents,
+        "profile": selected_profile,
+        "installed_skills": installed_skills,
+        "skipped_skills": skipped_skills,
+        "sync": sync_result,
+        "health": health_summary,
+        "ui": ui_info or {"started": False},
+    }
+
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print("\nSetup complete:")
+    print(f"  Mode: {payload['mode']}")
+    print(f"  Agents: {', '.join(selected_agents) if selected_agents else 'none'}")
+    print(f"  Profile: {selected_profile}")
+    if installed_skills:
+        print(f"  Skills installed: {', '.join(sorted(installed_skills))}")
+    elif should_install_skill:
+        print("  Skills installed: none")
+    else:
+        print("  Skills installed: skipped (--no-skill or declined)")
+    if skipped_skills:
+        print(f"  Skills skipped (unsupported target): {', '.join(skipped_skills)}")
+    print(
+        "  Doctor health: "
+        f"available={health_summary['available']}, "
+        f"degraded={health_summary['degraded']}, "
+        f"unavailable={health_summary['unavailable']}"
+    )
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{args.port}/"
     if args.background:
-        cmd = [
-            sys.executable,
-            "-m",
-            "agent_hub.cli",
-            "ui",
-            "--host",
-            args.host,
-            "--port",
-            str(args.port),
-        ]
-        popen_kwargs: dict[str, object] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-            "close_fds": True,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
-        else:
-            popen_kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
-        if args.open:
-            webbrowser.open(url)
-        stop_cmd = f"Stop-Process -Id {proc.pid}" if os.name == "nt" else f"kill {proc.pid}"
-        print(f"Agent Hub UI started in background: {url} (PID: {proc.pid})")
+        pid, url, stop_cmd = _launch_ui_background(
+            host=args.host,
+            port=args.port,
+            open_browser=args.open,
+        )
+        print(f"Agent Hub UI started in background: {url} (PID: {pid})")
         print(f"Stop command: {stop_cmd}")
         return 0
 
@@ -951,6 +1156,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--open", action="store_true", help="Open browser automatically.")
     p_ui.add_argument("-b", "--background", action="store_true", help="Run detached in the background and print PID/stop command.")
     p_ui.set_defaults(func=_cmd_ui)
+
+    p_setup = sub.add_parser("setup", help="Interactive setup wizard for global mode, agents, sync, skill, and UI.")
+    p_setup.add_argument("-y", "--yes", action="store_true", help="Run non-interactively using defaults or provided flags.")
+    p_setup.add_argument("--mode", choices=list(INSTALL_MODES), default=None, help="Global install mode.")
+    p_setup.add_argument("--agents", default=None, help="Comma-separated target agents (codex,claude,antigravity,opencode).")
+    p_setup.add_argument("--profile", choices=list(SUPPORTED_PROFILES), default=None, help="Sync profile (safe or optimized).")
+    p_setup.add_argument("--no-skill", action="store_true", help="Skip installing the multi-agent-orchestration skill.")
+    p_setup.add_argument("--no-ui", action="store_true", help="Skip the prompt to launch Agent Hub UI in background.")
+    p_setup.add_argument("--json", action="store_true", help="Output result as JSON (implies non-interactive).")
+    p_setup.set_defaults(func=_cmd_setup)
 
     p_wt = sub.add_parser("worktree", help="Manage isolated git worktrees for parallel Workers.")
     wt_sub = p_wt.add_subparsers(dest="wt_action", required=True)

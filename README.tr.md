@@ -61,6 +61,22 @@ Bu repoda Partispanya (agent-hub) kur:
 6. `hub doctor --json` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
 ```
 
+### 2 Adımda Hızlı Başlangıç (Quick Start)
+
+```bash
+# Ön koşullar: Python 3.11+ ve Git
+pip install git+https://github.com/m-alipir/Partispanya.git
+hub setup
+```
+
+Varsayılanlarla etkileşimsiz (CI/script) kurulum için:
+
+```bash
+hub setup --yes
+```
+
+`hub setup` sırayla global kurulum modunu (`global_prompt` varsayılan), tespit edilen ajanları (`codex`, `claude`, `antigravity`, `opencode`), senkron profilini (`safe` varsayılan / `optimized`), opsiyonel `multi-agent-orchestration` skill kurulumunu (`--no-skill` ile atlanır), `hub sync --apply` + `hub doctor` sağlık özetini ve arka planda UI başlatma seçeneğini (`--no-ui` ile atlanır) yönetir.
+
 ### Klasik CLI Quickstart
 
 ```bash

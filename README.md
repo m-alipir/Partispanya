@@ -61,6 +61,22 @@ Prerequisites: Python 3.11+ and Git.
 6. Verify with `hub doctor --json` and `hub route "check git status only, do not edit" --json`.
 ```
 
+### 2-Step Quick Start
+
+```bash
+# Prerequisites: Python 3.11+ and Git
+pip install git+https://github.com/m-alipir/Partispanya.git
+hub setup
+```
+
+For non-interactive / CI setup using defaults:
+
+```bash
+hub setup --yes
+```
+
+`hub setup` walks you through install mode (`global_prompt` default), detected agents (`codex`, `claude`, `antigravity`, `opencode`), sync profile (`safe` default vs `optimized`), optional `multi-agent-orchestration` skill install (`--no-skill` to skip), `hub sync --apply` + `hub doctor` health summary, and an optional background UI launch (`--no-ui` to skip).
+
 ### Classic CLI Quickstart
 
 ```bash
