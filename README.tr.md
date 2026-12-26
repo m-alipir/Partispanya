@@ -8,10 +8,12 @@
 
 <p align="center">
   Token kanamasını durduran ve AI kodlama ajanlarını disiplinli tutan yerel MCP sunucusu, CLI ve hook köprüsü.<br />
-  <strong>5 sabit araç</strong> · <strong>Prompt cache dostu</strong> · <strong>3-rol orkestrasyon.</strong>
+  <strong>5 sabit araç</strong> · <strong>Prompt cache dostu</strong> · <strong>3-rol orkestrasyon (+ opsiyonel <code>Researcher</code>).</strong>
 </p>
 
 <br />
+
+<p align="center"><sub><strong>Sentetik mikro-benchmarklar</strong> (<code>scripts/benchmark.py</code> — canlı oturum Net ROI hesabı aşağıdadır)</sub></p>
 
 <table>
   <tr>
@@ -50,26 +52,33 @@ Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına ya
 
 ```text
 Bu repoda Partispanya (agent-hub) kur:
-1. `pip install -e .` çalıştır.
-2. `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (kullanıcıya varsayılan model rollerini koruyup korumayacağını veya kendi platform/aboneliğine göre tek ya da virgülle birden fazla modelle özelleştirmek isteyip istemediğini sor).
+1. `pip install git+https://github.com/m-alipir/Partispanya.git` çalıştır (veya Partispanya'yı klonlayıp `pip install -e <yol>` çalıştır).
+2. Hedef repo içinde `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (isteğe bağlı `hub presets` ile hazır rol şablonu seç; varsayılan model rollerini koruyup korumayacağını veya tek/virgüllü liste ile özelleştirmek isteyip istemediğini sor).
 3. Kurulum sırasında kullanıcıya `multi-agent-orchestration` skill'ini seçtiği platforma kurmak isteyip istemediğini sor (varsayılan: Evet; `--no-skill` ile atlanabilir).
-4. `hub sync --apply --profile optimized` ile MCP ve hook adaptörlerini yedekli olarak eşitle (korumalı global dosyalara sormadan yazma).
-5. `pytest tests/test_e2e.py -q` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
+4. `hub sync --apply --profile safe` ile MCP ve hook adaptörlerini yedekli olarak eşitle (`safe` varsayılandır; `optimized` model/eklenti ayarlarına dokunduğu için opt-in'dir; korumalı global dosyalara sormadan yazma).
+5. `hub doctor --json` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
 ```
 
 ### Klasik CLI Quickstart
 
 ```bash
-# 1. Kurulum
-pip install -e .
+# 1. Kurulum (GitHub'dan veya klonlayıp `pip install -e <yol>`)
+pip install git+https://github.com/m-alipir/Partispanya.git
 
-# 2. Proje defterini (.agent-hub/) ve proje vitesini oluştur
+# 2. Hedef repo içinde proje defterini (.agent-hub/) ve proje vitesini oluştur
 hub init
 
-# 3. MCP sunucusu ve hook adaptörlerini eşitle (otomatik .bak yedeği alır)
-hub sync --apply --profile optimized
+# Opsiyonel: rol şablonlarını görüntüle/seç (economy / balanced [varsayılan] / performance / long_context / custom)
+hub presets
 
-# 4. Yerel kontrol panelini aç (projeler, 3-rol matrisi, STATE.md, Kota X-Ray, router sinyalleri)
+# 3. MCP sunucusu ve hook adaptörlerini eşitle (otomatik .bak yedeği alır)
+#    `safe` varsayılandır; `optimized` model/eklenti ayarlarını değiştirdiği için opt-in'dir
+hub sync --apply --profile safe
+
+# 4. Kurulumu ve hook/adaptör sağlığını doğrula
+hub doctor --json
+
+# 5. Yerel kontrol panelini aç (projeler, roller, STATE.md, Inbox, Kota X-Ray, router sinyalleri)
 hub ui
 ```
 
@@ -96,7 +105,7 @@ flowchart LR
 
 ---
 
-## 3-Rol Matrisi ve Eskalasyon
+## 3-Rol Matrisi, Preset'ler ve Eskalasyon
 
 Her proje ve platform için `.agent-hub/manifest.json` içinde tanımlanır (`hub ui` üzerinden değiştirilebilir):
 
@@ -105,20 +114,32 @@ Her proje ve platform için `.agent-hub/manifest.json` içinde tanımlanır (`hu
 | **`Orchestrator`** | Planlama, mimari kararlar, `.agent-hub/STATE.md` kuyruğu | `orchestrator-lock` doğrudan düzenlemeyi ve ağır döngüleri engeller; `fork_context: false` ile delege eder |
 | **`Worker`** | Doğrudan kodlama, test ve operasyonel komutlar | Dar kapsamlı işlerde hızlı ve düşük maliyetli uygulama |
 | **`Expert`** | Tıkanan görevleri açma | `retry >= 2`: **salt-okunur teşhis** · `retry >= 5`: **tek noktalı cerrahi müdahale** |
+| **`Researcher`** *(opsiyonel)* | Geniş repo/doküman taraması ve salt-okunur kanıt toplama | Salt-okunur kısıt; ham keşif çıktısını ana context dışına izole eder |
 
-> Platform rollerini (`codex` / `antigravity` / `qwen` / `claude`) özelleştirmek için `hub init --configure` çalıştırın veya `hub ui` panelini kullanın.  
-> Her rol tek bir model (`"gpt-6-luna"`) veya birden fazla model listesi (`["model-a", "model-b"]`) kabul eder.
+> Platform rollerini (`codex` / `antigravity` / `qwen` / `claude`) özelleştirmek için `hub init --configure`, `hub presets` çalıştırın veya `hub ui` panelini kullanın.  
+> **5 yerleşik preset:** `economy`, `balanced` *(varsayılan)*, `performance`, `long_context`, `custom`.  
+> Her rol tek bir model (`"gpt-6-luna"`) veya birden fazla model listesi (`["model-a", "model-b"]`) kabul eder.  
+> **Oturum başlangıcı varsayılanı:** `session_start_mode: "passive_brief"` (otomatik yürütme yapmadan kısa özet verir); `"auto_continue"` opt-in'dir.
 
 ### Deterministik `signal_native` Yönlendirme
 
 Ağır bir lokal embedding modeli indirmek yerine `hub route`, zaten açık olan ana LLM'iniz için gerçek mühendislik sinyallerini ve kısa `decision_policy` kartını üretir:
 
 - `retry_count >= 2` / `>= 5` → zorunlu `Expert` eskalasyon kademesi
-- `read_only_constraint` (`"fixleme"`, `"değiştirme"`, `"sadece rapor"`, `"do not edit"`, `git status`, `log`) → zorunlu `operational` / `light`
+- `read_only_constraint` (`"fixleme"`, `"değiştirme"`, `"sadece rapor"`, `"do not edit"`, `git status`) → zorunlu `operational` / `light`
 - `active_task_inherited` → kısa devam/onay mesajları (`"devam"`, `"tamam"`, `"ok"`) aktif `.agent-hub/STATE.md` görevini devralır
 - `blast_radius` → `graphify-out/graph.json` varsa 1-adım etki yarıçapı (yoksa güvenli biçimde `null`)
 
 *(Opsiyonel eski semantic router: `pip install -e ".[semantic]"` kurup `~/.agent-hub/models/router_config.json` içinde `"routing_mode": "semantic_optional"` ayarlayabilirsiniz.)*
+
+### Koruma Kalkanları ve P2 Özellikleri
+
+- **`hub_raw` FTS5 BM25 + `context_lines`:** Saklanan ham araç çıktılarını SQLite FTS5 BM25 sıralaması ve ayarlanabilir çevre satırlarıyla (`context_lines`) arar.
+- **`.claude/settings.json` adaptörü:** `hub sync`, Codex, Antigravity ve OpenCode yanında Claude Code hook/MCP ayarlarını da bağlar.
+- **Shell unwrapper + Self-Modification Lock:** Hook denetimlerinden önce sarmalanmış shell komutlarını çözer ve ajanların korumalı harness/config dosyalarını sessizce değiştirmesini engeller.
+- **Single-Bounce Evidence Gate:** Başarısız deneme sonrası görev ilerletmeden/kapatmadan önce somut doğrulama kanıtı zorunlu kılarak kör tekrar döngülerini keser.
+- **Risk Map:** Düzenleme öncesi yüksek etkili dosyaları ve blast-radius sıcak noktalarını işaretler.
+- **Solo-first Team Mode:** Tek worker varsayılanıdır; paralel dallara çıkıldığında opt-in ekip koordinasyon metaverisi sunar.
 
 ---
 
@@ -127,8 +148,8 @@ Ağır bir lokal embedding modeli indirmek yerine `hub route`, zaten açık olan
 Tek `Worker` varsa worktree açılmaz. **2+ paralel Worker** aynı anda kod yazıyorsa her biri kendi dalında izole edilir:
 
 ```bash
-hub worktree create t1-api           # .worktrees/t1-api altında wt/t1-api dalı açar
-hub worktree list                    # aktif worktree'leri, dallarını ve dirty durumunu listeler
+hub worktree create t1-api           # .worktrees/t1-api altında wt/t1-api dalı açar (+ deterministik port offset)
+hub worktree list                    # aktif worktree'leri, dallarını, port offset'lerini ve dirty durumunu listeler
 hub worktree merge t1-api --delete   # temizse --no-ff ile birleştirir (çakışmada abort eder)
 hub worktree clean t1-api            # worktree ve geçici dalı siler
 ```
@@ -141,9 +162,9 @@ hub worktree clean t1-api            # worktree ve geçici dalı siler
 
 `hub ui` komutu, kapattığınızda arka planda daemon bırakmayan hafif Starlette panelini açar:
 
-- Token tasarrufu ve hook telemetri özetleri
-- Proje vitesi ve 3-rol matrisi düzenleyici (`codex` / `antigravity` / `qwen` / `claude`)
-- `.agent-hub/STATE.md` görev kuyruğu ve devir mührü
+- Token tasarrufu (canlı oturum Net ROI dahil) ve hook telemetri özetleri
+- Proje vitesi, 5 preset ve 3-rol matrisi (+ opsiyonel `Researcher`) düzenleyici (`codex` / `antigravity` / `qwen` / `claude`)
+- `.agent-hub/STATE.md` görev kuyruğu, devir mührü ve **Inbox** (bekleyen eskalasyon, gate ve bildirimler)
 - Oturum ve Kota X-Ray (vites eşiğini aşan maraton sohbetleri işaretler)
 - Canlı `signal_native` yönlendirme simülatörü ve adaptör eşitleme durumu
 
@@ -151,10 +172,10 @@ hub worktree clean t1-api            # worktree ve geçici dalı siler
 
 ## Benchmark ve Testleri Yeniden Çalıştırma
 
-Yukarıdaki tüm rakamlar [`scripts/benchmark.py`](scripts/benchmark.py) ile sıfır ağ çağrısıyla doğrudan bu repodan ölçülmüştür:
+Yukarıdaki tüm rakamlar [`scripts/benchmark.py`](scripts/benchmark.py) ile sıfır ağ çağrısıyla doğrudan bu repodan ölçülmüş **sentetik mikro-benchmark** sonuçlarıdır. Gerçek oturum muhasebesi için canlı **Net ROI**, `compute_net_roi` ile hesaplanır ve brüt filtre/cache tasarrufundan `hub_raw` tekrar-çekim karakterleri düşülür.
 
 ```bash
-# Kendi makinenizde yeniden ölçün
+# Sentetik mikro-benchmark'ları kendi makinenizde yeniden ölçün
 python scripts/benchmark.py
 python scripts/benchmark.py --json
 
@@ -162,7 +183,7 @@ python scripts/benchmark.py --json
 pytest tests/test_e2e.py -q
 ```
 
-`scripts/benchmark.py --json` ölçüm kırılımı:
+`scripts/benchmark.py --json` sentetik mikro-benchmark ölçüm kırılımı:
 
 | Benchmark | Ham | Filtrelenmiş | Tasarruf |
 | :--- | ---: | ---: | ---: |

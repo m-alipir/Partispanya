@@ -8,10 +8,12 @@
 
 <p align="center">
   A local MCP server, CLI, and hook bridge that stops token bleed and keeps AI coding agents disciplined.<br />
-  <strong>5 fixed tools</strong> · <strong>Prompt-cache safe</strong> · <strong>3-role orchestration.</strong>
+  <strong>5 fixed tools</strong> · <strong>Prompt-cache safe</strong> · <strong>3-role orchestration (+ optional <code>Researcher</code>).</strong>
 </p>
 
 <br />
+
+<p align="center"><sub><strong>Synthetic micro-benchmarks</strong> (<code>scripts/benchmark.py</code> — see live-session Net ROI below)</sub></p>
 
 <table>
   <tr>
@@ -49,27 +51,34 @@
 Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let your agent set everything up in one shot:
 
 ```text
-Install Partispanya (agent-hub) in this repo:
-1. Run `pip install -e .`.
-2. Run `hub init` to create `.agent-hub/` and detect the project tier (ask the user whether to keep the default model roles for their platform or customize them — single model or comma-separated list).
+Install Partispanya (agent-hub) for this repo:
+1. Run `pip install git+https://github.com/m-alipir/Partispanya.git` (or clone Partispanya and run `pip install -e <path>`).
+2. Inside the target repo, run `hub init` to create `.agent-hub/` and detect the project tier (optionally pick a role preset with `hub presets`; ask whether to keep default model roles or customize them — single model or comma-separated list).
 3. During setup, ask the user whether to install the `multi-agent-orchestration` skill for their selected platform (default: Yes; skipped with `--no-skill`).
-4. Run `hub sync --apply --profile optimized` to back up and wire MCP/hook configs cleanly (never overwrite protected global files without asking).
-5. Verify with `pytest tests/test_e2e.py -q` and `hub route "check git status only, do not edit" --json`.
+4. Run `hub sync --apply --profile safe` to back up and wire MCP/hook configs cleanly (`safe` is default; `optimized` is opt-in because it tweaks model/plugin settings; never overwrite protected global files without asking).
+5. Verify with `hub doctor --json` and `hub route "check git status only, do not edit" --json`.
 ```
 
 ### Classic CLI Quickstart
 
 ```bash
-# 1. Install
-pip install -e .
+# 1. Install (from GitHub, or clone + `pip install -e <path>`)
+pip install git+https://github.com/m-alipir/Partispanya.git
 
-# 2. Initialize project ledger (.agent-hub/) and detect tier
+# 2. Inside the target repo, initialize project ledger (.agent-hub/) and detect tier
 hub init
 
-# 3. Sync MCP server and hook adapters (creates automatic .bak backups)
-hub sync --apply --profile optimized
+# Optional: inspect or switch role presets (economy / balanced [default] / performance / long_context / custom)
+hub presets
 
-# 4. Launch the local control panel (projects, roles, STATE.md, Quota X-Ray, router signals)
+# 3. Sync MCP server and hook adapters (creates automatic .bak backups)
+#    `safe` is default; `optimized` is opt-in because it tweaks model/plugin settings
+hub sync --apply --profile safe
+
+# 4. Verify installation and hook/adapter health
+hub doctor --json
+
+# 5. Launch the local control panel (projects, roles, STATE.md, Inbox, Quota X-Ray, router signals)
 hub ui
 ```
 
@@ -96,7 +105,7 @@ flowchart LR
 
 ---
 
-## 3-Role Matrix & Escalation
+## 3-Role Matrix, Presets & Escalation
 
 Configured per project and platform in `.agent-hub/manifest.json` (editable in `hub ui`):
 
@@ -105,20 +114,32 @@ Configured per project and platform in `.agent-hub/manifest.json` (editable in `
 | **`Orchestrator`** | Planning, architecture decisions, `.agent-hub/STATE.md` queue | `orchestrator-lock` blocks direct edits & heavy loops; delegates with `fork_context: false` |
 | **`Worker`** | Direct coding, tests, and operational commands | Fast & low-cost execution on scoped tasks |
 | **`Expert`** | Unblocking stuck tasks | `retry >= 2`: **read-only diagnosis** · `retry >= 5`: **single-point surgical edit** |
+| **`Researcher`** *(optional)* | Broad repo/doc scouting and read-only evidence gathering | Read-only constraint; keeps raw exploration out of main context |
 
-> Run `hub init --configure` or open `hub ui` to customize roles per platform (`codex` / `antigravity` / `qwen` / `claude`).  
-> Each role accepts either a single model string (`"gpt-6-luna"`) or a multi-model list (`["model-a", "model-b"]`).
+> Run `hub init --configure`, `hub presets`, or open `hub ui` to customize roles per platform (`codex` / `antigravity` / `qwen` / `claude`).  
+> **5 built-in presets:** `economy`, `balanced` *(default)*, `performance`, `long_context`, `custom`.  
+> Each role accepts either a single model string (`"gpt-6-luna"`) or a multi-model list (`["model-a", "model-b"]`).  
+> **Session start default:** `session_start_mode: "passive_brief"` (injects a concise summary without auto-executing); `"auto_continue"` is opt-in.
 
 ### Deterministic `signal_native` Routing
 
 Instead of downloading a heavy local embedding model, `hub route` emits real engineering signals + a compact `decision_policy` card for the LLM you already have open:
 
 - `retry_count >= 2` / `>= 5` → mandatory `Expert` escalation stage
-- `read_only_constraint` (`"do not edit"`, `"report only"`, `"fixleme"`, `git status`, `log`) → forced `operational` / `light`
+- `read_only_constraint` (`"do not edit"`, `"report only"`, `"fixleme"`, `git status`) → forced `operational` / `light`
 - `active_task_inherited` → short continuation prompts (`"continue"`, `"devam"`, `"ok"`) inherit the active `.agent-hub/STATE.md` task
 - `blast_radius` → 1-hop `graphify-out/graph.json` impact count (or `null` when no graph exists)
 
 *(Optional legacy semantic router: install `pip install -e ".[semantic]"` and set `"routing_mode": "semantic_optional"` in `~/.agent-hub/models/router_config.json`.)*
+
+### Guardrails & P2 Features
+
+- **`hub_raw` FTS5 BM25 + `context_lines`:** Search stored raw tool outputs via SQLite FTS5 BM25 ranking with configurable surrounding `context_lines`.
+- **`.claude/settings.json` adapter:** `hub sync` wires Claude Code hook/MCP configuration alongside Codex, Antigravity, and OpenCode.
+- **Shell unwrapper + Self-Modification Lock:** Unwraps nested shell wrappers before hook checks and blocks agents from silently modifying protected harness/config files.
+- **Single-Bounce Evidence Gate:** Requires concrete verification evidence before advancing/closing a task after a failed attempt, avoiding blind retry loops.
+- **Risk Map:** Flags high-impact files and blast-radius hotspots before edits land.
+- **Solo-first Team Mode:** Defaults to a single worker, with opt-in multi-agent coordination metadata when scaling to parallel branches.
 
 ---
 
@@ -127,8 +148,8 @@ Instead of downloading a heavy local embedding model, `hub route` emits real eng
 Skip worktrees for a single `Worker`. When **2+ Workers** edit code in parallel, isolate each branch:
 
 ```bash
-hub worktree create t1-api           # creates .worktrees/t1-api on branch wt/t1-api
-hub worktree list                    # shows active worktrees, branches & dirty status
+hub worktree create t1-api           # creates .worktrees/t1-api on branch wt/t1-api (+ deterministic port offset)
+hub worktree list                    # shows active worktrees, branches, port offsets & dirty status
 hub worktree merge t1-api --delete   # clean --no-ff merge (aborts safely on conflict)
 hub worktree clean t1-api            # remove worktree and branch
 ```
@@ -141,9 +162,9 @@ hub worktree clean t1-api            # remove worktree and branch
 
 Run `hub ui` to open the lightweight local Starlette panel (no background daemon after exit):
 
-- Token savings & hook telemetry analytics
-- Project tier & 3-role matrix editor (`codex` / `antigravity` / `qwen` / `claude`)
-- `.agent-hub/STATE.md` task queue & handoff seal
+- Token savings (including live-session Net ROI) & hook telemetry analytics
+- Project tier, 5 presets & 3-role matrix (+ optional `Researcher`) editor (`codex` / `antigravity` / `qwen` / `claude`)
+- `.agent-hub/STATE.md` task queue, handoff seal & **Inbox** (pending escalations, gates, and notices)
 - Session & Quota X-Ray (flags marathon sessions exceeding tier thresholds)
 - Live `signal_native` router simulator & adapter sync status
 
@@ -151,10 +172,10 @@ Run `hub ui` to open the lightweight local Starlette panel (no background daemon
 
 ## Reproduce Benchmarks & Tests
 
-All headline metrics above are generated directly by [`scripts/benchmark.py`](scripts/benchmark.py) on real code paths with zero network calls:
+All headline metrics above are **synthetic micro-benchmarks** generated directly by [`scripts/benchmark.py`](scripts/benchmark.py) on real code paths with zero network calls. For real-world accounting, live-session **Net ROI** is computed via `compute_net_roi`, which subtracts any `hub_raw` refetch characters from gross filter/cache savings.
 
 ```bash
-# Re-run benchmarks on your machine
+# Re-run synthetic micro-benchmarks on your machine
 python scripts/benchmark.py
 python scripts/benchmark.py --json
 
@@ -162,7 +183,7 @@ python scripts/benchmark.py --json
 pytest tests/test_e2e.py -q
 ```
 
-Measured breakdown from `scripts/benchmark.py --json`:
+Measured synthetic micro-benchmark breakdown from `scripts/benchmark.py --json`:
 
 | Benchmark | Raw | After | Saved |
 | :--- | ---: | ---: | ---: |
