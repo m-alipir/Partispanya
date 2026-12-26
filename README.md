@@ -70,6 +70,16 @@ python -m pip install git+https://github.com/m-alipir/Partispanya.git
 
 # 2. Change to the target project directory, then initialize its ledger and detect tier
 hub init
+# Optional: keep .agent-hub/ local-only via .git/info/exclude (never touches .gitignore), or opt into shared repo tracking
+hub init --local-only
+hub init --shared
+
+# Optional: inspect or switch global install mode (global_prompt [default] / project_only / global_local_only / global_shared)
+hub mode
+
+# Optional: non-destructive manifest upgrade or ignore an uninitialized repo
+hub upgrade --project .
+hub ignore .
 
 # Optional: inspect or switch role presets (economy / balanced [default] / performance / long_context / custom)
 hub presets
@@ -96,6 +106,19 @@ hub ui --open --background
 
 > [!IMPORTANT]
 > **100% local & prompt-cache safe:** No external telemetry, no required model server, and all hooks/logs stay on your machine under `~/.agent-hub/`. Exactly **5 fixed MCP tools** (`hub_read`, `hub_exec`, `hub_search`, `hub_project`, `hub_raw`) keep the top prefix stable so API prompt caching (up to **90% input discount**) stays intact.
+
+### Global Install Modes (`~/.agent-hub/global.json`)
+
+| Mode (`hub mode <name>`) | Behavior on uninitialized Git repos | Default `hub init` scope |
+| :--- | :--- | :--- |
+| **`global_prompt`** *(default)* | Zero-write `SessionStart` prompt suggesting `hub init --local-only`, `--shared`, or `hub ignore` | `local_only` (`.git/info/exclude`) |
+| **`project_only`** | No prompt; only initialized repos are managed | `local_only` (`.git/info/exclude`) |
+| **`global_local_only`** | No prompt; defaults new inits to local-only isolation | `local_only` (`.git/info/exclude`) |
+| **`global_shared`** | No prompt; defaults new inits to shared repo tracking | `shared` |
+
+- `hub init --local-only` excludes `.agent-hub/` via `.git/info/exclude` (never touches `.gitignore`); `hub init --shared` skips local exclusion.
+- `hub upgrade --project .` performs a backward-compatible, non-destructive manifest upgrade (adds missing fields without overwriting existing roles/settings).
+- `hub ignore <path>` (or `--remove`) silences the `SessionStart` prompt for a specific uninitialized repo.
 
 ---
 

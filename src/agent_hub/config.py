@@ -13,9 +13,24 @@ TierName = Literal["small", "medium", "large"]
 
 PROJECT_HUB_DIR = ".agent-hub"
 MANIFEST_FILENAME = "manifest.json"
+GLOBAL_CONFIG_FILENAME = "global.json"
 STATE_JSON_FILENAME = "state.json"
 STATE_MD_FILENAME = "STATE.md"
 CACHE_TTL_SECONDS = 45 * 60  # 45 minutes
+
+INSTALL_MODES: tuple[str, ...] = (
+    "global_prompt",
+    "project_only",
+    "global_local_only",
+    "global_shared",
+)
+
+INSTALL_MODE_DEFAULTS: dict[str, dict[str, Any]] = {
+    "global_prompt": {"prompt_uninitialized": True, "default_scope": "local_only"},
+    "project_only": {"prompt_uninitialized": False, "default_scope": "local_only"},
+    "global_local_only": {"prompt_uninitialized": False, "default_scope": "local_only"},
+    "global_shared": {"prompt_uninitialized": False, "default_scope": "shared"},
+}
 
 RoleValue = str | list[str]
 
@@ -342,6 +357,129 @@ def get_backups_dir() -> Path:
 def get_registry_path() -> Path:
     """Path to the registered projects index JSON."""
     return get_hub_home() / "projects.json"
+
+
+def get_global_config_path() -> Path:
+    """Path to the global agent-hub settings JSON (`~/.agent-hub/global.json`)."""
+    return get_hub_home() / GLOBAL_CONFIG_FILENAME
+
+
+def _default_global_config() -> dict[str, Any]:
+    mode = "global_prompt"
+    meta = INSTALL_MODE_DEFAULTS[mode]
+    return {
+        "schema_version": 1,
+        "install_mode": mode,
+        "prompt_uninitialized": bool(meta["prompt_uninitialized"]),
+        "default_scope": str(meta["default_scope"]),
+        "ignored_projects": [],
+    }
+
+
+def _normalize_global_config(raw: Any) -> dict[str, Any]:
+    base = _default_global_config()
+    if not isinstance(raw, dict):
+        return base
+    mode = str(raw.get("install_mode", base["install_mode"])).strip().lower()
+    if mode not in INSTALL_MODE_DEFAULTS:
+        mode = "global_prompt"
+    meta = INSTALL_MODE_DEFAULTS[mode]
+
+    default_scope = str(raw.get("default_scope", meta["default_scope"])).strip().lower()
+    if default_scope not in {"local_only", "shared"}:
+        default_scope = str(meta["default_scope"])
+
+    raw_ignored = raw.get("ignored_projects")
+    ignored: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw_ignored, list):
+        for item in raw_ignored:
+            if not isinstance(item, str) or not item.strip():
+                continue
+            norm = normalize_path(item.strip())
+            if norm not in seen:
+                seen.add(norm)
+                ignored.append(str(Path(item.strip()).expanduser().resolve()))
+
+    out: dict[str, Any] = {
+        "schema_version": int(raw.get("schema_version", 1)) if isinstance(raw.get("schema_version"), int) else 1,
+        "install_mode": mode,
+        "prompt_uninitialized": bool(raw.get("prompt_uninitialized", meta["prompt_uninitialized"])),
+        "default_scope": default_scope,
+        "ignored_projects": ignored,
+    }
+    if isinstance(raw.get("updated_at"), str):
+        out["updated_at"] = raw["updated_at"]
+    return out
+
+
+def load_global_config() -> dict[str, Any]:
+    """Load `~/.agent-hub/global.json`, defaulting safely to `global_prompt` when missing."""
+    path = get_global_config_path()
+    if not path.is_file():
+        return _default_global_config()
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return _default_global_config()
+    return _normalize_global_config(parsed)
+
+
+def save_global_config(config: dict[str, Any]) -> dict[str, Any]:
+    """Atomically persist normalized global config to `~/.agent-hub/global.json`."""
+    normalized = _normalize_global_config(config)
+    normalized["updated_at"] = datetime.now(timezone.utc).isoformat()
+    path = get_global_config_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
+    payload = json.dumps(normalized, indent=2, ensure_ascii=False) + "\n"
+    try:
+        tmp_path.write_text(payload, encoding="utf-8", newline="\n")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return normalized
+
+
+def set_install_mode(mode: str) -> dict[str, Any]:
+    """Set global install mode and persist its `prompt_uninitialized` and `default_scope` defaults."""
+    mode_key = str(mode).strip().lower()
+    if mode_key not in INSTALL_MODE_DEFAULTS:
+        raise ValueError(f"Unsupported install mode: {mode!r}. Expected one of {list(INSTALL_MODES)}.")
+    cfg = load_global_config()
+    meta = INSTALL_MODE_DEFAULTS[mode_key]
+    cfg["install_mode"] = mode_key
+    cfg["prompt_uninitialized"] = bool(meta["prompt_uninitialized"])
+    cfg["default_scope"] = str(meta["default_scope"])
+    return save_global_config(cfg)
+
+
+def ignore_project(root: str | Path) -> dict[str, Any]:
+    """Add a project root to `ignored_projects` in `~/.agent-hub/global.json`."""
+    root_path = Path(root).expanduser().resolve()
+    target_key = normalize_path(root_path)
+    cfg = load_global_config()
+    ignored: list[str] = list(cfg.get("ignored_projects") or [])
+    if not any(normalize_path(p) == target_key for p in ignored):
+        ignored.append(str(root_path))
+    cfg["ignored_projects"] = ignored
+    return save_global_config(cfg)
+
+
+def unignore_project(root: str | Path) -> dict[str, Any]:
+    """Remove a project root from `ignored_projects` in `~/.agent-hub/global.json`."""
+    root_path = Path(root).expanduser().resolve()
+    target_key = normalize_path(root_path)
+    cfg = load_global_config()
+    ignored: list[str] = [
+        p for p in (cfg.get("ignored_projects") or []) if normalize_path(p) != target_key
+    ]
+    cfg["ignored_projects"] = ignored
+    return save_global_config(cfg)
 
 
 def set_project_tier(root: str | Path, tier: TierName) -> ProjectConfig:

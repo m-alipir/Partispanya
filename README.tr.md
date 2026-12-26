@@ -70,6 +70,16 @@ python -m pip install git+https://github.com/m-alipir/Partispanya.git
 
 # 2. Hedef proje dizinine geç, proje defterini (.agent-hub/) ve proje vitesini oluştur
 hub init
+# Opsiyonel: .agent-hub/ dosyalarını .git/info/exclude ile yerel tut (.gitignore'a dokunmaz) veya paylaşımlı olarak başlat
+hub init --local-only
+hub init --shared
+
+# Opsiyonel: global kurulum modunu görüntüle/seç (global_prompt [varsayılan] / project_only / global_local_only / global_shared)
+hub mode
+
+# Opsiyonel: geriye uyumlu, tahribatsız manifest yükseltmesi veya başlatılmamış repoyu yoksayma
+hub upgrade --project .
+hub ignore .
 
 # Opsiyonel: rol şablonlarını görüntüle/seç (economy / balanced [varsayılan] / performance / long_context / custom)
 hub presets
@@ -96,6 +106,19 @@ hub ui --open --background
 
 > [!IMPORTANT]
 > **%100 yerel ve prompt-cache dostu:** Harici telemetri veya zorunlu model sunucusu yoktur; tüm hook ve loglar `~/.agent-hub/` altında cihazınızda kalır. Yalnızca **5 sabit MCP aracı** (`hub_read`, `hub_exec`, `hub_search`, `hub_project`, `hub_raw`) üst prefix'i sabit tutarak API prompt cache (**%90'a varan indirim**) oranını korur.
+
+### Global Kurulum Modları (`~/.agent-hub/global.json`)
+
+| Mod (`hub mode <ad>`) | Başlatılmamış Git repolarındaki davranış | Varsayılan `hub init` kapsamı |
+| :--- | :--- | :--- |
+| **`global_prompt`** *(varsayılan)* | Dosya yazmayan (zero-write) `SessionStart` uyarısı (`--local-only`, `--shared` veya `hub ignore` önerir) | `local_only` (`.git/info/exclude`) |
+| **`project_only`** | Uyarı vermez; yalnızca başlatılmış repolar yönetilir | `local_only` (`.git/info/exclude`) |
+| **`global_local_only`** | Uyarı vermez; yeni kurulumları varsayılan olarak yerel izolasyona alır | `local_only` (`.git/info/exclude`) |
+| **`global_shared`** | Uyarı vermez; yeni kurulumları varsayılan olarak paylaşımlı takibe alır | `shared` |
+
+- `hub init --local-only`, `.agent-hub/` klasörünü `.git/info/exclude` ile yerel tutar (`.gitignore`'a dokunmaz); `hub init --shared` yerel hariç tutmayı atlar.
+- `hub upgrade --project .`, geriye uyumlu ve tahribatsız manifest yükseltmesi yapar (mevcut rol/ayarları ezmeden eksik alanları ekler).
+- `hub ignore <yol>` (veya `--remove`), belirli bir başlatılmamış repo için `SessionStart` uyarısını kapatır.
 
 ---
 

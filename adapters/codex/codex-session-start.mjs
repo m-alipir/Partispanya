@@ -16,6 +16,25 @@ const TERMINAL_OR_PAUSED_STATUSES = new Set([
 ]);
 const PASSIVE_BRIEF_INSTRUCTION =
   "Follow the user's current prompt first. Only resume the active task if the user asks to continue.";
+const TIER_IGNORE_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  "__pycache__",
+  "Library",
+  "Temp",
+  "Obj",
+  "target",
+  ".next",
+  ".cache",
+  "out",
+]);
+const TIER_SMALL_MAX_FILES = 30;
+const TIER_MEDIUM_MAX_FILES = 150;
+const TIER_MAX_SCAN_DEPTH = 4;
 
 function getHubHome() {
   return process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
@@ -79,6 +98,115 @@ function readJsonSafe(filePath) {
   } catch {
     return {};
   }
+}
+
+function normalizePath(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath.trim()) return "";
+  let resolved = path.resolve(targetPath.trim());
+  const root = path.parse(resolved).root;
+  while (resolved.length > root.length && (resolved.endsWith("/") || resolved.endsWith("\\"))) {
+    resolved = resolved.slice(0, -1);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function findGitRoot(startDir) {
+  let dir = path.resolve(startDir || process.cwd());
+  for (let i = 0; i < 20; i++) {
+    if (!isHomeDir(dir)) {
+      const gitPath = path.join(dir, ".git");
+      try {
+        if (fs.existsSync(gitPath)) {
+          const st = fs.statSync(gitPath);
+          if (st.isDirectory() || st.isFile()) {
+            return dir;
+          }
+        }
+      } catch {
+        // Ignore unreadable .git path.
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+function readGlobalConfig() {
+  const defaults = {
+    install_mode: "global_prompt",
+    prompt_uninitialized: true,
+    default_scope: "local_only",
+    ignored_projects: [],
+  };
+  const raw = readJsonSafe(path.join(getHubHome(), "global.json"));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return defaults;
+  }
+  return {
+    install_mode:
+      typeof raw.install_mode === "string" && raw.install_mode.trim()
+        ? raw.install_mode.trim().toLowerCase()
+        : defaults.install_mode,
+    prompt_uninitialized:
+      typeof raw.prompt_uninitialized === "boolean"
+        ? raw.prompt_uninitialized
+        : defaults.prompt_uninitialized,
+    default_scope:
+      typeof raw.default_scope === "string" && raw.default_scope.trim()
+        ? raw.default_scope.trim().toLowerCase()
+        : defaults.default_scope,
+    ignored_projects: Array.isArray(raw.ignored_projects)
+      ? raw.ignored_projects.filter((item) => typeof item === "string" && item.trim())
+      : defaults.ignored_projects,
+  };
+}
+
+function estimateTier(gitRoot) {
+  try {
+    const assetsDir = path.join(gitRoot, "Assets");
+    if (fs.existsSync(assetsDir) && fs.statSync(assetsDir).isDirectory()) {
+      return "large";
+    }
+  } catch {
+    // Ignore unreadable Assets directory.
+  }
+
+  let fileCount = 0;
+  const stack = [{ dir: gitRoot, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (depth < TIER_MAX_SCAN_DEPTH && !TIER_IGNORE_DIRS.has(entry.name)) {
+          stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      } else if (entry.isFile()) {
+        fileCount += 1;
+        if (fileCount > TIER_MEDIUM_MAX_FILES) {
+          return "large";
+        }
+      }
+    }
+  }
+  if (fileCount <= TIER_SMALL_MAX_FILES) return "small";
+  return "medium";
+}
+
+function getModel(payload) {
+  return (
+    (typeof payload.model === "string" && payload.model.trim()) ||
+    (typeof payload.model_name === "string" && payload.model_name.trim()) ||
+    (process.env.AGENT_HUB_ACTIVE_MODEL || process.env.CODEX_MODEL || "").trim() ||
+    null
+  );
 }
 
 function getSessionStartMode(manifest) {
@@ -161,7 +289,48 @@ async function main() {
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
   const projectRoot = findProjectRoot(cwd);
-  if (!projectRoot) return;
+  if (!projectRoot) {
+    const globalCfg = readGlobalConfig();
+    if (globalCfg.install_mode === "project_only" || globalCfg.prompt_uninitialized === false) {
+      return;
+    }
+    const gitRoot = findGitRoot(cwd);
+    if (!gitRoot) return;
+
+    const normalizedGitRoot = normalizePath(gitRoot);
+    const ignored = globalCfg.ignored_projects.some(
+      (entry) => normalizePath(entry) === normalizedGitRoot
+    );
+    if (ignored) return;
+
+    const estimatedTier = estimateTier(gitRoot);
+    const additionalContext = [
+      `Agent-Hub: This git repository (${path.basename(gitRoot)}, estimated tier: ${estimatedTier}) is not initialized (default_scope: ${globalCfg.default_scope}).`,
+      "Ask the user whether to run `hub init --local-only`, `hub init --shared`, or `hub ignore`; never create files without confirmation.",
+    ].join("\n");
+
+    const out = {
+      hookSpecificOutput: {
+        hookEventName: "SessionStart",
+        additionalContext,
+      },
+    };
+    process.stdout.write(JSON.stringify(out));
+
+    appendLog({
+      ts: new Date().toISOString(),
+      agent: "codex",
+      hook: "SessionStart",
+      project_root: gitRoot,
+      model: getModel(payload),
+      decision: "prompt_init",
+      estimated_tier: estimatedTier,
+      install_mode: globalCfg.install_mode,
+      default_scope: globalCfg.default_scope,
+      duration_ms: Date.now() - startMs,
+    });
+    return;
+  }
   const hubDir = path.join(projectRoot, ".agent-hub");
 
   const stateMd = readTextSafe(path.join(hubDir, "STATE.md"));
@@ -185,17 +354,12 @@ async function main() {
   };
   process.stdout.write(JSON.stringify(out));
 
-  const model =
-    (typeof payload.model === "string" && payload.model.trim()) ||
-    (typeof payload.model_name === "string" && payload.model_name.trim()) ||
-    (process.env.AGENT_HUB_ACTIVE_MODEL || process.env.CODEX_MODEL || "").trim();
-
   appendLog({
     ts: new Date().toISOString(),
     agent: "codex",
     hook: "SessionStart",
     project_root: projectRoot,
-    model: model || null,
+    model: getModel(payload),
     decision: "allow",
     has_state_md: Boolean(stateMd),
     has_arch_md: Boolean(archHead),

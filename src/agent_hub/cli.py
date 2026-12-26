@@ -15,6 +15,7 @@ from typing import Sequence
 
 from agent_hub.config import (
     DEFAULT_ROLE_MATRIX,
+    INSTALL_MODES,
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
     TIER_PRESETS,
@@ -24,8 +25,12 @@ from agent_hub.config import (
     get_hub_home,
     get_raw_dir,
     get_telemetry_log_path,
+    ignore_project,
+    load_global_config,
     load_project_config,
     normalize_role_value,
+    set_install_mode,
+    unignore_project,
     update_platform_roles,
 )
 from agent_hub.decision_router import classify_task
@@ -151,7 +156,18 @@ def _run_role_wizard(
 def _cmd_init(args: argparse.Namespace) -> int:
     from agent_hub.skill_loader import install_orchestration_skill
 
-    result = init_project(root=args.root, archive_bloat=args.archive_bloat)
+    local_only_opt: bool | None = None
+    if getattr(args, "local_only", False):
+        local_only_opt = True
+    elif getattr(args, "shared", False):
+        local_only_opt = False
+
+    result = init_project(
+        root=args.root,
+        archive_bloat=args.archive_bloat,
+        local_only=local_only_opt,
+        upgrade=bool(getattr(args, "upgrade", False)),
+    )
 
     cli_platform = getattr(args, "platform", None)
     flag_install_skill = bool(getattr(args, "install_skill", False))
@@ -237,12 +253,68 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print(f"  Installed skill: {installed_skill_path}")
     if result.get("created"):
         print(f"  Created: {', '.join(result['created'])}")
+    if result.get("upgraded"):
+        print(f"  Upgraded manifest (added: {', '.join(result.get('added_fields') or [])})")
+    if result.get("local_excluded"):
+        print(f"  Local git exclude updated: {result.get('git_exclude_path')}")
     if result.get("archived_bloat"):
         print(f"  Archived bloat: {', '.join(result['archived_bloat'])}")
     print(
         "  Tip: İlk planlama ve .agent-hub/STATE.md görev kuyruğu için güçlü bir Orchestrator model kullanın; "
         "orchestrator-lock uygulama işlerini ucuz Worker'lara yönlendirir (sıfır lokal model indirmesi)."
     )
+    return 0
+
+
+def _cmd_mode(args: argparse.Namespace) -> int:
+    if args.mode:
+        cfg = set_install_mode(args.mode)
+    else:
+        cfg = load_global_config()
+    if args.json:
+        print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Install mode         : {cfg['install_mode']}")
+    print(f"Prompt uninitialized : {cfg['prompt_uninitialized']}")
+    print(f"Default scope        : {cfg['default_scope']}")
+    print(f"Ignored projects     : {len(cfg.get('ignored_projects') or [])}")
+    return 0
+
+
+def _cmd_upgrade(args: argparse.Namespace) -> int:
+    local_only_opt: bool | None = True if args.local_only else None
+    result = init_project(root=args.project, local_only=local_only_opt, upgrade=True)
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+    print(f"Upgraded project: {result['root']}")
+    if result.get("upgraded"):
+        print(f"  Added fields: {', '.join(result.get('added_fields') or [])}")
+    else:
+        print("  Added fields: none (already up to date)")
+    if result.get("local_excluded"):
+        print(f"  Local git exclude: {result.get('git_exclude_path')}")
+    return 0
+
+
+def _cmd_ignore(args: argparse.Namespace) -> int:
+    if args.remove:
+        cfg = unignore_project(args.project)
+        action = "unignored"
+    else:
+        cfg = ignore_project(args.project)
+        action = "ignored"
+    target = str(Path(args.project).expanduser().resolve())
+    payload = {
+        "action": action,
+        "project": target,
+        "ignored_projects": cfg.get("ignored_projects") or [],
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    print(f"{action.capitalize()} project: {target}")
+    print(f"Total ignored: {len(payload['ignored_projects'])}")
     return 0
 
 
@@ -738,8 +810,51 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip installing bundled multi-agent-orchestration skill.",
     )
+    scope_group = p_init.add_mutually_exclusive_group()
+    scope_group.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Keep .agent-hub/ and related dirs local-only via .git/info/exclude (never touches .gitignore).",
+    )
+    scope_group.add_argument(
+        "--shared",
+        action="store_true",
+        help="Do not add .agent-hub/ to .git/info/exclude (share config in repository).",
+    )
+    p_init.add_argument(
+        "--upgrade",
+        action="store_true",
+        help="Non-destructively upgrade an existing .agent-hub/manifest.json with missing newer fields.",
+    )
     p_init.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_init.set_defaults(func=_cmd_init)
+
+    p_mode = sub.add_parser("mode", help="Get or set the global install mode (~/.agent-hub/global.json).")
+    p_mode.add_argument(
+        "mode",
+        nargs="?",
+        choices=list(INSTALL_MODES),
+        default=None,
+        help="Install mode to persist (omit to inspect current mode).",
+    )
+    p_mode.add_argument("--json", action="store_true", help="Output config as JSON.")
+    p_mode.set_defaults(func=_cmd_mode)
+
+    p_upgrade = sub.add_parser("upgrade", help="Non-destructively upgrade legacy .agent-hub/manifest.json files.")
+    p_upgrade.add_argument("project", nargs="?", default=".", help="Project root directory (default: current directory).")
+    p_upgrade.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Ensure local-only entries exist in .git/info/exclude (never touches .gitignore).",
+    )
+    p_upgrade.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_upgrade.set_defaults(func=_cmd_upgrade)
+
+    p_ignore = sub.add_parser("ignore", help="Add or remove a project from global ignored_projects.")
+    p_ignore.add_argument("project", nargs="?", default=".", help="Project root directory (default: current directory).")
+    p_ignore.add_argument("--remove", action="store_true", help="Remove project from ignored_projects.")
+    p_ignore.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_ignore.set_defaults(func=_cmd_ignore)
 
     p_stats = sub.add_parser("stats", help="Show token savings and hook telemetry summary.")
     p_stats.add_argument("--json", action="store_true", help="Output summary as JSON.")

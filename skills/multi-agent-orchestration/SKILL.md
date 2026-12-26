@@ -39,6 +39,7 @@ Follow the project's `.agent-hub/manifest.json` role matrix (repos without `.age
 - **Single-Bounce Evidence Gate:** Close tasks with a compact verification bundle at `.agent-hub/evidence/<task-id>.json` (command, exit code, summary) instead of re-pasting full logs.
 - **Risk Map:** Respect `.agent-hub/risk-map.json` — agents cannot downgrade human-marked `high` or `critical` risk paths.
 - **Self-Modification Lock:** Never alter guard hooks, policy rules, or `AGENTS.md` without explicit user approval.
+- **Global Install Modes & Lifecycle:** Configure global behavior via `hub mode` (`global_prompt` [default], `project_only`, `global_local_only`, `global_shared`); uninitialized git repos get a zero-write `SessionStart` prompt when enabled. Use `hub init --local-only` to isolate `.agent-hub/` via `.git/info/exclude`, `hub upgrade` for non-destructive manifest updates, and `hub report --project .` for ROI/X-Ray/health summaries.
 
 ## Explicit Override & Close-Out
 - If the user explicitly names a model or role override, honor it without silently substituting another model.

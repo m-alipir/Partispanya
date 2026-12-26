@@ -6,6 +6,7 @@ Integrates with Graphify's existing CLI and `graphify-out/` artifacts
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -25,10 +26,12 @@ from agent_hub.config import (
     STATE_MD_FILENAME,
     detect_project_tier,
     get_registry_path,
+    load_global_config,
     load_project_config,
     normalize_path,
     normalize_role_matrix,
 )
+from agent_hub.presets import DEFAULT_PRESET, DEFAULT_ROLES
 from agent_hub.skill_loader import list_skills_index, match_skills
 from agent_hub.state_manager import (
     _atomic_write_text,
@@ -150,12 +153,136 @@ def _archive_claude_bloat(root: Path, docs_dir: Path) -> bool:
     return True
 
 
-def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[str, Any]:
+LOCAL_GIT_EXCLUDE_ENTRIES: tuple[str, ...] = (
+    ".agent-hub/",
+    "graphify-out/",
+    ".codex/",
+    ".worktrees/",
+)
+
+MANIFEST_SCHEMA_VERSION = 2
+
+
+def _resolve_git_common_dir(root_path: Path) -> Path | None:
+    """Resolve the git common directory for a repo or linked worktree."""
+    dot_git = root_path / ".git"
+    if dot_git.is_dir():
+        return dot_git
+    if dot_git.is_file():
+        try:
+            text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return None
+        match = re.match(r"^gitdir:\s*(.+)$", text, flags=re.IGNORECASE)
+        if not match:
+            return None
+        raw_gitdir = match.group(1).strip()
+        gitdir = Path(raw_gitdir)
+        if not gitdir.is_absolute():
+            gitdir = (root_path / gitdir).resolve()
+        commondir_file = gitdir / "commondir"
+        if commondir_file.is_file():
+            try:
+                common_rel = commondir_file.read_text(encoding="utf-8", errors="replace").strip()
+                if common_rel:
+                    common = Path(common_rel)
+                    return common.resolve() if common.is_absolute() else (gitdir / common).resolve()
+            except OSError:
+                pass
+        return gitdir
+    return None
+
+
+def ensure_local_git_exclude(root: str | Path = ".") -> dict[str, Any]:
+    """Append agent-hub local paths to `.git/info/exclude` without touching `.gitignore`."""
+    root_path = Path(root).expanduser().resolve()
+    git_dir = _resolve_git_common_dir(root_path)
+    if git_dir is None:
+        return {
+            "is_git_repo": False,
+            "updated": False,
+            "exclude_path": None,
+            "added": [],
+            "entries": list(LOCAL_GIT_EXCLUDE_ENTRIES),
+        }
+
+    exclude_path = git_dir / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing_text = ""
+    if exclude_path.is_file():
+        existing_text = exclude_path.read_text(encoding="utf-8", errors="replace")
+
+    existing_lines = {ln.strip() for ln in existing_text.splitlines() if ln.strip()}
+    added = [entry for entry in LOCAL_GIT_EXCLUDE_ENTRIES if entry not in existing_lines]
+
+    if added:
+        prefix = ""
+        if existing_text:
+            prefix = existing_text if existing_text.endswith("\n") else existing_text + "\n"
+        new_text = prefix + "\n".join(added) + "\n"
+        _atomic_write_text(exclude_path, new_text)
+
+    return {
+        "is_git_repo": True,
+        "updated": bool(added),
+        "exclude_path": str(exclude_path),
+        "added": added,
+        "entries": list(LOCAL_GIT_EXCLUDE_ENTRIES),
+    }
+
+
+def _apply_additive_manifest_defaults(manifest_data: dict[str, Any]) -> list[str]:
+    """Fill missing newer manifest keys without overwriting existing user values."""
+    added_fields: list[str] = []
+
+    if "schema_version" not in manifest_data:
+        manifest_data["schema_version"] = MANIFEST_SCHEMA_VERSION
+        added_fields.append("schema_version")
+
+    if "preset" not in manifest_data or not manifest_data.get("preset"):
+        manifest_data["preset"] = DEFAULT_PRESET
+        added_fields.append("preset")
+
+    if "session_start_mode" not in manifest_data or not manifest_data.get("session_start_mode"):
+        manifest_data["session_start_mode"] = "passive_brief"
+        added_fields.append("session_start_mode")
+
+    raw_policies = manifest_data.get("role_policies")
+    if not isinstance(raw_policies, dict):
+        manifest_data["role_policies"] = {"researcher": copy.deepcopy(DEFAULT_ROLES["researcher"])}
+        added_fields.append("role_policies.researcher")
+    elif "researcher" not in raw_policies or not isinstance(raw_policies.get("researcher"), dict):
+        updated_policies = dict(raw_policies)
+        updated_policies["researcher"] = copy.deepcopy(DEFAULT_ROLES["researcher"])
+        manifest_data["role_policies"] = updated_policies
+        added_fields.append("role_policies.researcher")
+
+    return added_fields
+
+
+def init_project(
+    root: str | Path = ".",
+    archive_bloat: bool = False,
+    local_only: bool | None = None,
+    upgrade: bool = False,
+) -> dict[str, Any]:
     """Initialize `.agent-hub/` directory and optional CLAUDE.md bloat archiving.
+
+    When `local_only` is None, inherits from `~/.agent-hub/global.json` (`default_scope`).
+    When `.agent-hub/manifest.json` already exists, performs a non-destructive additive
+    upgrade without overwriting existing `tier`, `role_matrix`, `platform_roles`, `preset`,
+    custom `role_policies`, `STATE.md`, or `arch.md`.
 
     Never reads, modifies, or deletes `AGENTS.md`.
     """
     root_path = Path(root).expanduser().resolve()
+    global_cfg = load_global_config()
+    effective_local_only = (
+        str(global_cfg.get("default_scope", "local_only")).lower() == "local_only"
+        if local_only is None
+        else bool(local_only)
+    )
+
     hub_dir = root_path / PROJECT_HUB_DIR
     docs_dir = hub_dir / "docs"
     hub_dir.mkdir(parents=True, exist_ok=True)
@@ -164,16 +291,22 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
     detected = detect_project_tier(root_path)
     manifest_file = _manifest_path(root_path)
     created: list[str] = []
+    added_fields: list[str] = []
+    upgraded = False
 
     manifest_data = detected.to_manifest_dict()
     if manifest_file.is_file():
         existing = _safe_read_json(manifest_file, None)
         if isinstance(existing, dict):
-            merged = dict(manifest_data)
-            merged.update(existing)
-            merged["roles"] = normalize_role_matrix(existing.get("roles"))
-            manifest_data = merged
+            manifest_data = copy.deepcopy(existing)
+            added_fields = _apply_additive_manifest_defaults(manifest_data)
+            upgraded = bool(added_fields)
+            if "roles" not in manifest_data and "role_matrix" not in manifest_data and "platform_roles" not in manifest_data:
+                manifest_data["roles"] = normalize_role_matrix(None)
+                added_fields.append("roles")
+                upgraded = True
     else:
+        _apply_additive_manifest_defaults(manifest_data)
         created.append(f"{PROJECT_HUB_DIR}/{MANIFEST_FILENAME}")
 
     if manifest_data.get("last_activity_ts") is None:
@@ -204,27 +337,50 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
 
     state_json_file = hub_dir / STATE_JSON_FILENAME
     state_md_file = hub_dir / STATE_MD_FILENAME
-    if not state_json_file.is_file() or not state_md_file.is_file():
+    if not state_json_file.is_file() and not state_md_file.is_file():
         current_state = load_state(root_path)
         save_state(root_path, current_state)
-        if not state_json_file.is_file():
-            created.append(f"{PROJECT_HUB_DIR}/{STATE_JSON_FILENAME}")
+        created.append(f"{PROJECT_HUB_DIR}/{STATE_JSON_FILENAME}")
+        created.append(f"{PROJECT_HUB_DIR}/{STATE_MD_FILENAME}")
+    elif not state_json_file.is_file():
+        current_state = load_state(root_path)
+        _atomic_write_text(
+            state_json_file,
+            json.dumps(current_state, indent=2, ensure_ascii=False) + "\n",
+        )
+        created.append(f"{PROJECT_HUB_DIR}/{STATE_JSON_FILENAME}")
+    elif not state_md_file.is_file():
+        current_state = load_state(root_path)
+        _atomic_write_text(state_md_file, render_state_md(current_state))
         created.append(f"{PROJECT_HUB_DIR}/{STATE_MD_FILENAME}")
 
     archived_claude_md = False
     if archive_bloat:
         archived_claude_md = _archive_claude_bloat(root_path, docs_dir)
 
+    local_excluded = False
+    exclude_result: dict[str, Any] | None = None
+    if effective_local_only:
+        exclude_result = ensure_local_git_exclude(root_path)
+        local_excluded = bool(exclude_result.get("exclude_path"))
+
     register_project(root_path)
 
+    resolved_tier = str(manifest_data.get("tier") or detected.tier)
     return {
         "root": str(root_path),
         "hub_dir": str(hub_dir),
-        "tier": detected.tier,
-        "source_file_count": detected.source_file_count,
-        "is_game_project": detected.is_game_project,
+        "tier": resolved_tier,
+        "source_file_count": int(manifest_data.get("source_file_count", detected.source_file_count)),
+        "is_game_project": bool(manifest_data.get("is_game_project", detected.is_game_project)),
         "created": created,
         "archived_claude_md": archived_claude_md,
+        "upgraded": upgraded,
+        "upgrade_requested": bool(upgrade),
+        "added_fields": added_fields,
+        "local_only": effective_local_only,
+        "local_excluded": local_excluded,
+        "git_exclude_path": exclude_result.get("exclude_path") if exclude_result else None,
     }
 
 
