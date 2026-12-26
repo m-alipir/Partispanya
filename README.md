@@ -48,74 +48,52 @@
 
 ## Install with Your AI Agent
 
-Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let your agent set everything up in one shot:
+Paste this prompt into **Codex, Claude Code, Antigravity, or OpenCode**:
 
 ```text
-Install Partispanya (agent-hub) for this repo:
-Prerequisites: Python 3.11+ and Git.
-1. Install the published Git candidate with `python -m pip install git+https://github.com/m-alipir/Partispanya.git` (a regular, non-editable install).
-2. Change to the project you want to configure, then run `hub init` to create `.agent-hub/` and detect the project tier (optionally pick a role preset with `hub presets`; ask whether to keep default model roles or customize them — single model or comma-separated list).
-3. During setup, ask the user whether to install the `multi-agent-orchestration` skill for their selected platform (default: Yes; skipped with `--no-skill`). If a different version already exists, setup saves it beside the skill as a unique `.bak` file before replacing it; identical content needs no backup.
-4. Preview the supported Codex, Antigravity, OpenCode, or Claude Code targets before writing config: `hub sync --preview --agents codex` (use a comma-separated `--agents` list for multiple targets). Preview makes no changes.
-5. After reviewing the preview, apply it with `hub sync --apply --profile safe --agents codex`. Apply creates `.bak` backups before changing agent configuration; `safe` is the default profile.
-6. Verify with `hub doctor --json` and `hub route "check git status only, do not edit" --json`.
+Install Partispanya (agent-hub) on this machine (requires Python 3.11+ and Git):
+1. Run `python -m pip install git+https://github.com/m-alipir/Partispanya.git`
+2. Run `hub setup --yes` (backs up existing agent configs as `.bak`, enables detected agents with the safe profile)
+3. Verify with `hub doctor --json` and report the summary
 ```
 
-### 2-Step Quick Start
+### Quick Start
 
 ```bash
-# Prerequisites: Python 3.11+ and Git
-pip install git+https://github.com/m-alipir/Partispanya.git
+pip install git+https://github.com/m-alipir/Partispanya.git   # or: uv tool install git+https://github.com/m-alipir/Partispanya.git
 hub setup
 ```
 
-For non-interactive / CI setup using defaults:
+`hub setup` guides you through 4 quick choices—where to enable Partispanya, which agents to configure, sync profile (`safe` recommended), and optional skill/dashboard launch—while backing up existing configs as `.bak`. Use `hub setup --yes` for non-interactive defaults, then open a new agent session so the MCP tools load.
+
+### Everyday Commands
+
+| Command | What it does |
+| --- | --- |
+| `hub ui --open --background` | Open the local savings & health dashboard without blocking your terminal |
+| `hub report --project .` | Print Net ROI, MCP usage, hooks, and Graphify summary for this repo |
+| `hub upgrade --project .` | Non-destructively upgrade legacy `.agent-hub/manifest.json` files |
+| `hub doctor --json` | Check detected agents, hooks, and adapter health |
+
+<details>
+<summary>Manual / Advanced CLI</summary>
 
 ```bash
-hub setup --yes
-```
-
-`hub setup` walks you through install mode (`global_prompt` default), detected agents (`codex`, `claude`, `antigravity`, `opencode`), sync profile (`safe` default vs `optimized`), optional `multi-agent-orchestration` skill install (`--no-skill` to skip), `hub sync --apply` + `hub doctor` health summary, and an optional background UI launch (`--no-ui` to skip).
-
-### Classic CLI Quickstart
-
-```bash
-# Prerequisites: Python 3.11+ and Git
-# 1. Install from GitHub (regular, non-editable install)
-python -m pip install git+https://github.com/m-alipir/Partispanya.git
-
-# 2. Change to the target project directory, then initialize its ledger and detect tier
-hub init
-# Optional: keep .agent-hub/ local-only via .git/info/exclude (never touches .gitignore), or opt into shared repo tracking
+# Initialize this repo (private on your machine by default, or shared with your team)
 hub init --local-only
 hub init --shared
 
-# Optional: inspect or switch global install mode (global_prompt [default] / project_only / global_local_only / global_shared)
+# Inspect or switch global install mode, role presets, or ignored repos
 hub mode
-
-# Optional: non-destructive manifest upgrade or ignore an uninitialized repo
-hub upgrade --project .
+hub presets
 hub ignore .
 
-# Optional: inspect or switch role presets (economy / balanced [default] / performance / long_context / custom)
-hub presets
-
-# 3. Preview supported targets: codex, antigravity, opencode, claude
+# Preview and apply agent config changes manually (safe profile is default)
 hub sync --preview --agents codex
-
-# 4. After reviewing the read-only preview, apply it; .bak backups are created first
-#    `safe` is default; `optimized` is opt-in because it tweaks model/plugin settings
 hub sync --apply --profile safe --agents codex
-
-# 5. Verify installation and hook/adapter health
-hub doctor --json
-
-# 6. Print a project-level Net ROI / X-Ray / hooks / Graphify summary in the terminal
-hub report --project .
-
-# 7. Launch the local control panel (add --open --background to keep your terminal free)
-hub ui --open --background
 ```
+
+</details>
 
 > [!TIP]
 > When starting a new project, use a **strong `Orchestrator` model** for initial architecture planning and creating the `.agent-hub/STATE.md` task queue. Once planning is locked, `orchestrator-lock` automatically routes execution and tests to low-cost `Worker` sub-agents.

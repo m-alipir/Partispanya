@@ -54,8 +54,14 @@ def test_hub_setup_interactive_declines_ui(tmp_path: Path, monkeypatch, capsys) 
     mock_open.assert_not_called()
 
     out = capsys.readouterr().out
+    assert "[1/4]" in out
+    assert "[2/4]" in out
+    assert "[3/4]" in out
+    assert "[4/4]" in out
     assert "Setup complete:" in out
     assert "available=2, degraded=0, unavailable=2" in out
+    assert "Next steps:" in out
+    assert "new agent session" in out
 
 
 def test_hub_setup_interactive_launches_ui_on_yes(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -86,6 +92,7 @@ def test_hub_setup_interactive_launches_ui_on_yes(tmp_path: Path, monkeypatch, c
     out = capsys.readouterr().out
     assert "54321" in out
     assert "Skills skipped (unsupported target): opencode" in out
+    assert "Next steps:" in out
 
 
 def test_hub_setup_yes_json_non_interactive(tmp_path: Path, monkeypatch, capsys) -> None:
@@ -120,3 +127,63 @@ def test_hub_setup_yes_json_non_interactive(tmp_path: Path, monkeypatch, capsys)
     assert payload["installed_skills"] == {}
     assert payload["health"] == {"available": 1, "degraded": 0, "unavailable": 3}
     assert payload["ui"] == {"started": False}
+    assert isinstance(payload["next_steps"], list)
+    assert len(payload["next_steps"]) == 2
+    assert "new agent session" in payload["next_steps"][0]
+
+
+def test_hub_setup_keyboard_interrupt_cancels_cleanly(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("AGENT_HUB_HOME", str(tmp_path / "hub-home"))
+
+    def _interrupt(_prompt: str = "") -> str:
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr("builtins.input", _interrupt)
+    mock_sync = MagicMock()
+
+    with patch.object(cli, "apply_sync", mock_sync):
+        rc = cli.main(["setup"])
+
+    assert rc == 130
+    mock_sync.assert_not_called()
+    captured = capsys.readouterr()
+    assert "Setup cancelled." in captured.out
+    assert "Traceback" not in captured.err
+
+
+def test_hub_setup_eof_cancels_cleanly(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("AGENT_HUB_HOME", str(tmp_path / "hub-home"))
+
+    def _eof(_prompt: str = "") -> str:
+        raise EOFError()
+
+    monkeypatch.setattr("builtins.input", _eof)
+    mock_sync = MagicMock()
+
+    with patch.object(cli, "apply_sync", mock_sync):
+        rc = cli.main(["setup"])
+
+    assert rc == 130
+    mock_sync.assert_not_called()
+    assert "Setup cancelled." in capsys.readouterr().out
+
+
+def test_hub_setup_no_agents_detected_prompts_manual_list(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("AGENT_HUB_HOME", str(tmp_path / "hub-home"))
+    prompts: list[str] = []
+    inputs = iter(["", "codex", "", "n", "n"])
+
+    def _fake_input(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(inputs)
+
+    monkeypatch.setattr("builtins.input", _fake_input)
+    mock_sync = MagicMock(return_value={"sync_id": "s4", "profile": "safe", "agents": ["codex"]})
+    mock_doctor = MagicMock(return_value=_fake_doctor_report(()))
+
+    with patch.object(cli, "apply_sync", mock_sync), patch.object(cli, "run_doctor", mock_doctor):
+        rc = cli.main(["setup"])
+
+    assert rc == 0
+    assert any("No agents detected automatically" in p for p in prompts)
+    mock_sync.assert_called_once_with(profile="safe", include_agents=["codex"])

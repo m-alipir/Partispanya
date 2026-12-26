@@ -734,23 +734,29 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     # Step 1: Install mode
     mode_choices = list(INSTALL_MODES)
+    mode_descriptions: dict[str, str] = {
+        "global_prompt": "ask once before enabling in a new repo [Recommended]",
+        "project_only": "only active in repos where you run `hub init`",
+        "global_local_only": "private on your machine — never pushed to teammates",
+        "global_shared": "shared with your team via tracked `.agent-hub/` files",
+    }
     mode_map = {str(idx): name for idx, name in enumerate(mode_choices, start=1)}
     mode_map.update({name: name for name in mode_choices})
 
     selected_mode: str = args.mode or mode_choices[0]
     if interactive and not args.mode:
-        print("Step 1/4: Select global install mode:")
+        print("[1/4] Where should Partispanya be enabled?")
         for idx, name in enumerate(mode_choices, start=1):
-            suffix = " [default]" if idx == 1 else ""
-            print(f"  {idx}. {name}{suffix}")
+            desc = mode_descriptions.get(name, "")
+            print(f"  {idx}. {name} — {desc}")
         try:
-            raw_mode = input(f"Install mode [1-{len(mode_choices)}] (Enter = {mode_choices[0]}): ").strip().lower()
+            raw_mode = input(f"Choose [1-{len(mode_choices)}] (Enter = {mode_choices[0]}): ").strip().lower()
         except (EOFError, KeyboardInterrupt):
-            print("\nSetup aborted.")
+            print("\nSetup cancelled.")
             return 130
         if raw_mode:
             if raw_mode not in mode_map:
-                print(f"Invalid install mode {raw_mode!r}; using default {mode_choices[0]}.")
+                print(f"Unrecognized choice {raw_mode!r}; using default {mode_choices[0]}.")
             else:
                 selected_mode = mode_map[raw_mode]
 
@@ -778,17 +784,22 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     else:
         selected_agents = list(detected_agents)
         if interactive:
-            default_label = ",".join(detected_agents) if detected_agents else "none"
-            print("\nStep 2/4: Select target agents:")
+            print("\n[2/4] Which AI coding agents should be configured?")
             for name in agent_order:
-                st = str(agent_probes.get(name, {}).get("status", "UNAVAILABLE"))
-                print(f"  - {name}: {st}")
+                st = str(agent_probes.get(name, {}).get("status", "UNAVAILABLE")).upper()
+                label = "detected" if st == "AVAILABLE" else "not found"
+                print(f"  - {name} ({label})")
+            if detected_agents:
+                prompt_text = f"Agents comma-separated (Enter = {','.join(detected_agents)}): "
+            else:
+                prompt_text = (
+                    "No agents detected automatically. "
+                    "Enter comma-separated list (e.g. codex,claude,antigravity,opencode) or Enter for none: "
+                )
             try:
-                raw_agents = input(
-                    f"Agents comma-separated (Enter = {default_label}): "
-                ).strip()
+                raw_agents = input(prompt_text).strip()
             except (EOFError, KeyboardInterrupt):
-                print("\nSetup aborted.")
+                print("\nSetup cancelled.")
                 return 130
             if raw_agents:
                 try:
@@ -800,13 +811,13 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     # Step 3: Sync profile & orchestration skill
     selected_profile: str = args.profile or DEFAULT_PROFILE
     if interactive and args.profile is None:
-        print("\nStep 3/4: Sync profile & orchestration skill:")
-        print("  1. safe [default]")
-        print("  2. optimized")
+        print("\n[3/4] Choose sync profile and skill:")
+        print("  1. safe [Recommended] — MCP tools & hooks only; leaves model/plugin settings untouched")
+        print("  2. optimized — also tunes model/plugin settings for extra token savings")
         try:
-            raw_prof = input(f"Sync profile [1-2] (Enter = {DEFAULT_PROFILE}): ").strip().lower()
+            raw_prof = input(f"Profile [1-2] (Enter = {DEFAULT_PROFILE}): ").strip().lower()
         except (EOFError, KeyboardInterrupt):
-            print("\nSetup aborted.")
+            print("\nSetup cancelled.")
             return 130
         if raw_prof in {"2", "optimized"}:
             selected_profile = "optimized"
@@ -816,11 +827,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     should_install_skill = not no_skill
     if interactive and not no_skill:
         try:
-            raw_skill = input(
-                "Install multi-agent-orchestration skill for selected agents? [Y/n] (Enter = Yes): "
-            )
+            raw_skill = input("Install multi-agent-orchestration skill for selected agents? [Y/n]: ")
         except (EOFError, KeyboardInterrupt):
-            print("\nSetup aborted.")
+            print("\nSetup cancelled.")
             return 130
         should_install_skill = _parse_yes_no(raw_skill, default=True)
 
@@ -833,9 +842,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             else:
                 skipped_skills.append(agent_name)
 
-    # Step 4: Apply sync & doctor summary
+    # Step 4: Apply sync (with .bak safety) & compact doctor summary
     if interactive:
-        print("\nStep 4/4: Applying sync and verifying health...")
+        print("\n[4/4] Applying config (existing files are backed up as .bak) and checking health...")
     sync_result = apply_sync(profile=selected_profile, include_agents=selected_agents)
     final_doctor = run_doctor()
     summary = final_doctor.get("summary", {}) if isinstance(final_doctor, dict) else {}
@@ -845,18 +854,28 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         "unavailable": int(summary.get("unavailable", 0)),
     }
 
-    # Step 5: Optional background UI launch (interactive only)
+    # Optional background UI launch (interactive only)
     ui_info: dict[str, object] | None = None
     if interactive and not no_ui:
         try:
-            raw_ui = input("Launch Agent Hub UI in background now? [y/N] ")
+            raw_ui = input("Launch Agent Hub UI in the background now? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
-            raw_ui = ""
+            print("\nSetup cancelled.")
+            return 130
         if _parse_yes_no(raw_ui, default=False):
             pid, url, stop_cmd = _launch_ui_background(host="127.0.0.1", port=8765, open_browser=True)
             ui_info = {"started": True, "pid": pid, "url": url, "stop_command": stop_cmd}
             print(f"Agent Hub UI started in background: {url} (PID: {pid})")
             print(f"Stop command: {stop_cmd}")
+
+    next_steps = [
+        "Open a new agent session so your editor/CLI loads the updated MCP tools.",
+        (
+            f"Dashboard running at {ui_info['url']} (stop: {ui_info['stop_command']})."
+            if ui_info
+            else "Run `hub ui --open --background` anytime to view savings and health."
+        ),
+    ]
 
     payload: dict[str, object] = {
         "mode": mode_cfg.get("install_mode", selected_mode),
@@ -868,6 +887,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         "sync": sync_result,
         "health": health_summary,
         "ui": ui_info or {"started": False},
+        "next_steps": next_steps,
     }
 
     if as_json:
@@ -892,6 +912,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         f"degraded={health_summary['degraded']}, "
         f"unavailable={health_summary['unavailable']}"
     )
+    print("\nNext steps:")
+    for step in next_steps:
+        print(f"  - {step}")
     return 0
 
 

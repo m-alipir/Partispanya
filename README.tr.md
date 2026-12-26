@@ -48,74 +48,52 @@
 
 ## AI Ajanınla Tek Seferde Kur (Install with Your AI Agent)
 
-Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına yapıştırıp kurulumu tek hamlede yaptırabilirsiniz:
+Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına yapıştırın:
 
 ```text
-Bu repoda Partispanya (agent-hub) kur:
-Ön koşullar: Python 3.11+ ve Git.
-1. GitHub'dan normal (editable olmayan) kurulum yap: `python -m pip install git+https://github.com/m-alipir/Partispanya.git`.
-2. Ayarlamak istediğin projeye geçip `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (isteğe bağlı `hub presets` ile hazır rol şablonu seç; varsayılan model rollerini koruyup korumayacağını veya tek/virgüllü liste ile özelleştirmek isteyip istemediğini sor).
-3. Kurulum sırasında kullanıcıya `multi-agent-orchestration` skill'ini seçtiği platforma kurmak isteyip istemediğini sor (varsayılan: Evet; `--no-skill` ile atlanabilir). Farklı içerikte bir sürüm varsa değiştirmeden önce aynı klasöre benzersiz bir `.bak` yedeği kaydedilir; içerik aynıysa yedek oluşturulmaz.
-4. Desteklenen Codex, Antigravity, OpenCode veya Claude Code hedeflerini önce değişiklik yapmayan önizlemede incele: `hub sync --preview --agents codex` (birden çok hedef için virgülle ayrılmış `--agents` listesi kullan).
-5. Önizlemeyi inceledikten sonra `hub sync --apply --profile safe --agents codex` ile uygula. Uygulama, ajan yapılandırmasını değiştirmeden önce `.bak` yedeklerini oluşturur; varsayılan profil `safe`'tir.
-6. `hub doctor --json` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
+Bu makinede Partispanya (agent-hub) kur (Python 3.11+ ve Git gerekir):
+1. `python -m pip install git+https://github.com/m-alipir/Partispanya.git` çalıştır
+2. `hub setup --yes` çalıştır (mevcut ayarları `.bak` olarak yedekler, tespit edilen ajanları safe profiliyle etkinleştirir)
+3. `hub doctor --json` ile doğrula ve özeti paylaş
 ```
 
-### 2 Adımda Hızlı Başlangıç (Quick Start)
+### Hızlı Başlangıç
 
 ```bash
-# Ön koşullar: Python 3.11+ ve Git
-pip install git+https://github.com/m-alipir/Partispanya.git
+pip install git+https://github.com/m-alipir/Partispanya.git   # veya: uv tool install git+https://github.com/m-alipir/Partispanya.git
 hub setup
 ```
 
-Varsayılanlarla etkileşimsiz (CI/script) kurulum için:
+`hub setup` 4 kısa adımda kurulum yerini, ajanları, profili (`safe` önerilen) ve opsiyonel skill/panel açılışını ayarlar; mevcut yapılandırmaları `.bak` olarak yedekler. Etkileşimsiz varsayılan kurulum için `hub setup --yes` kullanın ve ardından MCP araçlarının yüklenmesi için yeni bir ajan oturumu açın.
+
+### Günlük Komutlar
+
+| Komut | Ne yapar |
+| --- | --- |
+| `hub ui --open --background` | Yerel tasarruf ve sağlık panelini terminali kilitlemeden açar |
+| `hub report --project .` | Bu repo için Net ROI, MCP kullanımı, hook ve Graphify özetini yazar |
+| `hub upgrade --project .` | Eski `.agent-hub/manifest.json` dosyalarını tahribatsız yükseltir |
+| `hub doctor --json` | Tespit edilen ajanları, hook'ları ve adaptör sağlığını kontrol eder |
+
+<details>
+<summary>Manuel / İleri Seviye CLI</summary>
 
 ```bash
-hub setup --yes
-```
-
-`hub setup` sırayla global kurulum modunu (`global_prompt` varsayılan), tespit edilen ajanları (`codex`, `claude`, `antigravity`, `opencode`), senkron profilini (`safe` varsayılan / `optimized`), opsiyonel `multi-agent-orchestration` skill kurulumunu (`--no-skill` ile atlanır), `hub sync --apply` + `hub doctor` sağlık özetini ve arka planda UI başlatma seçeneğini (`--no-ui` ile atlanır) yönetir.
-
-### Klasik CLI Quickstart
-
-```bash
-# Ön koşullar: Python 3.11+ ve Git
-# 1. GitHub'dan kur (normal, editable olmayan kurulum)
-python -m pip install git+https://github.com/m-alipir/Partispanya.git
-
-# 2. Hedef proje dizinine geç, proje defterini (.agent-hub/) ve proje vitesini oluştur
-hub init
-# Opsiyonel: .agent-hub/ dosyalarını .git/info/exclude ile yerel tut (.gitignore'a dokunmaz) veya paylaşımlı olarak başlat
+# Bu repoyu başlat (varsayılan: yalnızca senin makinende gizli; veya ekiple paylaşımlı)
 hub init --local-only
 hub init --shared
 
-# Opsiyonel: global kurulum modunu görüntüle/seç (global_prompt [varsayılan] / project_only / global_local_only / global_shared)
+# Global modu, rol şablonlarını veya yoksayılan repoları görüntüle/değiştir
 hub mode
-
-# Opsiyonel: geriye uyumlu, tahribatsız manifest yükseltmesi veya başlatılmamış repoyu yoksayma
-hub upgrade --project .
+hub presets
 hub ignore .
 
-# Opsiyonel: rol şablonlarını görüntüle/seç (economy / balanced [varsayılan] / performance / long_context / custom)
-hub presets
-
-# 3. Desteklenen hedeflerin önizlemesi: codex, antigravity, opencode, claude
+# Ajan yapılandırmasını manuel önizle ve uygula (varsayılan profil: safe)
 hub sync --preview --agents codex
-
-# 4. Değişiklik yapmayan önizlemeyi inceledikten sonra uygula; önce .bak yedeği oluşturulur
-#    `safe` varsayılandır; `optimized` model/eklenti ayarlarını değiştirdiği için opt-in'dir
 hub sync --apply --profile safe --agents codex
-
-# 5. Kurulumu ve hook/adaptör sağlığını doğrula
-hub doctor --json
-
-# 6. Terminalden proje bazlı Net ROI / X-Ray / hook / Graphify özetini al
-hub report --project .
-
-# 7. Yerel kontrol panelini aç (terminali kilitlemeden arka planda açmak için --open --background)
-hub ui --open --background
 ```
+
+</details>
 
 > [!TIP]
 > Yeni bir projeye başlarken ilk mimari planlama ve `.agent-hub/STATE.md` görev kuyruğunu oluşturmak için **güçlü bir `Orchestrator` model** kullanmanız tavsiye edilir. Plan kilitlendikten sonra `orchestrator-lock` uygulama ve test adımlarını otomatik olarak ucuz `Worker` alt ajanlarına yönlendirir.
