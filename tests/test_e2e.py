@@ -186,6 +186,9 @@ def test_e2e_4_real_hook_subprocesses_codex_and_antigravity(tmp_path: Path) -> N
     verify hooks.jsonl logging, Codex deny on unbounded >16KB read, and Antigravity protojson overwrite.
     """
     hub_home = tmp_path / "hub_home"
+    project_dir = tmp_path / "project"
+    (project_dir / ".agent-hub").mkdir(parents=True)
+    (project_dir / ".agent-hub" / "manifest.json").write_text("{}\n", encoding="utf-8")
     large_file = tmp_path / "large_data.py"
     large_file.write_text(
         "".join(f"# line {i:04d} " + ("x" * 60) + "\n" for i in range(1, 400)),
@@ -201,6 +204,7 @@ def test_e2e_4_real_hook_subprocesses_codex_and_antigravity(tmp_path: Path) -> N
         {
             "tool_name": "exec_command",
             "tool_input": {"command": f'Get-Content "{large_file}"'},
+            "cwd": str(project_dir),
         }
     )
     codex_proc = subprocess.run(
@@ -209,6 +213,7 @@ def test_e2e_4_real_hook_subprocesses_codex_and_antigravity(tmp_path: Path) -> N
         text=True,
         capture_output=True,
         env=env,
+        cwd=project_dir,
         timeout=10,
         check=False,
     )
@@ -465,6 +470,9 @@ def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) ->
     )
 
     hub_home = tmp_path / "hub_home"
+    project_dir = tmp_path / "project"
+    (project_dir / ".agent-hub").mkdir(parents=True)
+    (project_dir / ".agent-hub" / "manifest.json").write_text("{}\n", encoding="utf-8")
     codex_dir = tmp_path / "fake_codex"
     gemini_dir = tmp_path / "fake_gemini"
     opencode_dir = tmp_path / "fake_opencode"
@@ -534,10 +542,17 @@ def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) ->
         env["AGENT_HUB_HOME"] = str(hub_home)
         hook_proc = subprocess.run(
             ["node", str(synced_hook)],
-            input=json.dumps({"tool_name": "exec_command", "tool_input": {"command": "rg foo ."}}),
+            input=json.dumps(
+                {
+                    "tool_name": "exec_command",
+                    "tool_input": {"command": "rg foo ."},
+                    "cwd": str(project_dir),
+                }
+            ),
             text=True,
             capture_output=True,
             env=env,
+            cwd=project_dir,
             timeout=10,
             check=False,
         )
@@ -1600,6 +1615,28 @@ def test_hub_init_skill_install_all_platforms_and_flags(
 
     for other, other_text in sentinel_files.items():
         assert other.read_text(encoding="utf-8") == other_text
+
+    codex_target = expected["codex"]
+    codex_target.write_text("user-customized-skill\n", encoding="utf-8")
+    replaced = install_orchestration_skill("codex", home_dir=fake_home)
+    backups = sorted(codex_target.parent.glob("SKILL.md.*.bak"))
+    assert replaced == codex_target
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "user-customized-skill\n"
+    assert codex_target.read_text(encoding="utf-8") == bundled_content
+
+    codex_target.write_text("second-customization\n", encoding="utf-8")
+    install_orchestration_skill("codex", home_dir=fake_home)
+    backups_after_second_replace = sorted(codex_target.parent.glob("SKILL.md.*.bak"))
+    assert len(backups_after_second_replace) == 2
+    assert len({backup.name for backup in backups_after_second_replace}) == 2
+    assert {backup.read_text(encoding="utf-8") for backup in backups_after_second_replace} == {
+        "user-customized-skill\n",
+        "second-customization\n",
+    }
+
+    install_orchestration_skill("codex", home_dir=fake_home)
+    assert len(list(codex_target.parent.glob("SKILL.md.*.bak"))) == 2
 
     # 2) Clean fake home for CLI flag and wizard tests
     clean_home = tmp_path / "clean_home"

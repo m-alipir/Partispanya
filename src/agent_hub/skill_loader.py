@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -336,8 +337,12 @@ PLATFORM_SKILL_RELATIVE_DIRS: dict[str, str] = {
 
 
 def get_bundled_skill_path(skill_name: str = ORCHESTRATION_SKILL_NAME) -> Path:
-    """Return path to a bundled skill SKILL.md inside this repository."""
-    return Path(__file__).resolve().parents[2] / "skills" / skill_name / "SKILL.md"
+    """Return path to a bundled skill SKILL.md in source or installed layouts."""
+    package_dir = Path(__file__).resolve().parent
+    installed_path = package_dir / "skills" / skill_name / "SKILL.md"
+    if installed_path.is_file():
+        return installed_path
+    return package_dir.parents[1] / "skills" / skill_name / "SKILL.md"
 
 
 def get_platform_skill_target(
@@ -363,15 +368,24 @@ def install_orchestration_skill(
     home_dir: str | Path | None = None,
     source_path: str | Path | None = None,
 ) -> Path:
-    """Safely copy bundled multi-agent-orchestration SKILL.md for one platform.
+    """Safely copy the bundled orchestration skill to one platform's skill directory.
 
     Only writes `<platform_skills_dir>/multi-agent-orchestration/SKILL.md` and
-    never modifies or removes any other skill files.
+    makes a unique `.bak` copy first when replacing different existing content.
     """
     src = Path(source_path) if source_path is not None else get_bundled_skill_path(ORCHESTRATION_SKILL_NAME)
     if not src.is_file():
         raise FileNotFoundError(f"Bundled skill not found: {src}")
     dest = get_platform_skill_target(platform, skill_name=ORCHESTRATION_SKILL_NAME, home_dir=home_dir)
     dest.parent.mkdir(parents=True, exist_ok=True)
+    src_bytes = src.read_bytes()
+    if dest.is_file():
+        old_bytes = dest.read_bytes()
+        if old_bytes != src_bytes:
+            backup_fd, _backup_path = tempfile.mkstemp(
+                prefix=f"{dest.name}.", suffix=".bak", dir=dest.parent
+            )
+            with os.fdopen(backup_fd, "wb") as backup_file:
+                backup_file.write(old_bytes)
     shutil.copyfile(src, dest)
     return dest

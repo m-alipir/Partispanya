@@ -52,34 +52,43 @@ Copy this prompt into **Codex, Claude Code, Antigravity, or OpenCode** and let y
 
 ```text
 Install Partispanya (agent-hub) for this repo:
-1. Run `pip install git+https://github.com/m-alipir/Partispanya.git` (or clone Partispanya and run `pip install -e <path>`).
-2. Inside the target repo, run `hub init` to create `.agent-hub/` and detect the project tier (optionally pick a role preset with `hub presets`; ask whether to keep default model roles or customize them — single model or comma-separated list).
-3. During setup, ask the user whether to install the `multi-agent-orchestration` skill for their selected platform (default: Yes; skipped with `--no-skill`).
-4. Run `hub sync --apply --profile safe` to back up and wire MCP/hook configs cleanly (`safe` is default; `optimized` is opt-in because it tweaks model/plugin settings; never overwrite protected global files without asking).
-5. Verify with `hub doctor --json` and `hub route "check git status only, do not edit" --json`.
+Prerequisites: Python 3.11+ and Git.
+1. Install the published Git candidate with `python -m pip install git+https://github.com/m-alipir/Partispanya.git` (a regular, non-editable install).
+2. Change to the project you want to configure, then run `hub init` to create `.agent-hub/` and detect the project tier (optionally pick a role preset with `hub presets`; ask whether to keep default model roles or customize them — single model or comma-separated list).
+3. During setup, ask the user whether to install the `multi-agent-orchestration` skill for their selected platform (default: Yes; skipped with `--no-skill`). If a different version already exists, setup saves it beside the skill as a unique `.bak` file before replacing it; identical content needs no backup.
+4. Preview the supported Codex, Antigravity, OpenCode, or Claude Code targets before writing config: `hub sync --preview --agents codex` (use a comma-separated `--agents` list for multiple targets). Preview makes no changes.
+5. After reviewing the preview, apply it with `hub sync --apply --profile safe --agents codex`. Apply creates `.bak` backups before changing agent configuration; `safe` is the default profile.
+6. Verify with `hub doctor --json` and `hub route "check git status only, do not edit" --json`.
 ```
 
 ### Classic CLI Quickstart
 
 ```bash
-# 1. Install (from GitHub, or clone + `pip install -e <path>`)
-pip install git+https://github.com/m-alipir/Partispanya.git
+# Prerequisites: Python 3.11+ and Git
+# 1. Install from GitHub (regular, non-editable install)
+python -m pip install git+https://github.com/m-alipir/Partispanya.git
 
-# 2. Inside the target repo, initialize project ledger (.agent-hub/) and detect tier
+# 2. Change to the target project directory, then initialize its ledger and detect tier
 hub init
 
 # Optional: inspect or switch role presets (economy / balanced [default] / performance / long_context / custom)
 hub presets
 
-# 3. Sync MCP server and hook adapters (creates automatic .bak backups)
-#    `safe` is default; `optimized` is opt-in because it tweaks model/plugin settings
-hub sync --apply --profile safe
+# 3. Preview supported targets: codex, antigravity, opencode, claude
+hub sync --preview --agents codex
 
-# 4. Verify installation and hook/adapter health
+# 4. After reviewing the read-only preview, apply it; .bak backups are created first
+#    `safe` is default; `optimized` is opt-in because it tweaks model/plugin settings
+hub sync --apply --profile safe --agents codex
+
+# 5. Verify installation and hook/adapter health
 hub doctor --json
 
-# 5. Launch the local control panel (projects, roles, STATE.md, Inbox, Quota X-Ray, router signals)
-hub ui
+# 6. Print a project-level Net ROI / X-Ray / hooks / Graphify summary in the terminal
+hub report --project .
+
+# 7. Launch the local control panel (add --open --background to keep your terminal free)
+hub ui --open --background
 ```
 
 > [!TIP]
@@ -194,4 +203,4 @@ Measured synthetic micro-benchmark breakdown from `scripts/benchmark.py --json`:
 | `hub_exec` total | 11,938 chars | 1,170 chars | **90.2%** |
 | `signal_native` routing (100 runs) | — | **1.15 ms avg** (min 0.756 ms) | **deterministic** |
 
-See [`BLUEPRINT.md`](BLUEPRINT.md) for the full design specification. Licensed under [MIT](LICENSE).
+Licensed under the [MIT License](LICENSE).

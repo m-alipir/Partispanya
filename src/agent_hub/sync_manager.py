@@ -163,11 +163,14 @@ class _PlannedWrite:
 
 
 def _default_adapters_dir() -> Path:
-    """Locate the bundled adapters/ directory relative to this package or CWD."""
-    pkg_root = Path(__file__).resolve().parents[2]
-    candidate = pkg_root / "adapters"
-    if candidate.is_dir():
-        return candidate
+    """Locate bundled adapters in an installed package or source checkout."""
+    package_dir = Path(__file__).resolve().parent
+    installed_candidate = package_dir / "adapters"
+    if installed_candidate.is_dir():
+        return installed_candidate
+    source_candidate = package_dir.parents[1] / "adapters"
+    if source_candidate.is_dir():
+        return source_candidate
     return Path.cwd() / "adapters"
 
 

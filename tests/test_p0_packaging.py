@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import tomllib
+import os
+import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
@@ -50,7 +53,7 @@ def test_third_party_notices_attributions() -> None:
 def test_hatchling_wheel_contains_adapters_and_skills(tmp_path: Path) -> None:
     hatchling_wheel = pytest.importorskip("hatchling.builders.wheel")
     builder = hatchling_wheel.WheelBuilder(root=str(REPO_ROOT))
-    wheel_path = Path(builder.build(directory=str(tmp_path)))
+    wheel_path = Path(next(iter(builder.build(directory=str(tmp_path)))))
     assert wheel_path.is_file()
 
     with zipfile.ZipFile(wheel_path, "r") as zf:
@@ -65,3 +68,61 @@ def test_hatchling_wheel_contains_adapters_and_skills(tmp_path: Path) -> None:
     assert any(
         n.endswith("agent_hub/skills/multi-agent-orchestration/SKILL.md") for n in names
     ), "Wheel missing skills/multi-agent-orchestration/SKILL.md"
+
+
+def test_installed_wheel_discovers_bundled_skill_and_runs_codex_preview(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("hatchling.builders.wheel")
+    import hatchling.builders.wheel
+
+    wheel_path = Path(
+        next(
+            iter(
+                hatchling.builders.wheel.WheelBuilder(root=str(REPO_ROOT)).build(
+                    directory=str(tmp_path)
+                )
+            )
+        )
+    )
+    install_dir = tmp_path / "installed"
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "--no-deps", "--target", str(install_dir), str(wheel_path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(install_dir)
+    env["HOME"] = str(tmp_path / "isolated-home")
+    env["USERPROFILE"] = env["HOME"]
+    run_cwd = tmp_path / "outside-repository"
+    run_cwd.mkdir()
+    skill_check = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from agent_hub.skill_loader import get_bundled_skill_path; "
+            "p=get_bundled_skill_path(); print(p); assert p.is_file()",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=run_cwd,
+    )
+    assert str(install_dir / "agent_hub" / "skills") in skill_check.stdout
+
+    hub_command = install_dir / "bin" / ("hub.exe" if os.name == "nt" else "hub")
+    assert hub_command.is_file()
+    preview = subprocess.run(
+        [str(hub_command), "sync", "--preview", "--agents", "codex", "--json"],
+        check=True,
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=run_cwd,
+    )
+    assert '"agents": [\n    "codex"' in preview.stdout
+    assert '"has_changes"' in preview.stdout

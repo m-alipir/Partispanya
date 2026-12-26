@@ -74,6 +74,7 @@ async function readStdin() {
 }
 
 async function main() {
+  const startMs = Date.now();
   if (process.env.PARTISPANYA_DISABLED === "1") return;
 
   const raw = await readStdin();
@@ -91,7 +92,9 @@ async function main() {
   if (!command && toolName === "unknown") return;
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
-  if (!findProjectManifest(cwd)) return;
+  const manifestInfo = findProjectManifest(cwd);
+  if (!manifestInfo) return;
+  const projectRoot = manifestInfo.projectRoot;
 
   const model = extractModel(payload);
   const sessionTokens =
@@ -121,10 +124,12 @@ async function main() {
     agent: "codex",
     hook: "PreToolUse",
     tool: toolName,
+    project_root: projectRoot,
     model: model || null,
     decision: decision.blocked ? "deny" : "allow",
     rule: decision.rule || null,
     reason: decision.reason || null,
+    duration_ms: Date.now() - startMs,
     cmd: command.slice(0, MAX_LOG_CMD_LEN),
   });
 

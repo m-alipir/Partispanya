@@ -5,8 +5,11 @@ from __future__ import annotations
 import argparse
 import difflib
 import json
+import os
 import shutil
+import subprocess
 import sys
+import webbrowser
 from pathlib import Path
 from typing import Sequence
 
@@ -537,9 +540,99 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_report(args: argparse.Namespace) -> int:
+    from agent_hub.session_xray import build_project_report
+
+    report = build_project_report(args.project)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    proj = report["project"]
+    tel = report["telemetry"]
+    roi = tel["net_roi"]
+    tc = tel["tool_counts"]
+    xr = report["xray"]
+    hooks = report["hooks"]
+    gf = report["graphify"]
+
+    print(f"Project: {proj['root']}")
+    print(
+        f"  tier={proj.get('tier') or 'unknown'} | preset={proj.get('preset') or 'unknown'} "
+        f"| session_start_mode={proj.get('session_start_mode') or 'unknown'} "
+        f"| researcher={'yes' if proj['researcher']['defined'] else 'no'}"
+    )
+    print(
+        f"Net ROI: status={roi.get('status')} | gross={roi.get('gross_saved_chars', 0)} "
+        f"| refetch={roi.get('refetch_chars', 0)} | net={roi.get('net_saved_chars', 0)}"
+    )
+    print(
+        f"MCP Tools ({tel['total_calls']} calls, cache_hit={tel['cache_hits']} [{tel['cache_hit_rate'] * 100:.1f}%]): "
+        f"read={tc.get('hub_read', 0)} exec={tc.get('hub_exec', 0)} search={tc.get('hub_search', 0)} "
+        f"project={tc.get('hub_project', 0)} raw={tc.get('hub_raw', 0)}"
+    )
+    cm = xr["compression_misses"]
+    br = xr["burn_rate"]
+    print(
+        f"X-Ray: compression_misses={cm['miss_count']}/{cm['filtered_exec_count']} "
+        f"| runaway_alert={br['runaway_alert']} | last_5_avg={br['last_5_avg']}"
+    )
+    dec = hooks["decisions"]
+    top_rules = ", ".join(f"{r['rule']}({r['count']})" for r in hooks["top_rules"]) or "none"
+    dur_str = (
+        f"p50={hooks['duration_ms_p50']}ms max={hooks['duration_ms_max']}ms"
+        if hooks["duration_ms_p50"] is not None
+        else "n/a"
+    )
+    print(
+        f"Hooks ({hooks['matched_events']}/{hooks['total_events_global']} matched): "
+        f"allow={dec.get('allow', 0)} deny={dec.get('deny', 0)} overwrite={dec.get('overwrite', 0)} "
+        f"| dur={dur_str} | last_stop_test={hooks['latest_stop_test_status'] or 'unknown'}"
+    )
+    print(f"  top_rules: {top_rules}")
+    print(
+        f"Graphify: {gf.get('status')} | nodes={gf.get('node_count', 0)} edges={gf.get('edge_count', 0)} "
+        f"| stale={gf.get('stale')} | newest_src_file={gf.get('newest_src_file') or 'none'}"
+    )
+    return 0
+
+
 def _cmd_ui(args: argparse.Namespace) -> int:
+    url = f"http://{args.host}:{args.port}/"
+    if args.background:
+        cmd = [
+            sys.executable,
+            "-m",
+            "agent_hub.cli",
+            "ui",
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+        ]
+        popen_kwargs: dict[str, object] = {
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+            "close_fds": True,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
+        if args.open:
+            webbrowser.open(url)
+        stop_cmd = f"Stop-Process -Id {proc.pid}" if os.name == "nt" else f"kill {proc.pid}"
+        print(f"Agent Hub UI started in background: {url} (PID: {proc.pid})")
+        print(f"Stop command: {stop_cmd}")
+        return 0
+
     from agent_hub.ui_server import start_ui_server
 
+    print(f"Starting Agent Hub UI at {url} (Ctrl+C to stop)")
     start_ui_server(host=args.host, port=args.port, open_browser=args.open)
     return 0
 
@@ -652,6 +745,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stats.add_argument("--json", action="store_true", help="Output summary as JSON.")
     p_stats.set_defaults(func=_cmd_stats)
 
+    p_report = sub.add_parser("report", help="Show project-level Net ROI, MCP usage, X-Ray, hooks, and Graphify report.")
+    p_report.add_argument("-p", "--project", default=".", help="Target project root directory (default: current directory).")
+    p_report.add_argument("--json", action="store_true", help="Output report as JSON.")
+    p_report.set_defaults(func=_cmd_report)
+
     p_doc = sub.add_parser("doctor", help="Diagnose binaries, telemetry logs, and hook adapter templates.")
     p_doc.add_argument("--root", default=".", help="Project root directory (default: current directory).")
     p_doc.add_argument("--diff", action="store_true", help="Show unified diff between adapter templates and ~/.codex/hooks/.")
@@ -736,6 +834,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     p_ui.add_argument("--open", action="store_true", help="Open browser automatically.")
+    p_ui.add_argument("-b", "--background", action="store_true", help="Run detached in the background and print PID/stop command.")
     p_ui.set_defaults(func=_cmd_ui)
 
     p_wt = sub.add_parser("worktree", help="Manage isolated git worktrees for parallel Workers.")

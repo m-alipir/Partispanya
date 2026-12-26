@@ -558,3 +558,179 @@ def evaluate_burn_rate(
         "error_loop": error_loop,
         "reasons": reasons,
     }
+
+
+def _read_jsonl_records(path: Path) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    if not path.is_file():
+        return records
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    records.append(obj)
+    except OSError:
+        return []
+    return records
+
+
+def build_project_report(project_root: str | Path = ".") -> dict[str, Any]:
+    """Aggregate manifest, Net ROI, MCP tool usage, X-Ray, hooks, and graphify health for a project."""
+    from collections import Counter
+
+    from agent_hub.config import MANIFEST_FILENAME, PROJECT_HUB_DIR, get_hooks_log_path
+    from agent_hub.project_graph import check_graphify_health
+    from agent_hub.telemetry import compute_net_roi
+
+    root_path = Path(project_root).expanduser().resolve()
+    root_norm = _normalize_path_str(root_path)
+    root_name = root_path.name.lower()
+
+    manifest: dict[str, Any] = {}
+    manifest_path = root_path / PROJECT_HUB_DIR / MANIFEST_FILENAME
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                manifest = loaded
+        except (OSError, json.JSONDecodeError):
+            manifest = {}
+    role_policies = manifest.get("role_policies") if isinstance(manifest.get("role_policies"), dict) else {}
+    researcher_pol = role_policies.get("researcher") if isinstance(role_policies.get("researcher"), dict) else {}
+
+    # Telemetry sources: project-local first (if present), plus global telemetry log.
+    project_tel = root_path / ".agent-hub" / "telemetry.jsonl"
+    global_tel = get_telemetry_log_path()
+    telemetry_sources: list[str] = []
+    tel_entries: list[dict[str, Any]] = []
+    if project_tel.is_file():
+        telemetry_sources.append(str(project_tel))
+        tel_entries.extend(_read_jsonl_records(project_tel))
+    if global_tel.is_file() and global_tel.resolve() != project_tel.resolve():
+        telemetry_sources.append(str(global_tel))
+        tel_entries.extend(_read_jsonl_records(global_tel))
+
+    roi_path = project_tel if project_tel.is_file() else global_tel
+    net_roi = compute_net_roi(roi_path) if roi_path.is_file() else {
+        "gross_saved_chars": 0,
+        "refetch_chars": 0,
+        "net_saved_chars": 0,
+        "refetch_ratio": 0.0,
+        "status": "no_data",
+    }
+
+    tool_counts: Counter[str] = Counter()
+    cache_hits = 0
+    step_tokens: list[float] = []
+    for entry in tel_entries:
+        tool_name = str(entry.get("tool") or entry.get("tool_name") or "").strip()
+        if tool_name:
+            tool_counts[tool_name] += 1
+        if entry.get("cache_hit") is True:
+            cache_hits += 1
+        tok_out = entry.get("est_tokens_out") or entry.get("out_tokens") or entry.get("saved_chars")
+        if isinstance(tok_out, (int, float)) and not isinstance(tok_out, bool) and tok_out >= 0:
+            step_tokens.append(float(tok_out))
+
+    total_calls = len(tel_entries)
+    cache_hit_rate = round(cache_hits / total_calls, 4) if total_calls > 0 else 0.0
+
+    xray = {
+        "compression_misses": detect_compression_misses(tel_entries),
+        "burn_rate": evaluate_burn_rate(step_tokens),
+    }
+
+    # Hooks summary (match normalized project_root or fallback to folder basename for legacy entries)
+    hooks_path = get_hooks_log_path()
+    hook_records = _read_jsonl_records(hooks_path)
+    matched_hooks: list[dict[str, Any]] = []
+    for rec in hook_records:
+        rec_root = rec.get("project_root") or rec.get("cwd") or ""
+        if isinstance(rec_root, str) and rec_root.strip():
+            if _normalize_path_str(rec_root) == root_norm:
+                matched_hooks.append(rec)
+            continue
+        cmd_text = str(rec.get("cmd") or rec.get("command") or "").lower()
+        reason_text = str(rec.get("reason") or "").lower()
+        if root_name and (root_name in cmd_text or root_name in reason_text):
+            matched_hooks.append(rec)
+
+    decisions: Counter[str] = Counter()
+    rules: Counter[str] = Counter()
+    session_start_chars: list[int] = []
+    durations: list[float] = []
+    latest_stop_test_status: str | None = None
+
+    for rec in matched_hooks:
+        dec = str(rec.get("decision") or "unknown")
+        decisions[dec] += 1
+        rule = rec.get("rule")
+        if isinstance(rule, str) and rule.strip():
+            rules[rule.strip()] += 1
+        if rec.get("hook") == "SessionStart":
+            cchars = rec.get("context_chars")
+            if isinstance(cchars, (int, float)) and not isinstance(cchars, bool):
+                session_start_chars.append(int(cchars))
+        dur = rec.get("duration_ms")
+        if isinstance(dur, (int, float)) and not isinstance(dur, bool) and dur >= 0:
+            durations.append(float(dur))
+        if rec.get("hook") == "Stop":
+            lts = rec.get("last_test_status")
+            if isinstance(lts, str) and lts.strip():
+                latest_stop_test_status = lts.strip()
+
+    durations_sorted = sorted(durations)
+    dur_p50 = durations_sorted[len(durations_sorted) // 2] if durations_sorted else None
+    dur_max = durations_sorted[-1] if durations_sorted else None
+    avg_ss_chars = round(sum(session_start_chars) / len(session_start_chars), 1) if session_start_chars else None
+
+    graphify = check_graphify_health(root_path)
+
+    return {
+        "project": {
+            "root": str(root_path),
+            "tier": manifest.get("tier"),
+            "preset": manifest.get("preset"),
+            "session_start_mode": manifest.get("session_start_mode"),
+            "researcher": {
+                "defined": bool(researcher_pol),
+                "read_only": researcher_pol.get("read_only") if researcher_pol else None,
+                "optional": researcher_pol.get("optional") if researcher_pol else None,
+            },
+        },
+        "telemetry": {
+            "sources": telemetry_sources,
+            "total_calls": total_calls,
+            "net_roi": net_roi,
+            "tool_counts": {
+                "hub_read": tool_counts.get("hub_read", 0),
+                "hub_exec": tool_counts.get("hub_exec", 0),
+                "hub_search": tool_counts.get("hub_search", 0),
+                "hub_project": tool_counts.get("hub_project", 0),
+                "hub_raw": tool_counts.get("hub_raw", 0),
+                **{k: v for k, v in tool_counts.items() if k not in {"hub_read", "hub_exec", "hub_search", "hub_project", "hub_raw"}},
+            },
+            "cache_hits": cache_hits,
+            "cache_hit_rate": cache_hit_rate,
+        },
+        "xray": xray,
+        "hooks": {
+            "log_path": str(hooks_path),
+            "total_events_global": len(hook_records),
+            "matched_events": len(matched_hooks),
+            "decisions": dict(decisions),
+            "top_rules": [{"rule": k, "count": v} for k, v in rules.most_common(5)],
+            "session_start_avg_context_chars": avg_ss_chars,
+            "duration_ms_p50": dur_p50,
+            "duration_ms_max": dur_max,
+            "latest_stop_test_status": latest_stop_test_status,
+        },
+        "graphify": graphify,
+    }

@@ -52,34 +52,43 @@ Aşağıdaki metni **Codex, Claude Code, Antigravity veya OpenCode** ajanına ya
 
 ```text
 Bu repoda Partispanya (agent-hub) kur:
-1. `pip install git+https://github.com/m-alipir/Partispanya.git` çalıştır (veya Partispanya'yı klonlayıp `pip install -e <yol>` çalıştır).
-2. Hedef repo içinde `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (isteğe bağlı `hub presets` ile hazır rol şablonu seç; varsayılan model rollerini koruyup korumayacağını veya tek/virgüllü liste ile özelleştirmek isteyip istemediğini sor).
-3. Kurulum sırasında kullanıcıya `multi-agent-orchestration` skill'ini seçtiği platforma kurmak isteyip istemediğini sor (varsayılan: Evet; `--no-skill` ile atlanabilir).
-4. `hub sync --apply --profile safe` ile MCP ve hook adaptörlerini yedekli olarak eşitle (`safe` varsayılandır; `optimized` model/eklenti ayarlarına dokunduğu için opt-in'dir; korumalı global dosyalara sormadan yazma).
-5. `hub doctor --json` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
+Ön koşullar: Python 3.11+ ve Git.
+1. GitHub'dan normal (editable olmayan) kurulum yap: `python -m pip install git+https://github.com/m-alipir/Partispanya.git`.
+2. Ayarlamak istediğin projeye geçip `.agent-hub/` iskeletini ve proje vitesini oluşturmak için `hub init` çalıştır (isteğe bağlı `hub presets` ile hazır rol şablonu seç; varsayılan model rollerini koruyup korumayacağını veya tek/virgüllü liste ile özelleştirmek isteyip istemediğini sor).
+3. Kurulum sırasında kullanıcıya `multi-agent-orchestration` skill'ini seçtiği platforma kurmak isteyip istemediğini sor (varsayılan: Evet; `--no-skill` ile atlanabilir). Farklı içerikte bir sürüm varsa değiştirmeden önce aynı klasöre benzersiz bir `.bak` yedeği kaydedilir; içerik aynıysa yedek oluşturulmaz.
+4. Desteklenen Codex, Antigravity, OpenCode veya Claude Code hedeflerini önce değişiklik yapmayan önizlemede incele: `hub sync --preview --agents codex` (birden çok hedef için virgülle ayrılmış `--agents` listesi kullan).
+5. Önizlemeyi inceledikten sonra `hub sync --apply --profile safe --agents codex` ile uygula. Uygulama, ajan yapılandırmasını değiştirmeden önce `.bak` yedeklerini oluşturur; varsayılan profil `safe`'tir.
+6. `hub doctor --json` ve `hub route "sadece kontrol et, fixleme" --json` ile doğrula.
 ```
 
 ### Klasik CLI Quickstart
 
 ```bash
-# 1. Kurulum (GitHub'dan veya klonlayıp `pip install -e <yol>`)
-pip install git+https://github.com/m-alipir/Partispanya.git
+# Ön koşullar: Python 3.11+ ve Git
+# 1. GitHub'dan kur (normal, editable olmayan kurulum)
+python -m pip install git+https://github.com/m-alipir/Partispanya.git
 
-# 2. Hedef repo içinde proje defterini (.agent-hub/) ve proje vitesini oluştur
+# 2. Hedef proje dizinine geç, proje defterini (.agent-hub/) ve proje vitesini oluştur
 hub init
 
 # Opsiyonel: rol şablonlarını görüntüle/seç (economy / balanced [varsayılan] / performance / long_context / custom)
 hub presets
 
-# 3. MCP sunucusu ve hook adaptörlerini eşitle (otomatik .bak yedeği alır)
-#    `safe` varsayılandır; `optimized` model/eklenti ayarlarını değiştirdiği için opt-in'dir
-hub sync --apply --profile safe
+# 3. Desteklenen hedeflerin önizlemesi: codex, antigravity, opencode, claude
+hub sync --preview --agents codex
 
-# 4. Kurulumu ve hook/adaptör sağlığını doğrula
+# 4. Değişiklik yapmayan önizlemeyi inceledikten sonra uygula; önce .bak yedeği oluşturulur
+#    `safe` varsayılandır; `optimized` model/eklenti ayarlarını değiştirdiği için opt-in'dir
+hub sync --apply --profile safe --agents codex
+
+# 5. Kurulumu ve hook/adaptör sağlığını doğrula
 hub doctor --json
 
-# 5. Yerel kontrol panelini aç (projeler, roller, STATE.md, Inbox, Kota X-Ray, router sinyalleri)
-hub ui
+# 6. Terminalden proje bazlı Net ROI / X-Ray / hook / Graphify özetini al
+hub report --project .
+
+# 7. Yerel kontrol panelini aç (terminali kilitlemeden arka planda açmak için --open --background)
+hub ui --open --background
 ```
 
 > [!TIP]
@@ -194,4 +203,4 @@ pytest tests/test_e2e.py -q
 | `hub_exec` toplam | 11,938 kr | 1,170 kr | **%90.2** |
 | `signal_native` yönlendirme (100 tur) | — | **1.15 ms ort.** (min 0.756 ms) | **deterministik** |
 
-Mimari ayrıntılar için [`BLUEPRINT.md`](BLUEPRINT.md) dosyasına bakın. [MIT](LICENSE) lisansı ile sunulur.
+[MIT Lisansı](LICENSE) ile sunulur.

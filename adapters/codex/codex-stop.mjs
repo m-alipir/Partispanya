@@ -202,6 +202,7 @@ async function readStdin() {
 }
 
 async function main() {
+  const startMs = Date.now();
   if (process.env.PARTISPANYA_DISABLED === "1") return;
 
   let payload = {};
@@ -256,11 +257,13 @@ async function main() {
       ts: nowIso,
       agent: "codex",
       hook: "Stop",
+      project_root: worktreeInfo.mainRoot,
       decision: "allow",
       worktree: worktreeInfo.taskId,
       dirty: gitStatus.length > 0,
       last_test_status: lastTest.status,
       worker_state: fs.existsSync(workerStatePath),
+      duration_ms: Date.now() - startMs,
     });
     return;
   }
@@ -429,12 +432,14 @@ async function main() {
     ts: nowIso,
     agent: "codex",
     hook: "Stop",
+    project_root: projectRoot,
     decision: stopDecision,
     dirty: isDirty,
     last_test_status: lastTest.status,
     stop_bounce_count: stopBounceCount,
     needs_human_review: needsHumanReview,
     state_md: fs.existsSync(stateMdPath),
+    duration_ms: Date.now() - startMs,
   });
 }
 

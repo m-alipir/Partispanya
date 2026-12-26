@@ -411,14 +411,40 @@ def check_graphify_health(root: str | Path = ".") -> dict[str, Any]:
     node_count = len(data.get("nodes") or [])
     edge_count = len(data.get("links") or data.get("edges") or [])
 
-    newest_src_file: str | None = None
-    newest_src_mtime: float | None = None
-    src_dir = root_path / "src"
-    if src_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(src_dir):
-            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+    candidate_source_dirs = ("src", "Assets", "app", "lib", "packages", "Scripts", "Source")
+    source_extensions = frozenset(
+        {
+            ".py",
+            ".ts",
+            ".tsx",
+            ".js",
+            ".jsx",
+            ".mjs",
+            ".cjs",
+            ".cs",
+            ".cpp",
+            ".c",
+            ".h",
+            ".hpp",
+            ".go",
+            ".rs",
+            ".java",
+            ".kt",
+            ".gd",
+            ".shader",
+            ".hlsl",
+        }
+    )
+    skip_dirs = set(IGNORED_DIRS) | {"graphify-out", ".agent-hub", ".git", ".venv"}
+
+    def _scan_dir(target_dir: Path, *, filter_ext: bool) -> None:
+        nonlocal newest_src_file, newest_src_mtime
+        for dirpath, dirnames, filenames in os.walk(target_dir):
+            dirnames[:] = [d for d in dirnames if d not in skip_dirs]
             for fname in filenames:
                 fpath = Path(dirpath) / fname
+                if filter_ext and fpath.suffix.lower() not in source_extensions:
+                    continue
                 try:
                     mtime = fpath.stat().st_mtime
                 except OSError:
@@ -426,6 +452,15 @@ def check_graphify_health(root: str | Path = ".") -> dict[str, Any]:
                 if newest_src_mtime is None or mtime > newest_src_mtime:
                     newest_src_mtime = mtime
                     newest_src_file = str(fpath.relative_to(root_path))
+
+    newest_src_file: str | None = None
+    newest_src_mtime: float | None = None
+    existing_candidates = [root_path / name for name in candidate_source_dirs if (root_path / name).is_dir()]
+    if existing_candidates:
+        for cand_dir in existing_candidates:
+            _scan_dir(cand_dir, filter_ext=cand_dir.name != "src")
+    else:
+        _scan_dir(root_path, filter_ext=True)
 
     stale = bool(newest_src_mtime is not None and newest_src_mtime > graph_mtime)
     return {

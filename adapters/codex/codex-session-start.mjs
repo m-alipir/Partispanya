@@ -148,6 +148,7 @@ async function readStdin() {
 }
 
 async function main() {
+  const startMs = Date.now();
   if (process.env.PARTISPANYA_DISABLED === "1") return;
 
   let payload = {};
@@ -184,15 +185,23 @@ async function main() {
   };
   process.stdout.write(JSON.stringify(out));
 
+  const model =
+    (typeof payload.model === "string" && payload.model.trim()) ||
+    (typeof payload.model_name === "string" && payload.model_name.trim()) ||
+    (process.env.AGENT_HUB_ACTIVE_MODEL || process.env.CODEX_MODEL || "").trim();
+
   appendLog({
     ts: new Date().toISOString(),
     agent: "codex",
     hook: "SessionStart",
+    project_root: projectRoot,
+    model: model || null,
     decision: "allow",
     has_state_md: Boolean(stateMd),
     has_arch_md: Boolean(archHead),
     session_start_mode: sessionStartMode,
     context_chars: additionalContext.length,
+    duration_ms: Date.now() - startMs,
   });
 }
 
