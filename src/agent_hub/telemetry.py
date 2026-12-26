@@ -3,11 +3,29 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from agent_hub.config import get_hooks_log_path, get_outcomes_log_path, get_telemetry_log_path
+
+
+def _norm_project_root(project_root: str | Path | None) -> str:
+    if not project_root:
+        return ""
+    try:
+        resolved = str(Path(project_root).resolve())
+    except OSError:
+        resolved = str(project_root)
+    return os.path.normcase(resolved).rstrip("\\/")
+
+
+def _matches_project_root(entry: dict[str, Any], target_norm: str, require_present: bool = True) -> bool:
+    raw = entry.get("project_root")
+    if not raw:
+        return not require_present
+    return _norm_project_root(str(raw)) == target_norm
 
 
 def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
@@ -44,6 +62,13 @@ def log_telemetry(
     project_tier: str = "small",
     model_hint: str = "unknown",
     cache_hit: bool = False,
+    project_root: str | Path | None = None,
+    session_id: str | None = None,
+    task_id: str | None = None,
+    commit: str | None = None,
+    exit_code: int | None = None,
+    cmd: str | None = None,
+    is_refetch: bool = False,
 ) -> dict[str, Any]:
     """Append a single telemetry entry to telemetry.jsonl and return it."""
     raw = max(0, int(raw_chars))
@@ -57,9 +82,144 @@ def log_telemetry(
         "saved_chars": max(0, raw - returned),
         "model_hint": model_hint,
         "cache_hit": bool(cache_hit),
+        "is_refetch": bool(is_refetch),
     }
+    if project_root is not None and str(project_root).strip():
+        try:
+            record["project_root"] = str(Path(project_root).resolve())
+        except OSError:
+            record["project_root"] = str(project_root)
+    if session_id is not None and str(session_id).strip():
+        record["session_id"] = str(session_id)
+    if task_id is not None and str(task_id).strip():
+        record["task_id"] = str(task_id)
+    if commit is not None and str(commit).strip():
+        record["commit"] = str(commit).strip()
+    if exit_code is not None:
+        record["exit_code"] = int(exit_code)
+    if cmd is not None and str(cmd).strip():
+        record["cmd"] = str(cmd)[:240]
     _append_jsonl(get_telemetry_log_path(), record)
     return record
+
+
+def compute_net_roi(
+    project_root: str | Path | None = None,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Compute gross saved chars, refetch chars, and net ROI from telemetry entries."""
+    path = Path(log_path) if log_path is not None else get_telemetry_log_path()
+    entries = _iter_jsonl(path)
+    if project_root is not None and str(project_root).strip():
+        target_norm = _norm_project_root(project_root)
+        entries = [e for e in entries if _matches_project_root(e, target_norm, require_present=True)]
+
+    gross_saved_chars = 0
+    refetch_chars = 0
+    for entry in entries:
+        raw = int(entry.get("raw_chars", 0) or 0)
+        returned = int(entry.get("returned_chars", 0) or 0)
+        saved = int(entry.get("saved_chars", max(0, raw - returned)) or 0)
+        gross_saved_chars += saved
+        if bool(entry.get("is_refetch")) or str(entry.get("tool", "")) == "hub_raw":
+            refetch_chars += max(0, returned)
+
+    net_saved_chars = gross_saved_chars - refetch_chars
+    if gross_saved_chars > 0:
+        refetch_ratio = round(refetch_chars / gross_saved_chars, 4)
+    elif refetch_chars > 0:
+        refetch_ratio = 1.0
+    else:
+        refetch_ratio = 0.0
+
+    if not entries or (gross_saved_chars == 0 and refetch_chars == 0):
+        status = "no_data"
+    elif net_saved_chars < 0:
+        status = "negative"
+    else:
+        status = "positive"
+
+    return {
+        "gross_saved_chars": gross_saved_chars,
+        "refetch_chars": refetch_chars,
+        "net_saved_chars": net_saved_chars,
+        "refetch_ratio": refetch_ratio,
+        "status": status,
+    }
+
+
+def _commits_match(recorded: str, current_head: str) -> bool:
+    rec = recorded.strip().lower()
+    head = current_head.strip().lower()
+    if not rec or not head:
+        return True
+    return rec == head or rec.startswith(head) or head.startswith(rec)
+
+
+def get_latest_test_status(
+    project_root: str | Path,
+    current_head_sha: str | None = None,
+    log_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return latest test/exec status for project_root: PASS, FAIL, STALE, or UNKNOWN."""
+    target_norm = _norm_project_root(project_root)
+    if log_path is not None:
+        candidates = [(Path(log_path), False)]
+    else:
+        candidates = [
+            (Path(project_root) / ".agent-hub" / "telemetry.jsonl", False),
+            (get_telemetry_log_path(), True),
+        ]
+
+    for path, require_root in candidates:
+        entries = _iter_jsonl(path)
+        for entry in reversed(entries):
+            if target_norm and not _matches_project_root(entry, target_norm, require_present=require_root):
+                continue
+            tool = str(entry.get("tool") or entry.get("type") or entry.get("event") or "").lower()
+            cmd = str(entry.get("cmd") or entry.get("command") or "")
+            is_exec = (
+                "test" in tool
+                or "exec" in tool
+                or any(k in cmd.lower() for k in ("pytest", "test", "cargo", "npm", "vitest", "jest"))
+            )
+            if not is_exec:
+                continue
+
+            raw_exit = entry.get("exit_code")
+            exit_code: int | None = int(raw_exit) if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+            rec_commit = str(entry.get("commit") or "").strip()
+
+            if current_head_sha and rec_commit and not _commits_match(rec_commit, current_head_sha):
+                status = "STALE"
+            elif exit_code == 0:
+                status = "PASS"
+            elif exit_code is not None:
+                status = "FAIL"
+            else:
+                raw_status = str(entry.get("status") or "").strip().upper()
+                if raw_status in ("PASS", "PASSED"):
+                    status = "PASS"
+                elif raw_status.startswith("FAIL"):
+                    status = "FAIL"
+                else:
+                    status = "UNKNOWN"
+
+            return {
+                "status": status,
+                "exit_code": exit_code,
+                "cmd": cmd[:240],
+                "commit": rec_commit or None,
+                "ts": entry.get("ts"),
+            }
+
+    return {
+        "status": "UNKNOWN",
+        "exit_code": None,
+        "cmd": "",
+        "commit": None,
+        "ts": None,
+    }
 
 
 def log_hook_event(

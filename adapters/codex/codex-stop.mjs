@@ -23,18 +23,51 @@ function appendLog(entry) {
   }
 }
 
+function isHomeDir(dirPath) {
+  const home = path.resolve(os.homedir());
+  const target = path.resolve(dirPath);
+  if (process.platform === "win32") {
+    return target.toLowerCase() === home.toLowerCase();
+  }
+  return target === home;
+}
+
 function findProjectRoot(startDir) {
   let dir = path.resolve(startDir || process.cwd());
   for (let i = 0; i < 20; i++) {
-    const hubDir = path.join(dir, ".agent-hub");
-    if (fs.existsSync(hubDir) && fs.statSync(hubDir).isDirectory()) {
-      return dir;
+    if (!isHomeDir(dir)) {
+      const manifestPath = path.join(dir, ".agent-hub", "manifest.json");
+      try {
+        if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).isFile()) {
+          return dir;
+        }
+      } catch {
+        // Ignore unreadable manifest path.
+      }
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return path.resolve(startDir || process.cwd());
+  return null;
+}
+
+function detectWorktreeInfo(cwd) {
+  const resolved = path.resolve(cwd || process.cwd());
+  const match = resolved.match(/^(.*?)[\\/]\.worktrees[\\/]([^\\/]+)(?:[\\/]|$)/);
+  if (!match) return null;
+  const mainRoot = match[1];
+  const taskId = match[2];
+  if (!mainRoot || !taskId || isHomeDir(mainRoot)) return null;
+  const manifestPath = path.join(mainRoot, ".agent-hub", "manifest.json");
+  try {
+    if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).isFile()) {
+      return { mainRoot, taskId, worktreeDir: resolved };
+    }
+  } catch {
+    // Ignore unreadable manifest path.
+  }
+  return null;
 }
 
 function runGit(cwd, args) {
@@ -50,13 +83,21 @@ function runGit(cwd, args) {
   }
 }
 
+function normalizeRoot(dirPath) {
+  if (!dirPath) return "";
+  const resolved = path.resolve(String(dirPath)).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 function readLatestTelemetryStatus(projectRoot) {
+  const localFile = path.join(projectRoot, ".agent-hub", "telemetry.jsonl");
+  const targetNorm = normalizeRoot(projectRoot);
   const candidates = [
-    path.join(projectRoot, ".agent-hub", "telemetry.jsonl"),
-    path.join(getHubHome(), "telemetry.jsonl"),
-    path.join(getHubHome(), "logs", "telemetry.jsonl"),
+    { file: localFile, requireRoot: false },
+    { file: path.join(getHubHome(), "telemetry.jsonl"), requireRoot: true },
+    { file: path.join(getHubHome(), "logs", "telemetry.jsonl"), requireRoot: true },
   ];
-  for (const file of candidates) {
+  for (const { file, requireRoot } of candidates) {
     try {
       if (!fs.existsSync(file)) continue;
       const stat = fs.statSync(file);
@@ -69,6 +110,9 @@ function readLatestTelemetryStatus(projectRoot) {
       for (let i = lines.length - 1; i >= 0; i--) {
         try {
           const rec = JSON.parse(lines[i]);
+          const recRoot = rec.project_root ? normalizeRoot(rec.project_root) : "";
+          if (requireRoot && (!recRoot || recRoot !== targetNorm)) continue;
+          if (!requireRoot && recRoot && recRoot !== targetNorm) continue;
           const kind = String(rec.type || rec.event || rec.tool || "").toLowerCase();
           const cmd = String(rec.cmd || rec.command || "");
           if (
@@ -90,6 +134,7 @@ function readLatestTelemetryStatus(projectRoot) {
               exit_code: exitCode,
               cmd: cmd.slice(0, 120),
               ts: rec.ts || null,
+              head_sha: rec.head_sha || rec.commit || null,
             };
           }
         } catch {
@@ -100,7 +145,7 @@ function readLatestTelemetryStatus(projectRoot) {
       // Ignore unreadable telemetry file.
     }
   }
-  return { status: "unknown", exit_code: null, cmd: "", ts: null };
+  return { status: "unknown", exit_code: null, cmd: "", ts: null, head_sha: null };
 }
 
 function readJson(filePath) {
@@ -157,6 +202,8 @@ async function readStdin() {
 }
 
 async function main() {
+  if (process.env.PARTISPANYA_DISABLED === "1") return;
+
   let payload = {};
   try {
     const raw = await readStdin();
@@ -166,15 +213,72 @@ async function main() {
   }
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
+  const worktreeInfo = detectWorktreeInfo(cwd);
+  if (worktreeInfo) {
+    const nowIso = new Date().toISOString();
+    const gitBranch = runGit(worktreeInfo.worktreeDir, ["rev-parse", "--abbrev-ref", "HEAD"]) || "";
+    const statusRaw = runGit(worktreeInfo.worktreeDir, ["status", "--short"]);
+    const diffStatRaw = runGit(worktreeInfo.worktreeDir, ["diff", "--stat"]);
+    const gitStatus = statusRaw ? statusRaw.split(/\r?\n/).filter(Boolean) : [];
+    const gitDiffStat = diffStatRaw ? diffStatRaw.split(/\r?\n/).filter(Boolean) : [];
+    const lastTest = readLatestTelemetryStatus(worktreeInfo.worktreeDir);
+    const normalizedTestStatus =
+      lastTest.status === "passed"
+        ? "PASS"
+        : String(lastTest.status || "").startsWith("failed")
+          ? "FAIL"
+          : "UNKNOWN";
+
+    const workersDir = path.join(worktreeInfo.mainRoot, ".agent-hub", "workers");
+    const workerStatePath = path.join(workersDir, `${worktreeInfo.taskId}.json`);
+    const workerState = {
+      task_id: worktreeInfo.taskId,
+      worktree_dir: worktreeInfo.worktreeDir,
+      auto_checkpoint: {
+        ts: nowIso,
+        git_branch: gitBranch,
+        git_status_short: gitStatus.slice(0, 20).join("\n"),
+        git_diff_stat: gitDiffStat.slice(0, 12).join("\n"),
+        is_dirty: gitStatus.length > 0,
+        last_test_status: normalizedTestStatus,
+        last_test_summary: lastTest.cmd || "",
+        source: "codex-stop",
+      },
+    };
+    try {
+      fs.mkdirSync(workersDir, { recursive: true });
+      fs.writeFileSync(workerStatePath, `${JSON.stringify(workerState, null, 2)}\n`, "utf8");
+    } catch {
+      // Do not crash stop hook if project directory is read-only.
+    }
+
+    appendLog({
+      ts: nowIso,
+      agent: "codex",
+      hook: "Stop",
+      decision: "allow",
+      worktree: worktreeInfo.taskId,
+      dirty: gitStatus.length > 0,
+      last_test_status: lastTest.status,
+      worker_state: fs.existsSync(workerStatePath),
+    });
+    return;
+  }
+
   const projectRoot = findProjectRoot(cwd);
+  if (!projectRoot) return;
   const hubDir = path.join(projectRoot, ".agent-hub");
   const stateJsonPath = path.join(hubDir, "state.json");
   const stateMdPath = path.join(hubDir, "STATE.md");
 
   const gitBranch = runGit(projectRoot, ["rev-parse", "--abbrev-ref", "HEAD"]) || "";
+  const headSha = runGit(projectRoot, ["rev-parse", "HEAD"]) || "";
   const statusRaw = runGit(projectRoot, ["status", "--short"]);
   const diffStatRaw = runGit(projectRoot, ["diff", "--stat"]);
   const gitStatus = statusRaw ? statusRaw.split(/\r?\n/).filter(Boolean) : [];
+  const changedFiles = gitStatus
+    .map((line) => line.replace(/^[A-Z? ]{1,2}\s+/, "").trim())
+    .filter(Boolean);
   const gitDiffStat = diffStatRaw ? diffStatRaw.split(/\r?\n/).filter(Boolean) : [];
   const lastTest = readLatestTelemetryStatus(projectRoot);
   const normalizedTestStatus =
@@ -183,11 +287,77 @@ async function main() {
       : String(lastTest.status || "").startsWith("failed")
         ? "FAIL"
         : "UNKNOWN";
+  const isDirty = gitStatus.length > 0;
+  const testMatchesHead =
+    !lastTest.head_sha ||
+    !headSha ||
+    headSha === lastTest.head_sha ||
+    headSha.startsWith(lastTest.head_sha) ||
+    lastTest.head_sha.startsWith(headSha);
+  const hasPassingTestOnHead = normalizedTestStatus === "PASS" && testMatchesHead;
   const nowIso = new Date().toISOString();
 
   const state = readJson(stateJsonPath);
   const existingCp = state.auto_checkpoint && typeof state.auto_checkpoint === "object" ? state.auto_checkpoint : {};
   let lastOutcomeSig = typeof existingCp.last_outcome_sig === "string" ? existingCp.last_outcome_sig : "";
+
+  // Single-bounce evidence gate
+  const rawTaskId =
+    state.active_task && typeof state.active_task === "object" && state.active_task.id
+      ? String(state.active_task.id).trim()
+      : "default";
+  const safeTaskId = rawTaskId.replace(/[^a-zA-Z0-9._-]+/g, "_") || "default";
+  let stopBounceCount = Number.isFinite(Number(state.stop_bounce_count))
+    ? Math.max(0, Math.floor(Number(state.stop_bounce_count)))
+    : 0;
+  let needsHumanReview = Boolean(state.needs_human_review);
+  let sessionWarning = existingCp.session_warning || "";
+  let stopDecision = "allow";
+  let bouncePayload = null;
+  let evidenceToWrite = null;
+
+  if (hasPassingTestOnHead) {
+    stopBounceCount = 0;
+    needsHumanReview = false;
+    evidenceToWrite = {
+      task_id: rawTaskId,
+      ts: nowIso,
+      branch: gitBranch,
+      head_sha: headSha,
+      changed_files: changedFiles,
+      last_test_status: normalizedTestStatus,
+      stop_bounce_count: stopBounceCount,
+      needs_human_review: false,
+    };
+  } else if (isDirty) {
+    if (stopBounceCount === 0) {
+      stopBounceCount = 1;
+      needsHumanReview = false;
+      stopDecision = "bounce";
+      const warning = `Single-bounce verification gate: working tree is dirty with no passing test on HEAD (${headSha.slice(0, 7) || "unknown"}, last_test_status=${normalizedTestStatus}). Run verification tests before stopping.`;
+      sessionWarning = warning;
+      bouncePayload = {
+        decision: "block",
+        reason: warning,
+      };
+    } else {
+      needsHumanReview = true;
+      stopDecision = "allow";
+      evidenceToWrite = {
+        task_id: rawTaskId,
+        ts: nowIso,
+        branch: gitBranch,
+        head_sha: headSha,
+        changed_files: changedFiles,
+        last_test_status: normalizedTestStatus,
+        stop_bounce_count: stopBounceCount,
+        needs_human_review: true,
+      };
+    }
+  }
+
+  state.stop_bounce_count = stopBounceCount;
+  state.needs_human_review = needsHumanReview;
 
   try {
     const at = state.active_task && typeof state.active_task === "object" ? state.active_task : null;
@@ -226,12 +396,13 @@ async function main() {
   state.auto_checkpoint = {
     ts: nowIso,
     git_branch: gitBranch,
+    head_sha: headSha,
     git_status_short: gitStatus.slice(0, 20).join("\n"),
     git_diff_stat: gitDiffStat.slice(0, 12).join("\n"),
-    is_dirty: gitStatus.length > 0,
+    is_dirty: isDirty,
     last_test_status: normalizedTestStatus,
     last_test_summary: lastTest.cmd || "",
-    session_warning: existingCp.session_warning || "",
+    session_warning: sessionWarning,
     last_outcome_sig: lastOutcomeSig,
     source: "codex-stop",
   };
@@ -240,17 +411,29 @@ async function main() {
     fs.mkdirSync(hubDir, { recursive: true });
     fs.writeFileSync(stateJsonPath, `${JSON.stringify(state, null, 2)}\n`, "utf8");
     fs.writeFileSync(stateMdPath, renderStateMd(state), "utf8");
+    if (evidenceToWrite) {
+      const evidenceDir = path.join(hubDir, "evidence");
+      fs.mkdirSync(evidenceDir, { recursive: true });
+      const evidencePath = path.join(evidenceDir, `${safeTaskId}.json`);
+      fs.writeFileSync(evidencePath, `${JSON.stringify(evidenceToWrite, null, 2)}\n`, "utf8");
+    }
   } catch {
     // Do not crash stop hook if project directory is read-only.
+  }
+
+  if (bouncePayload) {
+    process.stdout.write(`${JSON.stringify(bouncePayload)}\n`);
   }
 
   appendLog({
     ts: nowIso,
     agent: "codex",
     hook: "Stop",
-    decision: "allow",
-    dirty: gitStatus.length > 0,
+    decision: stopDecision,
+    dirty: isDirty,
     last_test_status: lastTest.status,
+    stop_bounce_count: stopBounceCount,
+    needs_human_review: needsHumanReview,
     state_md: fs.existsSync(stateMdPath),
   });
 }

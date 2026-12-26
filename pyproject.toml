@@ -6,7 +6,7 @@ build-backend = "hatchling.build"
 name = "agent-hub"
 version = "0.1.0"
 description = "Partispanya (agent-hub) — Local MCP server, CLI, and hook bridge for deterministic token-bleed control."
-readme = "BLUEPRINT.md"
+readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "mcp>=1.2.0",
@@ -29,6 +29,10 @@ agent-hub-server = "agent_hub.server:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/agent_hub"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"adapters" = "agent_hub/adapters"
+"skills" = "agent_hub/skills"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -8,13 +8,14 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
 from agent_hub.config import (
     IGNORED_DIRS,
     format_truncation_notice,
-    is_binary_extension,
+    is_binary_file,
     load_project_config,
 )
 
@@ -57,6 +58,29 @@ _MAX_OTHER_EXAMPLES = 7
 _MAX_FAILURE_BLOCKS = 12
 _MAX_FAILURE_LINES = 12
 _BINARY_SAMPLE_BYTES = 8192
+_MAX_RAW_SAVE_CHARS = 2 * 1024 * 1024
+_MIN_EXEC_TIMEOUT_SEC = 1
+_MAX_EXEC_TIMEOUT_SEC = 600
+_DEFAULT_EXEC_TIMEOUT_SEC = 120
+
+# Secret redaction patterns for stdout/stderr and raw_store persistence.
+_BEARER_SECRET_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]+")
+_SK_SECRET_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")
+_GHP_SECRET_RE = re.compile(r"\bghp_[A-Za-z0-9]{20,}")
+_AKIA_SECRET_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_KV_SECRET_RE = re.compile(r"""(?i)(api_key|secret|password|token)(\s*[:=]\s*)([^\s"']+)""")
+
+
+def redact_secrets(text: str) -> str:
+    """Mask bearer tokens, API keys, and credential assignments with [REDACTED]."""
+    if not text:
+        return text
+    masked = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", text)
+    masked = _SK_SECRET_RE.sub("[REDACTED]", masked)
+    masked = _GHP_SECRET_RE.sub("[REDACTED]", masked)
+    masked = _AKIA_SECRET_RE.sub("[REDACTED]", masked)
+    masked = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", masked)
+    return masked
 
 
 def strip_ansi(text: str) -> str:
@@ -679,14 +703,15 @@ def _apply_line_budget(
     text: str,
     max_chars: int,
     prefix: str,
+    existing_ref_id: str | None = None,
 ) -> tuple[str, str | None]:
     """Truncate `text` on line boundaries to fit `max_chars` and persist full text via save_raw."""
     if max_chars <= 0 or len(text) <= max_chars:
-        return text, None
+        return text, existing_ref_id
 
     from agent_hub.raw_store import save_raw
 
-    ref_id = save_raw(text, prefix=prefix)
+    ref_id = existing_ref_id or save_raw(text, prefix=prefix)
     lines = text.splitlines()
     total_lines = len(lines)
 
@@ -747,52 +772,160 @@ def _decode_bytes(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _resolve_timeout_sec(timeout_sec: int) -> int:
+    effective = timeout_sec
+    if timeout_sec == _DEFAULT_EXEC_TIMEOUT_SEC:
+        env_raw = os.environ.get("AGENT_HUB_EXEC_TIMEOUT_SEC", "").strip()
+        if env_raw:
+            try:
+                effective = int(env_raw)
+            except ValueError:
+                effective = _DEFAULT_EXEC_TIMEOUT_SEC
+    try:
+        value = int(effective)
+    except (TypeError, ValueError):
+        value = _DEFAULT_EXEC_TIMEOUT_SEC
+    return max(_MIN_EXEC_TIMEOUT_SEC, min(_MAX_EXEC_TIMEOUT_SEC, value))
+
+
+def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                shell=False,
+                timeout=10,
+            )
+            return
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+
+
+def _cap_raw_for_store(text: str) -> str:
+    if len(text) <= _MAX_RAW_SAVE_CHARS:
+        return text
+    return text[:_MAX_RAW_SAVE_CHARS] + "\n[RAW TRUNCATED AT 2 MB]"
+
+
 def run_exec(
     command: str,
     cwd: str | Path | None = None,
     bypass_filter: bool = False,
     project_root: str | Path | None = None,
+    timeout_sec: int = 120,
 ) -> dict[str, Any]:
-    """Execute a shell command with rtk/built-in compression, binary guard, and raw spill."""
+    """Execute a shell command with rtk/built-in compression, binary guard, timeout, and raw spill."""
     config = load_project_config(project_root or cwd)
     run_cwd = str(Path(cwd).resolve()) if cwd else None
+    kill_switch = os.environ.get("PARTISPANYA_DISABLED", "").strip() == "1"
+    effective_timeout = _resolve_timeout_sec(timeout_sec)
 
-    rtk_bin = shutil.which("rtk") if not bypass_filter else None
+    use_rtk = not bypass_filter and not kill_switch
+    rtk_bin = shutil.which("rtk") if use_rtk else None
     rtk_argv = _can_wrap_with_rtk(command) if rtk_bin else None
     used_rtk = False
 
     if rtk_bin and rtk_argv:
-        proc = subprocess.run(
-            [rtk_bin, *rtk_argv],
-            cwd=run_cwd,
-            capture_output=True,
-            shell=False,
-        )
+        popen_args: list[str] | str = [rtk_bin, *rtk_argv]
+        use_shell = False
         used_rtk = True
     else:
-        proc = subprocess.run(
-            command,
-            cwd=run_cwd,
-            capture_output=True,
-            shell=True,
-        )
+        popen_args = command
+        use_shell = True
 
-    stdout_bytes = proc.stdout or b""
-    stderr_bytes = proc.stderr or b""
+    started = time.monotonic()
+    timed_out = False
+    proc = subprocess.Popen(
+        popen_args,
+        cwd=run_cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=use_shell,
+    )
+    try:
+        stdout_bytes, stderr_bytes = proc.communicate(timeout=effective_timeout)
+        returncode = proc.returncode
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_process_tree(proc)
+        try:
+            stdout_bytes, stderr_bytes = proc.communicate(timeout=5)
+        except Exception:
+            stdout_bytes, stderr_bytes = b"", b""
+        returncode = -1
+    duration_ms = int((time.monotonic() - started) * 1000)
+
+    stdout_bytes = stdout_bytes or b""
+    stderr_bytes = stderr_bytes or b""
+
+    if timed_out:
+        partial_out = _decode_bytes(stdout_bytes)
+        partial_err = _decode_bytes(stderr_bytes)
+        partial_raw = partial_out
+        if partial_err:
+            partial_raw = f"{partial_out}\n{partial_err}" if partial_out else partial_err
+        redacted_partial = redact_secrets(partial_raw)
+        raw_ref: str | None = None
+        if redacted_partial:
+            from agent_hub.raw_store import save_raw
+
+            raw_ref = save_raw(_cap_raw_for_store(redacted_partial), prefix="exec")
+        header = (
+            f"[EXIT_CODE: -1 | status: timeout | timeout_sec: {effective_timeout} "
+            f"| duration_ms: {duration_ms}"
+            f"{' | raw_ref: ' + raw_ref if raw_ref else ''}]"
+        )
+        body = ""
+        if redacted_partial:
+            body, raw_ref = _apply_line_budget(
+                redacted_partial,
+                max_chars=config.limits.exec_max_chars,
+                prefix="exec",
+                existing_ref_id=raw_ref,
+            )
+        parts = [header]
+        if body:
+            parts.append(body)
+        if raw_ref and f"§ref:{raw_ref}§" not in "\n".join(parts):
+            parts.append(f"§ref:{raw_ref}§")
+        msg = "\n".join(parts)
+        return {
+            "text": msg,
+            "exit_code": -1,
+            "raw_chars": len(stdout_bytes) + len(stderr_bytes),
+            "returned_chars": len(msg),
+            "ref_id": raw_ref,
+            "used_rtk": used_rtk,
+            "tier": config.tier,
+            "status": "timeout",
+            "duration_ms": duration_ms,
+            "timed_out": True,
+        }
 
     if is_binary_output(stdout_bytes):
+        status = "ok" if returncode == 0 else "failed"
         msg = (
             f"[BINARY OUTPUT BLOCKED: stdout contains binary data "
             f"({len(stdout_bytes)} bytes). Redirect to a file or inspect with a binary tool.]"
         )
+        if returncode != 0:
+            msg = f"[EXIT_CODE: {returncode} | status: failed | duration_ms: {duration_ms}]\n{msg}"
         return {
             "text": msg,
-            "exit_code": proc.returncode,
+            "exit_code": returncode,
             "raw_chars": len(stdout_bytes) + len(stderr_bytes),
             "returned_chars": len(msg),
             "ref_id": None,
             "used_rtk": used_rtk,
             "tier": config.tier,
+            "status": status,
+            "duration_ms": duration_ms,
+            "timed_out": False,
         }
 
     raw_stdout = _decode_bytes(stdout_bytes)
@@ -801,37 +934,92 @@ def run_exec(
     if raw_stderr:
         combined_raw = f"{raw_stdout}\n{raw_stderr}" if raw_stdout else raw_stderr
     raw_chars = len(combined_raw)
+    status = "ok" if returncode == 0 else "failed"
 
-    if bypass_filter:
+    if kill_switch:
         return {
             "text": combined_raw,
-            "exit_code": proc.returncode,
+            "exit_code": returncode,
             "raw_chars": raw_chars,
             "returned_chars": len(combined_raw),
             "ref_id": None,
             "used_rtk": False,
             "tier": config.tier,
+            "status": status,
+            "duration_ms": duration_ms,
+            "timed_out": False,
+        }
+
+    redacted_raw = redact_secrets(combined_raw)
+
+    if bypass_filter:
+        final_text = redacted_raw
+        if returncode != 0:
+            header = f"[EXIT_CODE: {returncode} | status: failed | duration_ms: {duration_ms}]"
+            final_text = f"{header}\n{final_text}" if final_text else header
+        elif not final_text.strip():
+            final_text = "[EXIT_CODE: 0 | status: ok | (no output)]"
+        return {
+            "text": final_text,
+            "exit_code": returncode,
+            "raw_chars": raw_chars,
+            "returned_chars": len(final_text),
+            "ref_id": None,
+            "used_rtk": False,
+            "tier": config.tier,
+            "status": status,
+            "duration_ms": duration_ms,
+            "timed_out": False,
         }
 
     if used_rtk:
-        processed = strip_ansi(combined_raw)
+        processed = strip_ansi(redacted_raw)
     else:
-        processed = compress_output(command, combined_raw)
+        processed = compress_output(command, redacted_raw)
 
-    final_text, ref_id = _apply_line_budget(
+    will_truncate = config.limits.exec_max_chars > 0 and len(processed) > config.limits.exec_max_chars
+    need_raw_save = (
+        len(processed) < len(redacted_raw)
+        or will_truncate
+        or (returncode != 0 and raw_chars > 0)
+    )
+
+    raw_ref = None
+    if need_raw_save:
+        from agent_hub.raw_store import save_raw
+
+        raw_ref = save_raw(_cap_raw_for_store(redacted_raw), prefix="exec")
+
+    final_text, raw_ref = _apply_line_budget(
         processed,
         max_chars=config.limits.exec_max_chars,
         prefix="exec",
+        existing_ref_id=raw_ref,
     )
+
+    if returncode != 0:
+        header = (
+            f"[EXIT_CODE: {returncode} | status: failed | duration_ms: {duration_ms}"
+            f"{' | raw_ref: ' + raw_ref if raw_ref else ''}]"
+        )
+        final_text = f"{header}\n{final_text}" if final_text else header
+    elif not redacted_raw.strip():
+        final_text = "[EXIT_CODE: 0 | status: ok | (no output)]"
+
+    if raw_ref and f"§ref:{raw_ref}§" not in final_text:
+        final_text = f"{final_text}\n§ref:{raw_ref}§"
 
     return {
         "text": final_text,
-        "exit_code": proc.returncode,
+        "exit_code": returncode,
         "raw_chars": raw_chars,
         "returned_chars": len(final_text),
-        "ref_id": ref_id,
+        "ref_id": raw_ref,
         "used_rtk": used_rtk,
         "tier": config.tier,
+        "status": status,
+        "duration_ms": duration_ms,
+        "timed_out": False,
     }
 
 
@@ -865,14 +1053,14 @@ def _python_search(
             dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
             for name in sorted(filenames):
                 fp = Path(dirpath) / name
-                if is_binary_extension(fp):
+                if is_binary_file(fp):
                     continue
                 files_to_scan.append(fp)
     else:
         return [], 0
 
     for fp in files_to_scan:
-        if is_binary_extension(fp):
+        if is_binary_file(fp):
             continue
         try:
             with fp.open("rb") as fh:
@@ -973,6 +1161,7 @@ def run_search(
 
 __all__ = [
     "strip_ansi",
+    "redact_secrets",
     "is_binary_output",
     "compress_output",
     "run_exec",

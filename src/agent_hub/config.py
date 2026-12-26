@@ -69,7 +69,6 @@ BINARY_EXTENSIONS: frozenset[str] = frozenset(
         ".avi",
         ".mov",
         ".webm",
-        ".ts",
         ".dll",
         ".exe",
         ".so",
@@ -472,6 +471,35 @@ def normalize_path(path: str | Path) -> str:
 def is_binary_extension(path: str | Path) -> bool:
     """Check whether a file path has a known binary/media extension."""
     return Path(path).suffix.lower() in BINARY_EXTENSIONS
+
+
+_TEXT_ALLOWED_CTRL = frozenset(b"\t\n\r\f\b")
+
+
+def is_binary_file(path: str | Path) -> bool:
+    """Content-aware binary check supporting TypeScript vs MPEG-TS disambiguation."""
+    if is_binary_extension(path):
+        return True
+    p = Path(path)
+    try:
+        with p.open("rb") as fh:
+            chunk = fh.read(8192)
+    except OSError:
+        return False
+    if not chunk:
+        return False
+    if b"\x00" in chunk:
+        return True
+    if (
+        p.suffix.lower() == ".ts"
+        and len(chunk) >= 377
+        and chunk[0] == 0x47
+        and chunk[188] == 0x47
+        and chunk[376] == 0x47
+    ):
+        return True
+    non_text = sum(1 for b in chunk if (b < 0x20 and b not in _TEXT_ALLOWED_CTRL) or b == 0x7F)
+    return (non_text / len(chunk)) > 0.30
 
 
 def format_truncation_notice(

@@ -7,12 +7,19 @@ conflict), and cleans up temporary worktrees/branches.
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 WORKTREES_DIR_NAME = ".worktrees"
+PORT_MAP_FILENAME = ".port-map.json"
+PORT_OFFSET_STEP = 10
+ENV_FILES_TO_COPY: tuple[str, ...] = (".env.local", ".env")
 BRANCH_PREFIX = "wt/"
 _SAFE_TASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -67,10 +74,86 @@ def _status_lines(path: Path) -> list[str]:
     return [line for line in proc.stdout.splitlines() if line.strip()]
 
 
+def _port_map_path(repo_root: Path) -> Path:
+    return repo_root / WORKTREES_DIR_NAME / PORT_MAP_FILENAME
+
+
+def _load_port_map(repo_root: Path) -> dict[str, int]:
+    path = _port_map_path(repo_root)
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    result: dict[str, int] = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+            result[k] = v
+    return result
+
+
+def _save_port_map_atomic(repo_root: Path, port_map: dict[str, int]) -> None:
+    path = _port_map_path(repo_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(port_map, indent=2, sort_keys=True) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".port-map-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _allocate_port_offset(port_map: dict[str, int], task_id: str) -> int:
+    existing = port_map.get(task_id)
+    if isinstance(existing, int) and existing > 0:
+        return existing
+    used = set(port_map.values())
+    offset = PORT_OFFSET_STEP
+    while offset in used:
+        offset += PORT_OFFSET_STEP
+    return offset
+
+
+def _release_port_offset(repo_root: Path, task_id: str) -> int | None:
+    path = _port_map_path(repo_root)
+    if not path.is_file():
+        return None
+    port_map = _load_port_map(repo_root)
+    if task_id not in port_map:
+        return None
+    released = port_map.pop(task_id)
+    _save_port_map_atomic(repo_root, port_map)
+    return released
+
+
+def _copy_env_files(repo_root: Path, wt_path: Path) -> list[str]:
+    copied: list[str] = []
+    for fname in ENV_FILES_TO_COPY:
+        src = repo_root / fname
+        if src.is_file():
+            dst = wt_path / fname
+            shutil.copy2(src, dst)
+            copied.append(fname)
+    return copied
+
+
 def create_worktree(
     task_id: str,
     root: str | Path = ".",
     base_branch: str | None = None,
+    copy_env: bool = False,
 ) -> dict[str, Any]:
     """Create `.worktrees/<task-id>` on a new branch `wt/<task-id>`."""
     tid = _sanitize_task_id(task_id)
@@ -86,18 +169,43 @@ def create_worktree(
 
     wt_root.mkdir(parents=True, exist_ok=True)
     base = (base_branch or "").strip() or _current_branch(repo_root)
+    head_proc = _run_git(repo_root, ["rev-parse", base])
+    base_head_sha = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    main_changes = _status_lines(repo_root)
+    dirty_main_tree = len(main_changes) > 0
+    warning = (
+        f"Main working tree has {len(main_changes)} uncommitted change(s); "
+        "worktree is created from committed HEAD and will not include them."
+        if dirty_main_tree
+        else None
+    )
+
     proc = _run_git(repo_root, ["worktree", "add", "-b", branch, str(wt_path), base])
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout).strip() or "git worktree add failed"
         raise RuntimeError(err)
 
-    return {
+    port_map = _load_port_map(repo_root)
+    hub_port_offset = _allocate_port_offset(port_map, tid)
+    port_map[tid] = hub_port_offset
+    _save_port_map_atomic(repo_root, port_map)
+
+    copied_env_files = _copy_env_files(repo_root, wt_path) if copy_env else []
+
+    result: dict[str, Any] = {
         "ok": True,
         "task_id": tid,
         "branch": branch,
         "path": str(wt_path),
         "base": base,
+        "base_head_sha": base_head_sha,
+        "dirty_main_tree": dirty_main_tree,
+        "hub_port_offset": hub_port_offset,
+        "copied_env_files": copied_env_files,
     }
+    if warning:
+        result["warning"] = warning
+    return result
 
 
 def list_worktrees(root: str | Path = ".") -> dict[str, Any]:
@@ -184,12 +292,17 @@ def clean_worktree(
         else:
             errors.append((proc.stderr or proc.stdout).strip() or f"git branch {del_flag} failed")
 
+    released_port_offset: int | None = None
+    if removed_worktree or deleted_branch or not wt_path.exists():
+        released_port_offset = _release_port_offset(repo_root, tid)
+
     return {
         "ok": len(errors) == 0,
         "task_id": tid,
         "branch": branch,
         "removed_worktree": removed_worktree,
         "deleted_branch": deleted_branch,
+        "released_port_offset": released_port_offset,
         "errors": errors,
     }
 

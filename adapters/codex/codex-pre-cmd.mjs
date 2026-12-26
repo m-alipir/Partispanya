@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { evaluateToolCall } from "./guard-rules.mjs";
+import { evaluateToolCall, findProjectManifest } from "./guard-rules.mjs";
 
 const MAX_LOG_CMD_LEN = 240;
 
@@ -74,6 +74,8 @@ async function readStdin() {
 }
 
 async function main() {
+  if (process.env.PARTISPANYA_DISABLED === "1") return;
+
   const raw = await readStdin();
   if (!raw.trim()) return;
 
@@ -89,6 +91,8 @@ async function main() {
   if (!command && toolName === "unknown") return;
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
+  if (!findProjectManifest(cwd)) return;
+
   const model = extractModel(payload);
   const sessionTokens =
     payload.session_tokens !== undefined ? payload.session_tokens : process.env.AGENT_HUB_SESSION_TOKENS;

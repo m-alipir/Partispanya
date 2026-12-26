@@ -12,8 +12,11 @@ import threading
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
@@ -34,13 +37,63 @@ from agent_hub.config import (
 )
 from agent_hub.session_xray import scan_sessions
 from agent_hub.state_manager import (
+    _atomic_write_text,
+    _safe_read_json,
     load_state,
     prepare_handoff,
     render_state_md,
     seal_checkpoint,
     update_state_fields,
 )
-from agent_hub.telemetry import _iter_jsonl, summarize_telemetry
+from agent_hub.telemetry import _iter_jsonl, compute_net_roi, summarize_telemetry
+
+_LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE"})
+
+
+def _extract_hostname(host_header: str) -> str:
+    raw = (host_header or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(f"//{raw}")
+        return (parsed.hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+class _LocalMutationGuardMiddleware(BaseHTTPMiddleware):
+    """Enforce localhost Host/Origin and JSON Content-Type on mutating requests."""
+
+    async def dispatch(self, request: Request, call_next: Any) -> Any:
+        if request.method.upper() in _MUTATING_METHODS:
+            host = _extract_hostname(request.headers.get("host", ""))
+            if host not in _LOCALHOST_HOSTS:
+                return JSONResponse(
+                    {"ok": False, "error": "Forbidden: non-localhost Host header."},
+                    status_code=403,
+                )
+            origin = request.headers.get("origin")
+            if origin is not None and origin.strip():
+                try:
+                    parsed_origin = urlparse(origin.strip())
+                    origin_host = (parsed_origin.hostname or "").lower()
+                    origin_scheme = (parsed_origin.scheme or "").lower()
+                except ValueError:
+                    origin_host = ""
+                    origin_scheme = ""
+                if origin_scheme not in ("http", "https") or origin_host not in _LOCALHOST_HOSTS:
+                    return JSONResponse(
+                        {"ok": False, "error": "Forbidden: non-localhost Origin header."},
+                        status_code=403,
+                    )
+            content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if content_type != "application/json":
+                return JSONResponse(
+                    {"ok": False, "error": "Unsupported Media Type: expected application/json."},
+                    status_code=415,
+                )
+        return await call_next(request)
 
 UI_ASSETS_DIR = Path(__file__).resolve().parent / "ui_assets"
 INDEX_HTML_PATH = UI_ASSETS_DIR / "index.html"
@@ -82,9 +135,8 @@ def _safe_list_registered_projects() -> list[dict[str, Any]]:
     registry_path = get_registry_path()
     if not registry_path.is_file():
         return []
-    try:
-        raw = json.loads(registry_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    raw = _safe_read_json(registry_path, None)
+    if raw is None:
         return []
 
     items: list[dict[str, Any]] = []
@@ -113,14 +165,11 @@ def _enrich_project_entry(entry: dict[str, Any]) -> dict[str, Any]:
     out.setdefault("name", root.name or root_str)
     manifest_path = root / PROJECT_HUB_DIR / MANIFEST_FILENAME
     if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(manifest, dict):
-                out.setdefault("tier", manifest.get("tier", "small"))
-                out.setdefault("source_file_count", manifest.get("source_file_count", 0))
-                out.setdefault("last_activity_ts", manifest.get("last_activity_ts"))
-        except (OSError, ValueError):
-            pass
+        manifest = _safe_read_json(manifest_path, None)
+        if isinstance(manifest, dict):
+            out.setdefault("tier", manifest.get("tier", "small"))
+            out.setdefault("source_file_count", manifest.get("source_file_count", 0))
+            out.setdefault("last_activity_ts", manifest.get("last_activity_ts"))
 
     if "tier" not in out:
         try:
@@ -171,14 +220,11 @@ def _safe_register_project(root: str | Path) -> dict[str, Any] | None:
         registry_path.parent.mkdir(parents=True, exist_ok=True)
         entries: list[dict[str, Any]] = []
         if registry_path.is_file():
-            try:
-                raw = json.loads(registry_path.read_text(encoding="utf-8"))
-                if isinstance(raw, list):
-                    entries = [x for x in raw if isinstance(x, dict)]
-                elif isinstance(raw, dict) and isinstance(raw.get("projects"), list):
-                    entries = [x for x in raw["projects"] if isinstance(x, dict)]
-            except (OSError, ValueError):
-                entries = []
+            raw = _safe_read_json(registry_path, None)
+            if isinstance(raw, list):
+                entries = [x for x in raw if isinstance(x, dict)]
+            elif isinstance(raw, dict) and isinstance(raw.get("projects"), list):
+                entries = [x for x in raw["projects"] if isinstance(x, dict)]
         new_entry = {
             "root": str(root_path),
             "name": root_path.name or str(root_path),
@@ -187,10 +233,9 @@ def _safe_register_project(root: str | Path) -> dict[str, Any] | None:
         }
         updated = [e for e in entries if str(e.get("root", "")).lower() != str(root_path).lower()]
         updated.append(new_entry)
-        registry_path.write_text(
+        _atomic_write_text(
+            registry_path,
             json.dumps(updated, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-            newline="\n",
         )
         return new_entry
 
@@ -229,14 +274,11 @@ def _safe_load_router_config() -> dict[str, Any]:
 
     cfg_path = _router_config_path()
     if cfg_path.is_file():
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                merged = dict(_DEFAULT_ROUTER_CONFIG)
-                merged.update(raw)
-                return merged
-        except (OSError, ValueError):
-            pass
+        raw = _safe_read_json(cfg_path, None)
+        if isinstance(raw, dict):
+            merged = dict(_DEFAULT_ROUTER_CONFIG)
+            merged.update(raw)
+            return merged
     return dict(_DEFAULT_ROUTER_CONFIG)
 
 
@@ -252,13 +294,11 @@ def _safe_save_router_config(payload: dict[str, Any]) -> dict[str, Any]:
         pass
 
     cfg_path = _router_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
     merged = _safe_load_router_config()
     merged.update(payload)
-    cfg_path.write_text(
+    _atomic_write_text(
+        cfg_path,
         json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
     )
     return {"ok": True, "config": merged, "fallback": True}
 
@@ -351,10 +391,7 @@ def _call_sync_fn(candidates: tuple[str, ...], *args: Any, **kwargs: Any) -> tup
     for name in candidates:
         fn = getattr(sync_manager, name, None)
         if callable(fn):
-            try:
-                return True, fn(*args, **kwargs)
-            except TypeError:
-                return True, fn()
+            return True, fn(*args, **kwargs)
     return False, None
 
 
@@ -496,9 +533,35 @@ async def handle_refresh_graphify(request: Request) -> JSONResponse:
     return JSONResponse(result, status_code=status)
 
 
+def _is_allowed_project_root(root_path: Path) -> bool:
+    """Return True if `root_path` is registered or initialized with `.agent-hub/`."""
+    try:
+        resolved = root_path.expanduser().resolve()
+    except OSError:
+        return False
+    if (resolved / PROJECT_HUB_DIR).is_dir():
+        return True
+    target_norm = str(resolved).lower()
+    for entry in _safe_list_registered_projects():
+        entry_root = entry.get("root")
+        if not entry_root:
+            continue
+        try:
+            if str(Path(str(entry_root)).expanduser().resolve()).lower() == target_norm:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 async def handle_get_project_roles(request: Request) -> JSONResponse:
     raw_root = (request.query_params.get("root") or "").strip()
     root_path = Path(raw_root).expanduser().resolve() if raw_root else Path.cwd().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
     try:
         roles = get_project_roles(root_path)
         return JSONResponse({"ok": True, "root": str(root_path), "roles": roles})
@@ -515,8 +578,14 @@ async def handle_post_project_roles(request: Request) -> JSONResponse:
             {"ok": False, "error": "'root' ve dict formatında 'roles' alanı gerekli."},
             status_code=400,
         )
+    root_path = Path(root).expanduser().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
     try:
-        updated = set_project_roles(root, roles)
+        updated = set_project_roles(root_path, roles)
         return JSONResponse(
             {
                 "ok": True,
@@ -528,9 +597,190 @@ async def handle_post_project_roles(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
+def _load_evidence_bundles(hub_dir: Path, limit: int = 10) -> list[dict[str, Any]]:
+    evidence_dir = hub_dir / "evidence"
+    if not evidence_dir.is_dir():
+        return []
+    files = sorted(
+        (p for p in evidence_dir.glob("*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:limit]
+    bundles: list[dict[str, Any]] = []
+    for path in files:
+        data = _safe_read_json(path)
+        if not isinstance(data, dict):
+            continue
+        item = dict(data)
+        item.setdefault("file", path.name)
+        bundles.append(item)
+    return bundles
+
+
+def _summarize_risk_map(hub_dir: Path) -> dict[str, Any]:
+    risk_path = hub_dir / "risk-map.json"
+    if not risk_path.is_file():
+        return {"high": [], "critical": [], "total_flagged": 0}
+    data = _safe_read_json(risk_path)
+    high_items: list[dict[str, Any]] = []
+    critical_items: list[dict[str, Any]] = []
+
+    def _record(target: str, meta: Any) -> None:
+        if isinstance(meta, str):
+            level = meta.strip().lower()
+            source = ""
+        elif isinstance(meta, dict):
+            level = str(meta.get("risk") or meta.get("level") or meta.get("severity") or "").strip().lower()
+            source = str(meta.get("source") or "")
+        else:
+            return
+        if level not in {"high", "critical"}:
+            return
+        entry: dict[str, Any] = {"path": target, "level": level}
+        if source:
+            entry["source"] = source
+        if level == "critical":
+            critical_items.append(entry)
+        else:
+            high_items.append(entry)
+
+    if isinstance(data, dict):
+        container = data.get("paths") or data.get("entries") or data.get("rules")
+        if isinstance(container, dict):
+            for k, v in container.items():
+                _record(str(k), v)
+        elif isinstance(container, list):
+            for row in container:
+                if isinstance(row, dict) and row.get("path"):
+                    _record(str(row["path"]), row)
+        else:
+            for k, v in data.items():
+                if isinstance(v, (str, dict)):
+                    _record(str(k), v)
+    elif isinstance(data, list):
+        for row in data:
+            if isinstance(row, dict) and row.get("path"):
+                _record(str(row["path"]), row)
+
+    return {
+        "high": high_items,
+        "critical": critical_items,
+        "total_flagged": len(high_items) + len(critical_items),
+    }
+
+
+def _summarize_path_collisions(hub_dir: Path) -> list[dict[str, Any]]:
+    claims_path = hub_dir / "team-claims.json"
+    if not claims_path.is_file():
+        return []
+    data = _safe_read_json(claims_path)
+    if isinstance(data, dict) and isinstance(data.get("collisions"), list):
+        return [c for c in data["collisions"] if isinstance(c, dict)]
+
+    path_owners: dict[str, set[str]] = {}
+
+    def _add(owner: str, paths: Any) -> None:
+        if not owner:
+            return
+        if isinstance(paths, str):
+            items = [paths]
+        elif isinstance(paths, list):
+            items = [str(p) for p in paths if p]
+        else:
+            return
+        for p in items:
+            norm = p.replace("\\", "/").strip()
+            if norm:
+                path_owners.setdefault(norm, set()).add(owner)
+
+    if isinstance(data, dict):
+        claims = data.get("claims")
+        if isinstance(claims, dict):
+            for owner, info in claims.items():
+                if isinstance(info, dict):
+                    _add(str(owner), info.get("paths") or info.get("files"))
+                else:
+                    _add(str(owner), info)
+        elif isinstance(claims, list):
+            for row in claims:
+                if isinstance(row, dict):
+                    owner = str(row.get("owner") or row.get("agent") or row.get("task_id") or "")
+                    _add(owner, row.get("paths") or row.get("files") or row.get("path"))
+    elif isinstance(data, list):
+        for row in data:
+            if isinstance(row, dict):
+                owner = str(row.get("owner") or row.get("agent") or row.get("task_id") or "")
+                _add(owner, row.get("paths") or row.get("files") or row.get("path"))
+
+    return [
+        {"path": p, "owners": sorted(owners)}
+        for p, owners in sorted(path_owners.items())
+        if len(owners) > 1
+    ]
+
+
+async def handle_get_project_inbox(request: Request) -> JSONResponse:
+    raw_root = (request.query_params.get("root") or "").strip()
+    root_path = Path(raw_root).expanduser().resolve() if raw_root else Path.cwd().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
+    try:
+        hub_dir = root_path / PROJECT_HUB_DIR
+        state = load_state(root_path)
+        active_task = state.get("active_task") if isinstance(state.get("active_task"), dict) else {}
+        evidence_bundles = _load_evidence_bundles(hub_dir)
+        risk_summary = _summarize_risk_map(hub_dir)
+        path_collisions = _summarize_path_collisions(hub_dir)
+        net_roi = compute_net_roi(project_root=root_path)
+
+        active_status = str(active_task.get("status") or "").strip().lower()
+        needs_human_review = bool(
+            state.get("needs_human_review")
+            or active_task.get("needs_human_review")
+            or active_status in {"blocked", "needs_human_review"}
+            or risk_summary["total_flagged"] > 0
+            or bool(path_collisions)
+            or any(
+                bool(b.get("needs_human_review"))
+                or str(b.get("status") or "").strip().lower()
+                in {"needs_review", "needs_human_review", "failed", "blocked"}
+                for b in evidence_bundles
+            )
+        )
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "needs_human_review": needs_human_review,
+                "active_task": {
+                    "id": active_task.get("id", ""),
+                    "title": active_task.get("title", ""),
+                    "status": active_task.get("status", ""),
+                    "retry": active_task.get("retry", 0),
+                }
+                if active_task
+                else {},
+                "evidence_bundles": evidence_bundles,
+                "net_roi": net_roi,
+                "risk_summary": risk_summary,
+                "path_collisions": path_collisions,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
 async def handle_get_project_state(request: Request) -> JSONResponse:
     raw_root = (request.query_params.get("root") or "").strip()
     root_path = Path(raw_root).expanduser().resolve() if raw_root else Path.cwd().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
     try:
         state = load_state(root_path)
         state_md = render_state_md(state)
@@ -552,6 +802,11 @@ async def handle_post_project_state(request: Request) -> JSONResponse:
     if not root:
         return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
     root_path = Path(root).expanduser().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
     try:
         kwargs: dict[str, Any] = {}
         if "locked_decisions" in body and isinstance(body["locked_decisions"], list):
@@ -760,6 +1015,7 @@ def create_app() -> Starlette:
         Route("/api/projects/roles", handle_post_project_roles, methods=["POST"]),
         Route("/api/projects/state", handle_get_project_state, methods=["GET"]),
         Route("/api/projects/state", handle_post_project_state, methods=["POST"]),
+        Route("/api/projects/inbox", handle_get_project_inbox, methods=["GET"]),
         Route("/api/sessions/xray", handle_sessions_xray, methods=["GET"]),
         Route("/api/sessions/handoff", handle_sessions_handoff, methods=["POST"]),
         Route("/api/router/config", handle_get_router_config, methods=["GET"]),
@@ -773,7 +1029,11 @@ def create_app() -> Starlette:
         Route("/api/sync/apply", handle_sync_apply, methods=["POST"]),
         Route("/api/sync/rollback", handle_sync_rollback, methods=["POST"]),
     ]
-    return Starlette(debug=False, routes=routes)
+    return Starlette(
+        debug=False,
+        routes=routes,
+        middleware=[Middleware(_LocalMutationGuardMiddleware)],
+    )
 
 
 def start_ui_server(

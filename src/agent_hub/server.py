@@ -16,7 +16,7 @@ from agent_hub.config import load_project_config
 from agent_hub.decision_router import classify_task
 from agent_hub.exec_filter import run_exec, run_search
 from agent_hub.project_graph import hub_project_action, touch_activity
-from agent_hub.raw_store import read_raw
+from agent_hub.raw_store import read_raw, search_raw_bm25
 from agent_hub.telemetry import log_telemetry
 
 mcp = _MCPServer(
@@ -46,6 +46,8 @@ def hub_read(
     end_line: int | None = None,
     session_id: str = "default",
     force_full: bool = False,
+    agent_id: str = "default",
+    context_generation: int = 0,
 ) -> str:
     """Read a file with Windows path normalization, SHA-256 session cache, unified diff on change, and tier ceiling."""
     result = hub_read_file(
@@ -54,6 +56,8 @@ def hub_read(
         end_line=end_line,
         session_id=session_id,
         force_full=force_full,
+        agent_id=agent_id,
+        context_generation=context_generation,
     )
     log_telemetry(
         tool="hub_read",
@@ -72,20 +76,27 @@ def hub_exec(
     command: str,
     cwd: str | None = None,
     bypass_filter: bool = False,
+    timeout_sec: int = 120,
 ) -> str:
     """Execute a shell command through rtk (if available) or deterministic output compression with raw_store safety valve."""
+    cfg = load_project_config(cwd)
     result = run_exec(
         command=command,
         cwd=cwd,
         bypass_filter=bypass_filter,
+        project_root=cfg.root,
+        timeout_sec=timeout_sec,
     )
     log_telemetry(
         tool="hub_exec",
         raw_chars=int(result.get("raw_chars", 0)),
         returned_chars=int(result.get("returned_chars", 0)),
-        project_tier=str(result.get("tier", "small")),
+        project_tier=str(result.get("tier", cfg.tier)),
         model_hint=_model_hint(),
         cache_hit=False,
+        project_root=cfg.root,
+        exit_code=result.get("exit_code"),
+        cmd=command,
     )
     _safe_touch_activity()
     return str(result["text"])
@@ -127,6 +138,7 @@ def hub_project(
         retry_count = 0
         platform = "codex"
         is_critical_review = False
+        target_files: list[str] = []
         if task_update and task_update.strip():
             raw_meta = task_update.strip()
             if raw_meta.isdigit():
@@ -138,11 +150,16 @@ def hub_project(
                         retry_count = int(meta.get("retry_count", 0) or 0)
                         platform = str(meta.get("platform", "codex") or "codex")
                         is_critical_review = bool(meta.get("is_critical_review", False))
+                        raw_targets = meta.get("target_files")
+                        if isinstance(raw_targets, list):
+                            target_files = [str(p) for p in raw_targets if p]
                 except (ValueError, TypeError):
                     pass
+        file_count = len(target_files) if target_files else 1
         decision = classify_task(
             prompt=query or "",
-            file_count=cfg.source_file_count,
+            target_paths=target_files or None,
+            file_count=file_count,
             retry_count=retry_count,
             platform=platform,
             project_roles=cfg.resolved_roles(),
@@ -183,10 +200,21 @@ def hub_raw(
     ref_id: str,
     start_line: int = 1,
     end_line: int = 120,
+    query: str | None = None,
+    context_lines: int = 3,
 ) -> str:
-    """Retrieve exact line ranges from a truncated output stored in raw_store by ref_id."""
+    """Retrieve exact line ranges or query-filtered matches from a truncated output stored in raw_store by ref_id (or ref_id='*'/'' with query for BM25 search)."""
     cfg = load_project_config()
-    result = read_raw(ref_id=ref_id, start_line=start_line, end_line=end_line)
+    if ref_id in ("", "*") and query and query.strip():
+        result = search_raw_bm25(query=query)
+    else:
+        result = read_raw(
+            ref_id=ref_id,
+            start_line=start_line,
+            end_line=end_line,
+            query=query,
+            context_lines=context_lines,
+        )
     log_telemetry(
         tool="hub_raw",
         raw_chars=int(result.get("raw_chars", 0)),
@@ -194,6 +222,8 @@ def hub_raw(
         project_tier=cfg.tier,
         model_hint=_model_hint(),
         cache_hit=bool(result.get("found", False)),
+        project_root=cfg.root,
+        is_refetch=True,
     )
     _safe_touch_activity()
     return str(result["text"])

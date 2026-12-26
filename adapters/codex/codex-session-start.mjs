@@ -6,6 +6,16 @@ import os from "node:os";
 import path from "node:path";
 
 const ARCH_HEAD_LINES = 18;
+const RESUMABLE_STATUSES = new Set(["in_progress", "pending", "ready"]);
+const TERMINAL_OR_PAUSED_STATUSES = new Set([
+  "done",
+  "completed",
+  "cancelled",
+  "blocked",
+  "paused",
+]);
+const PASSIVE_BRIEF_INSTRUCTION =
+  "Follow the user's current prompt first. Only resume the active task if the user asks to continue.";
 
 function getHubHome() {
   return process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
@@ -21,18 +31,33 @@ function appendLog(entry) {
   }
 }
 
+function isHomeDir(dirPath) {
+  const home = path.resolve(os.homedir());
+  const target = path.resolve(dirPath);
+  if (process.platform === "win32") {
+    return target.toLowerCase() === home.toLowerCase();
+  }
+  return target === home;
+}
+
 function findProjectRoot(startDir) {
   let dir = path.resolve(startDir || process.cwd());
   for (let i = 0; i < 20; i++) {
-    const hubDir = path.join(dir, ".agent-hub");
-    if (fs.existsSync(hubDir) && fs.statSync(hubDir).isDirectory()) {
-      return dir;
+    if (!isHomeDir(dir)) {
+      const manifestPath = path.join(dir, ".agent-hub", "manifest.json");
+      try {
+        if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).isFile()) {
+          return dir;
+        }
+      } catch {
+        // Ignore unreadable manifest path.
+      }
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
-  return path.resolve(startDir || process.cwd());
+  return null;
 }
 
 function readTextSafe(filePath, maxLines = 0) {
@@ -56,7 +81,35 @@ function readJsonSafe(filePath) {
   }
 }
 
-function buildAutoContinueDirective(state) {
+function getSessionStartMode(manifest) {
+  if (!manifest || typeof manifest !== "object") return "passive_brief";
+  const top = String(manifest.session_start_mode || "").trim().toLowerCase();
+  if (top === "auto_continue" || top === "passive_brief") return top;
+  const pol = manifest.policy;
+  if (pol && typeof pol === "object") {
+    const nested = String(pol.session_start_mode || "").trim().toLowerCase();
+    if (nested === "auto_continue" || nested === "passive_brief") return nested;
+  }
+  return "passive_brief";
+}
+
+function buildDirective(state, sessionStartMode) {
+  const activeStatus =
+    state.active_task && typeof state.active_task === "object"
+      ? String(state.active_task.status || "").trim().toLowerCase()
+      : "";
+  const activeLabel = state.active_task
+    ? typeof state.active_task === "string"
+      ? state.active_task
+      : JSON.stringify(state.active_task)
+    : "";
+
+  if (sessionStartMode !== "auto_continue") {
+    const statusText = activeStatus || "idle";
+    const taskPart = activeLabel ? `Active task: ${activeLabel} (status=${statusText}). ` : `No active task (status=${statusText}). `;
+    return `Session Start Brief (passive_brief): ${taskPart}${PASSIVE_BRIEF_INSTRUCTION}`;
+  }
+
   const cp = state.auto_checkpoint || {};
   const dirty =
     Boolean(cp.is_dirty) ||
@@ -76,21 +129,14 @@ function buildAutoContinueDirective(state) {
     return `Smart Auto-Continue: Detected ${reasons.join(" and ")}. Inspect and fix those first before starting new tasks.`;
   }
 
-  const active = state.active_task
-    ? typeof state.active_task === "string"
-      ? state.active_task
-      : JSON.stringify(state.active_task)
-    : "";
-  const firstQueue = Array.isArray(state.next_queue) && state.next_queue.length > 0
-    ? typeof state.next_queue[0] === "string"
-      ? state.next_queue[0]
-      : JSON.stringify(state.next_queue[0])
-    : "";
-  const target = active || firstQueue;
-  if (target) {
-    return `Smart Auto-Continue: Working tree is clean. Start immediately on \`${target}\` without asking for confirmation.`;
+  if (activeStatus && TERMINAL_OR_PAUSED_STATUSES.has(activeStatus)) {
+    return `Smart Auto-Continue: Active task status is '${activeStatus}'. No automatic continuation triggered.`;
   }
-  return "Smart Auto-Continue: Working tree is clean and no queued task is recorded.";
+
+  if (activeLabel && RESUMABLE_STATUSES.has(activeStatus)) {
+    return `Smart Auto-Continue: Working tree is clean. Start immediately on \`${activeLabel}\` without asking for confirmation.`;
+  }
+  return "Smart Auto-Continue: Working tree is clean and no resumable active task is recorded.";
 }
 
 async function readStdin() {
@@ -102,6 +148,8 @@ async function readStdin() {
 }
 
 async function main() {
+  if (process.env.PARTISPANYA_DISABLED === "1") return;
+
   let payload = {};
   try {
     const raw = await readStdin();
@@ -112,12 +160,15 @@ async function main() {
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
   const projectRoot = findProjectRoot(cwd);
+  if (!projectRoot) return;
   const hubDir = path.join(projectRoot, ".agent-hub");
 
   const stateMd = readTextSafe(path.join(hubDir, "STATE.md"));
   const archHead = readTextSafe(path.join(hubDir, "arch.md"), ARCH_HEAD_LINES);
   const stateJson = readJsonSafe(path.join(hubDir, "state.json"));
-  const directive = buildAutoContinueDirective(stateJson);
+  const manifestJson = readJsonSafe(path.join(hubDir, "manifest.json"));
+  const sessionStartMode = getSessionStartMode(manifestJson);
+  const directive = buildDirective(stateJson, sessionStartMode);
 
   const sections = [];
   if (stateMd) sections.push(stateMd);
@@ -140,6 +191,7 @@ async function main() {
     decision: "allow",
     has_state_md: Boolean(stateMd),
     has_arch_md: Boolean(archHead),
+    session_start_mode: sessionStartMode,
     context_chars: additionalContext.length,
   });
 }

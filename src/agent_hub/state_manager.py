@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -18,10 +22,97 @@ from agent_hub.config import (
     get_telemetry_log_path,
     load_project_config,
 )
+from agent_hub.presets import (
+    PASSIVE_BRIEF_INSTRUCTION,
+    RESUMABLE_TASK_STATUSES,
+    get_session_start_mode,
+)
 
 MAX_LOCKED_DECISIONS = 10
 MAX_STATE_MD_LINES = 44
 VALID_TEST_STATUSES = ("PASS", "FAIL", "UNKNOWN")
+_NON_RESUMABLE_STATUSES = frozenset({"done", "completed", "cancelled", "blocked", "paused"})
+
+
+def _atomic_write_text(
+    path: str | Path,
+    text: str,
+    *,
+    encoding: str = "utf-8",
+    newline: str = "\n",
+    retries: int = 5,
+    retry_delay: float = 0.05,
+) -> Path:
+    """Write text atomically via a same-directory temp file + os.replace with Windows retry."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+        dir=str(target.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline=newline) as fh:
+            fh.write(text)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        last_err: OSError | None = None
+        for attempt in range(max(1, retries)):
+            try:
+                os.replace(tmp_path, target)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if attempt + 1 < retries:
+                    time.sleep(retry_delay * (attempt + 1))
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in (5, 32, 33) and attempt + 1 < retries:
+                    last_err = exc
+                    time.sleep(retry_delay * (attempt + 1))
+                else:
+                    raise
+        if last_err is not None:
+            raise last_err
+    except BaseException:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def _safe_read_json(path: str | Path, default: Any = None) -> Any:
+    """Read JSON from `path`; back up corrupt JSON to `<path>.corrupt.<ts>` and return `default`."""
+    target = Path(path)
+    if not target.is_file():
+        return default
+    try:
+        raw = target.read_text(encoding="utf-8")
+    except OSError:
+        return default
+    if not raw.strip():
+        return default
+    try:
+        return json.loads(raw)
+    except ValueError:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup = target.with_name(f"{target.name}.corrupt.{ts}")
+        counter = 1
+        while backup.exists():
+            backup = target.with_name(f"{target.name}.corrupt.{ts}_{counter}")
+            counter += 1
+        try:
+            shutil.copy2(target, backup)
+        except OSError:
+            pass
+        return default
 
 
 def _resolve_root(root: str | Path | None = None) -> Path:
@@ -154,11 +245,10 @@ def load_state(root: str | Path | None = None) -> dict[str, Any]:
     state_path = get_state_json_path(root)
     if not state_path.is_file():
         return default_state()
-    try:
-        raw = json.loads(state_path.read_text(encoding="utf-8"))
-        return _normalize_state(raw)
-    except (OSError, ValueError, TypeError):
+    raw = _safe_read_json(state_path, None)
+    if raw is None:
         return default_state()
+    return _normalize_state(raw)
 
 
 def _compact_line(text: str, max_len: int = 160) -> str:
@@ -248,12 +338,11 @@ def save_state(root: str | Path | None, state: dict[str, Any]) -> dict[str, Any]
     json_path = hub_dir / STATE_JSON_FILENAME
     md_path = hub_dir / STATE_MD_FILENAME
 
-    json_path.write_text(
+    _atomic_write_text(
+        json_path,
         json.dumps(norm, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
     )
-    md_path.write_text(render_state_md(norm), encoding="utf-8", newline="\n")
+    _atomic_write_text(md_path, render_state_md(norm))
     return norm
 
 
@@ -467,7 +556,7 @@ def _read_arch_snippet(root_path: Path, max_lines: int = 18) -> str:
 
 
 def build_session_start_briefing(root: str | Path | None = None) -> str:
-    """Build session-start briefing: STATE.md + arch.md (first 18 lines) + Smart Auto-Continue."""
+    """Build session-start briefing respecting manifest `session_start_mode` (default 'passive_brief')."""
     root_path = _resolve_root(root)
     state_md_path = get_state_md_path(root_path)
 
@@ -485,19 +574,39 @@ def build_session_start_briefing(root: str | Path | None = None) -> str:
     status = str(task.get("status", "idle"))
     title = str(task.get("title", "")).strip()
     task_id = str(task.get("id", "")).strip()
+    status_norm = status.lower().strip()
+    session_start_mode = get_session_start_mode(root_path)
 
-    directive_parts = [
-        "## Smart Auto-Continue Directive",
-        "- Trust `.agent-hub/STATE.md` as the current ledger; do not re-read unchanged files.",
-    ]
-    if title or task_id:
-        directive_parts.append(
-            f"- Resume active task `{task_id or '-'}` ({title or 'untitled'}, status={status}, retry={task.get('retry_count', 0)})."
-        )
-    elif state.get("next_queue"):
-        directive_parts.append(f"- No active task; pull the first item from `next_queue`: {_format_queue_item(state['next_queue'][0])}.")
+    if session_start_mode == "auto_continue":
+        directive_parts = [
+            "## Smart Auto-Continue Directive",
+            "- Trust `.agent-hub/STATE.md` as the current ledger; do not re-read unchanged files.",
+        ]
+        if (title or task_id) and status_norm in RESUMABLE_TASK_STATUSES:
+            directive_parts.append(
+                f"- Start immediately on active task `{task_id or '-'}` ({title or 'untitled'}, status={status}, retry={task.get('retry_count', 0)})."
+            )
+        elif (title or task_id) and status_norm in _NON_RESUMABLE_STATUSES:
+            directive_parts.append(
+                f"- Active task `{task_id or '-'}` is `{status}`; do not auto-resume. Await user instruction or next milestone."
+            )
+        elif state.get("next_queue"):
+            directive_parts.append(
+                f"- No resumable active task; next queued item: {_format_queue_item(state['next_queue'][0])}."
+            )
+        else:
+            directive_parts.append("- No active task queued; await user instruction or confirm next milestone.")
     else:
-        directive_parts.append("- No active task queued; await user instruction or confirm next milestone.")
+        active_summary = (
+            f"`{task_id or '-'}` ({title or 'untitled'}, status={status})"
+            if (title or task_id)
+            else f"none (status={status})"
+        )
+        directive_parts = [
+            "## Session Start Brief (passive_brief)",
+            f"- Active task: {active_summary}.",
+            f"- {PASSIVE_BRIEF_INSTRUCTION}",
+        ]
 
     sections = [state_md]
     if arch_snippet:

@@ -14,6 +14,7 @@ from agent_hub.config import (
     DEFAULT_ROLE_MATRIX,
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
+    TIER_PRESETS,
     RoleValue,
     format_role_value,
     get_hooks_log_path,
@@ -25,6 +26,7 @@ from agent_hub.config import (
     update_platform_roles,
 )
 from agent_hub.decision_router import classify_task
+from agent_hub.doctor import run_doctor
 from agent_hub.project_graph import init_project
 from agent_hub.state_manager import (
     load_state,
@@ -33,6 +35,8 @@ from agent_hub.state_manager import (
     seal_checkpoint,
 )
 from agent_hub.sync_manager import (
+    DEFAULT_PROFILE,
+    SUPPORTED_PROFILES,
     apply_sync,
     get_sync_status,
     preview_sync,
@@ -286,31 +290,14 @@ def _diff_files(src: Path, dst: Path) -> str:
 
 def _cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
-    cfg = load_project_config(root)
     adapters_dir = _repo_adapters_dir()
-    hub_home = get_hub_home()
-    hooks_log = get_hooks_log_path()
-    telemetry_log = get_telemetry_log_path()
-    manifest_path = root / PROJECT_HUB_DIR / MANIFEST_FILENAME
-
     codex_dir = Path.home() / ".codex" / "hooks"
     codex_files = ["codex-pre-cmd.mjs", "guard-rules.mjs"]
     ag_template = adapters_dir / "antigravity" / "token_guard.py"
 
-    checks = {
-        "python": sys.version.split()[0],
-        "rtk": shutil.which("rtk") or "missing (fallback active)",
-        "rg": shutil.which("rg") or "missing (stdlib fallback active)",
-        "graphify": shutil.which("graphify") or "missing (graph.json fallback active)",
-        "hub_home": str(hub_home),
-        "raw_dir_exists": get_raw_dir().is_dir(),
-        "hooks_log_exists": hooks_log.is_file(),
-        "telemetry_log_exists": telemetry_log.is_file(),
-        "project_manifest": str(manifest_path) if manifest_path.is_file() else "not initialized (run `hub init`)",
-        "project_tier": cfg.tier,
-        "adapters_dir": str(adapters_dir),
-        "antigravity_template_ready": ag_template.is_file(),
-    }
+    report = run_doctor(project_root=root)
+    report["adapters_dir"] = str(adapters_dir)
+    report["antigravity_template_ready"] = ag_template.is_file()
 
     if args.install:
         codex_dir.mkdir(parents=True, exist_ok=True)
@@ -322,13 +309,32 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         print(f"Antigravity template ready at: {ag_template} (apply manually per hooks.md)")
 
     if args.json:
-        print(json.dumps(checks, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
 
     print("agent-hub Doctor")
-    print("-" * 40)
-    for k, v in checks.items():
-        print(f"  {k:28s}: {v}")
+    print("-" * 56)
+    print(f"  {'python':20s}: {report['python']}")
+    print(f"  {'hub_home':20s}: {report['hub_home']}")
+    print(f"  {'project_tier':20s}: {report['project_tier']}")
+    print(f"  {'project_manifest':20s}: {report['project_manifest'] or 'not initialized (run `hub init`)'}")
+    gh = report["graphify_health"]
+    print(
+        f"  {'graphify_health':20s}: {gh['status']} "
+        f"(nodes={gh['node_count']}, edges={gh['edge_count']}, stale={gh['stale']})"
+    )
+
+    print("\nBinaries:")
+    for name, info in report["binaries"].items():
+        extra = f" [{info['variant']}]" if "variant" in info else ""
+        ver = f" {info['version']}" if info.get("version") else ""
+        hint = f" — {info['hint']}" if info.get("hint") else ""
+        print(f"  {name:12s}: {info['status']:11s}{extra}{ver}{hint}")
+
+    print("\nAgent Configs:")
+    for name, info in report["agents"].items():
+        hint = f" — {info['hint']}" if info.get("hint") else ""
+        print(f"  {name:12s}: {info['status']:11s} {info['path']}{hint}")
 
     print("\nCodex hook template status (read-only):")
     for fname in codex_files:
@@ -343,6 +349,42 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
     print(f"\nAntigravity hook template: {ag_template} ({'OK' if ag_template.is_file() else 'MISSING'})")
     print("Note: Global ~/.codex, ~/.gemini, and AGENTS.md are never modified unless explicitly requested.")
+    return 0
+
+
+def _cmd_presets(args: argparse.Namespace) -> int:
+    payload = {
+        "tiers": {
+            name: {
+                "read_max_lines": preset.read_max_lines,
+                "exec_max_chars": preset.exec_max_chars,
+                "search_max_chars": preset.search_max_chars,
+            }
+            for name, preset in TIER_PRESETS.items()
+        },
+        "roles": DEFAULT_ROLE_MATRIX,
+        "sync_profiles": {
+            "default": DEFAULT_PROFILE,
+            "supported": list(SUPPORTED_PROFILES),
+        },
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print("agent-hub Presets")
+    print("-" * 56)
+    print("Tier Limits:")
+    for name, preset in payload["tiers"].items():
+        print(
+            f"  {name:8s}: read={preset['read_max_lines']} lines, "
+            f"exec={preset['exec_max_chars']} chars, search={preset['search_max_chars']} chars"
+        )
+    print("\nDefault Role Matrix:")
+    for platform, roles in payload["roles"].items():
+        parts = ", ".join(f"{role}={format_role_value(val)}" for role, val in roles.items())
+        print(f"  {platform:12s}: {parts}")
+    print(f"\nSync Profiles: {', '.join(SUPPORTED_PROFILES)} (default: {DEFAULT_PROFILE})")
     return 0
 
 
@@ -617,6 +659,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON.")
     p_doc.set_defaults(func=_cmd_doctor)
 
+    p_presets = sub.add_parser("presets", help="Show tier limits, role matrix presets, and sync profiles.")
+    p_presets.add_argument("--json", action="store_true", help="Output presets as JSON.")
+    p_presets.set_defaults(func=_cmd_presets)
+
     p_train = sub.add_parser("train", help="Train local decision model from sessions, telemetry, gold_training, and seed corpus.")
     p_train.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
     p_train.add_argument("--telemetry", default=None, help="Optional telemetry.jsonl path.")
@@ -681,7 +727,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Restore latest or specified sync_id backup byte-for-byte.",
     )
-    p_sync.add_argument("--profile", choices=["standard", "optimized"], default="standard", help="Config profile.")
+    p_sync.add_argument("--profile", choices=list(SUPPORTED_PROFILES), default=DEFAULT_PROFILE, help="Config profile.")
     p_sync.add_argument("--agents", default=None, help="Comma-separated agent list (codex,antigravity,opencode).")
     p_sync.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_sync.set_defaults(func=_cmd_sync)

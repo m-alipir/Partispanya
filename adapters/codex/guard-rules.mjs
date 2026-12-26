@@ -2,6 +2,7 @@
 // Pure ESM module using only Node.js built-ins (zero external dependencies).
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export const READ_MAX_BYTES = 16 * 1024; // 16 KB
@@ -35,6 +36,8 @@ const DIRECT_EDIT_CMD_RE =
   /^(?:set-content|add-content|out-file|clear-content|new-item|remove-item|move-item|copy-item|tee|touch|apply_patch)(?=\s|$)|\bsed\s+-i\b|\bperl\s+-i\b|\bgit\s+(?:commit|push|reset|checkout|merge|rebase|cherry-pick|stash)\b/i;
 const REDIRECT_WRITE_RE = /(?:^|[^>&12])>{1,2}\s*(?!&|\/dev\/null\b|\$null\b)\S+/i;
 const OMO_LOOP_RE = /\bomo\b|\boh-my-opencode\b|--(?:loop|infinite|marathon)\b/i;
+const RECOVERY_CMD_RE =
+  /^(?:hub(?:\.exe)?\s+(?:handoff|state|doctor|pause)|git(?:\.exe)?\s+(?:status|diff))(?=\s|$)/i;
 
 const READ_CMD_RE = /^(?:get-content|gc|type|cat)(?=\s|$)/i;
 const MULTI_PATH_COMMA_RE = /^(?:get-content|gc)\s+(?:(?:-path|-literalpath)\s+)?[^\s-|]+,/i;
@@ -49,6 +52,132 @@ const LINE_LIMIT_PIPE_RE = /^(?:select(?:-object)?\b[^|]*\s-(?:first|last)\s+\d+
 const DOWNLOAD_CMD_RE = /^(?:curl(?:\.exe)?|invoke-webrequest|iwr)(?=\s|$)/i;
 const DOWNLOAD_OUTFILE_RE = /(?:^|\s)(?:-o\b|--output\b|-outfile\b|-O\b|--remote-name\b|-I\b|--head\b)/i;
 const MEDIA_EXT_RE = /\.(?:ts|mp4|m4s|m4a|mkv|mov|webm|ogg|opus|mp3|wav|flac|aac|png|jpe?g|webp|gif|avif|bmp|ico|pdf|zip|bin)(?:[?#][^\s"']*)?(?=$|[\s"'])/i;
+
+const MAX_UNWRAP_DEPTH = 4;
+const SHELL_WRAPPER_RE =
+  /^(?:"[^"]*[\\/])?(pwsh|powershell|cmd|bash|sh)(?:\.exe)?"?\s+(.+)$/i;
+const PROTECTED_SELF_MOD_RE =
+  /(?:^|[\s"'`=(;,\\/])(?:\.codex[\\/]+|\.claude[\\/]+|\.agent-hub[\\/]+(?:config|manifest)\b|adapters[\\/]+|AGENTS\.md(?=$|[\s"'`);,|&]))/i;
+const SELF_MOD_REDIRECT_RE =
+  /(?:^|[^>&12])>{1,2}\s*(?!&|\/dev\/null\b|\$null\b)(?:"([^"]+)"|'([^']+)'|([^\s;|&]+))/gi;
+const SELF_MOD_WRITER_CMD_RE =
+  /^(?:out-file|set-content|add-content|clear-content|tee|tee-object)(?=\s|$)/i;
+const INLINE_SCRIPT_CMD_RE =
+  /^(?:python(?:3)?|node)(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*(?:-c|-e|--eval)(?=\s|$)/i;
+const INLINE_WRITE_HINT_RE =
+  /(?:writeFile|appendFile|createWriteStream|unlink|rmSync|rmdir|rename|copyFile|write_text|write_bytes|os\.remove|os\.replace|os\.unlink|shutil\.|truncate|open\s*\([^)]*,\s*['"][^'"]*[wax+])/i;
+
+function unquoteShellPayload(raw) {
+  const s = String(raw || "").trim();
+  if (s.length >= 2) {
+    const first = s[0];
+    const last = s[s.length - 1];
+    if (first === '"' && last === '"') {
+      return s
+        .slice(1, -1)
+        .replace(/\\"/g, '"')
+        .replace(/""/g, '"')
+        .replace(/`"/g, '"');
+    }
+    if (first === "'" && last === "'") {
+      return s.slice(1, -1).replace(/''/g, "'");
+    }
+  }
+  return s;
+}
+
+/**
+ * Recursively unwraps nested shell wrappers (pwsh/powershell -Command, cmd /c, bash -c, sh -c)
+ * up to depth 4 so guard rules inspect the underlying command.
+ */
+export function unwrapShellCommand(cmd, depth = 0) {
+  if (typeof cmd !== "string") return "";
+  const trimmed = cmd.trim();
+  if (!trimmed || depth >= MAX_UNWRAP_DEPTH) return trimmed;
+
+  const match = SHELL_WRAPPER_RE.exec(trimmed);
+  if (!match) return trimmed;
+
+  const shell = match[1].toLowerCase();
+  const rest = match[2];
+  let inner = null;
+
+  if (shell === "pwsh" || shell === "powershell") {
+    const flagMatch = /(?:^|\s)(?:-command|-c)\s+([\s\S]+)$/i.exec(rest);
+    if (flagMatch) inner = flagMatch[1];
+  } else if (shell === "cmd") {
+    const flagMatch = /^(?:\/[a-z]\s+)*\/c\s+([\s\S]+)$/i.exec(rest);
+    if (flagMatch) inner = flagMatch[1];
+  } else if (shell === "bash" || shell === "sh") {
+    const flagMatch = /^(?:-[a-zA-Z]*l?[a-zA-Z]*\s+)*-[a-zA-Z]*c\s+([\s\S]+)$/i.exec(rest);
+    if (flagMatch) inner = flagMatch[1];
+  }
+
+  if (inner === null) return trimmed;
+  const unquoted = unquoteShellPayload(inner);
+  if (!unquoted || unquoted === trimmed) return trimmed;
+  return unwrapShellCommand(unquoted, depth + 1);
+}
+
+/**
+ * Blocks redirections, PowerShell/POSIX file writers, or inline script writers targeting
+ * protected guard/agent config paths (.codex/, .claude/, .agent-hub/config, .agent-hub/manifest,
+ * adapters/, AGENTS.md).
+ */
+export function evaluateSelfModificationLock(cmd) {
+  if (typeof cmd !== "string" || !cmd.trim()) return { blocked: false };
+
+  const candidates = [cmd.trim()];
+  const unwrapped = unwrapShellCommand(cmd);
+  if (unwrapped && unwrapped !== candidates[0]) {
+    candidates.push(unwrapped);
+  }
+
+  for (const candidate of candidates) {
+    const statements = splitStatements(candidate);
+    for (const stmt of statements) {
+      // 1. Redirections (> or >>) targeting protected paths
+      SELF_MOD_REDIRECT_RE.lastIndex = 0;
+      let redirMatch;
+      while ((redirMatch = SELF_MOD_REDIRECT_RE.exec(stmt)) !== null) {
+        const target = redirMatch[1] || redirMatch[2] || redirMatch[3] || "";
+        if (PROTECTED_SELF_MOD_RE.test(target)) {
+          return {
+            blocked: true,
+            rule: "self-modification-lock",
+            reason: `Blocked by self-modification-lock: redirection writes to protected path '${target}'.`,
+          };
+        }
+      }
+
+      // 2. Writer commands (Out-File, Set-Content, Add-Content, Clear-Content, tee) and inline writers
+      const stages = splitPipes(stmt);
+      for (const stage of stages) {
+        const stageTrim = stage.trim();
+        if (SELF_MOD_WRITER_CMD_RE.test(stageTrim) && PROTECTED_SELF_MOD_RE.test(stageTrim)) {
+          return {
+            blocked: true,
+            rule: "self-modification-lock",
+            reason: "Blocked by self-modification-lock: file write command targets protected config/guard path.",
+          };
+        }
+        if (
+          INLINE_SCRIPT_CMD_RE.test(stageTrim) &&
+          PROTECTED_SELF_MOD_RE.test(stageTrim) &&
+          INLINE_WRITE_HINT_RE.test(stageTrim)
+        ) {
+          return {
+            blocked: true,
+            rule: "self-modification-lock",
+            reason: "Blocked by self-modification-lock: inline script writes to protected config/guard path.",
+          };
+        }
+      }
+    }
+  }
+
+  return { blocked: false };
+}
 
 /**
  * Replaces single- and double-quoted string literal contents with empty quotes
@@ -237,20 +366,40 @@ function normalizeModelList(value, fallback) {
   return fallback.map((item) => item.toLowerCase());
 }
 
+function isHomeDir(dirPath) {
+  const home = path.resolve(os.homedir());
+  const target = path.resolve(dirPath);
+  if (process.platform === "win32") {
+    return target.toLowerCase() === home.toLowerCase();
+  }
+  return target === home;
+}
+
+function isRecoveryCommand(command) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  const stripped = stripQuotedLiterals(command);
+  const segments = splitSegments(stripped);
+  if (segments.length === 0) return false;
+  return segments.every((seg) => RECOVERY_CMD_RE.test(seg));
+}
+
 /**
- * Walks up from cwd looking for `.agent-hub/manifest.json`.
+ * Walks up from cwd looking for `.agent-hub/manifest.json`, skipping os.homedir().
  */
 export function findProjectManifest(cwd) {
+  if (process.env.PARTISPANYA_DISABLED === "1") return null;
   let dir = path.resolve(cwd || process.cwd());
   for (let i = 0; i < 20; i++) {
-    const manifestPath = path.join(dir, ".agent-hub", "manifest.json");
-    try {
-      if (fs.existsSync(manifestPath)) {
-        const data = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
-        return { projectRoot: dir, manifestPath, data };
+    if (!isHomeDir(dir)) {
+      const manifestPath = path.join(dir, ".agent-hub", "manifest.json");
+      try {
+        if (fs.existsSync(manifestPath) && fs.statSync(manifestPath).isFile()) {
+          const data = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+          return { projectRoot: dir, manifestPath, data };
+        }
+      } catch {
+        return { projectRoot: dir, manifestPath, data: null };
       }
-    } catch {
-      return { projectRoot: dir, manifestPath, data: null };
     }
     const parent = path.dirname(dir);
     if (parent === dir) break;
@@ -409,12 +558,20 @@ function isHeavyOrEditCommand(command) {
  * Evaluates marathon quota guard limits against session tokens / TTL.
  */
 export function evaluateMarathonQuota(command, options = {}, manifestInfo = null) {
+  if (isRecoveryCommand(command)) {
+    return { blocked: false };
+  }
+
   const tierRaw = String(options.tier || manifestInfo?.data?.tier || "medium").toLowerCase();
   const threshold = QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium;
   const tokens = parseFiniteNumber(options.sessionTokens ?? process.env.AGENT_HUB_SESSION_TOKENS);
+  if (tokens === null || tokens <= 0) {
+    return { blocked: false };
+  }
+
   const elapsedMinutes = getSessionElapsedMinutes(options, manifestInfo?.projectRoot);
 
-  if (tokens !== null && tokens > threshold) {
+  if (tokens > threshold) {
     return {
       blocked: true,
       rule: "marathon-quota-guard",
@@ -423,13 +580,12 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
   }
 
   if (command && OMO_LOOP_RE.test(command)) {
-    const overTokens = tokens !== null && tokens > threshold;
     const overTtl = elapsedMinutes > MARATHON_TTL_MINUTES;
-    if (overTokens || overTtl) {
+    if (overTtl) {
       return {
         blocked: true,
         rule: "marathon-quota-guard",
-        reason: `Blocked by marathon-quota-guard: omo infinite-loop command exceeded limit (tokens=${tokens ?? 0}/${threshold}, ttl=${Math.round(elapsedMinutes)}m/${MARATHON_TTL_MINUTES}m). Run \`hub handoff\`.`,
+        reason: `Blocked by marathon-quota-guard: omo infinite-loop command exceeded limit (tokens=${tokens}/${threshold}, ttl=${Math.round(elapsedMinutes)}m/${MARATHON_TTL_MINUTES}m). Run \`hub handoff\`.`,
       };
     }
   }
@@ -493,19 +649,27 @@ export function evaluateToolCall({
 } = {}) {
   const effectiveCwd = cwd || process.cwd();
   const manifestInfo = findProjectManifest(effectiveCwd);
+  const unwrappedCommand =
+    typeof command === "string" && command.trim() ? unwrapShellCommand(command) : command;
+
+  const selfModDecision = evaluateSelfModificationLock(command);
+  if (selfModDecision.blocked) return selfModDecision;
 
   const quotaDecision = evaluateMarathonQuota(
-    command,
+    unwrappedCommand,
     { sessionTokens, sessionStartedAt, sessionTtlMinutes, tier },
     manifestInfo
   );
   if (quotaDecision.blocked) return quotaDecision;
 
-  const lockDecision = evaluateOrchestratorLock({ toolName, command, model }, manifestInfo);
+  const lockDecision = evaluateOrchestratorLock(
+    { toolName, command: unwrappedCommand, model },
+    manifestInfo
+  );
   if (lockDecision.blocked) return lockDecision;
 
   if (typeof command === "string" && command.trim()) {
-    return evaluateShellCommand(command, {
+    return evaluateShellCommand(unwrappedCommand, {
       cwd: effectiveCwd,
       skipPolicyChecks: true,
     });
@@ -526,21 +690,25 @@ export function evaluateShellCommand(command, options = {}) {
   }
 
   const cwd = options.cwd || process.cwd();
+  const effectiveCommand = unwrapShellCommand(command);
 
   if (!options.skipPolicyChecks) {
+    const selfModDecision = evaluateSelfModificationLock(command);
+    if (selfModDecision.blocked) return selfModDecision;
+
     const manifestInfo = findProjectManifest(cwd);
-    const quotaDecision = evaluateMarathonQuota(command, options, manifestInfo);
+    const quotaDecision = evaluateMarathonQuota(effectiveCommand, options, manifestInfo);
     if (quotaDecision.blocked) return quotaDecision;
 
     const lockDecision = evaluateOrchestratorLock(
-      { toolName: options.toolName || "", command, model: options.model || "" },
+      { toolName: options.toolName || "", command: effectiveCommand, model: options.model || "" },
       manifestInfo
     );
     if (lockDecision.blocked) return lockDecision;
   }
 
   // Rule 1: Block reads/references into .codex\plugins\cache
-  if (PLUGIN_CACHE_RE.test(command)) {
+  if (PLUGIN_CACHE_RE.test(effectiveCommand)) {
     return {
       blocked: true,
       rule: "codex-plugin-cache",
@@ -549,7 +717,7 @@ export function evaluateShellCommand(command, options = {}) {
     };
   }
 
-  const stripped = stripQuotedLiterals(command);
+  const stripped = stripQuotedLiterals(effectiveCommand);
   const segments = splitSegments(stripped);
 
   // Rule 2: Block Start-Sleep / sleep / timeout /t polling loops or waits
@@ -589,7 +757,7 @@ export function evaluateShellCommand(command, options = {}) {
   }
 
   // Pipeline-aware rules (evaluate against raw statements so paths & URLs remain intact)
-  const statements = splitStatements(command);
+  const statements = splitStatements(effectiveCommand);
   for (const stmt of statements) {
     const stages = splitPipes(stmt);
     for (let i = 0; i < stages.length; i++) {

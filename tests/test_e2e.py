@@ -666,6 +666,11 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
         proj_root = tmp_path / "ui_demo_proj"
         proj_root.mkdir()
         (proj_root / "app.py").write_text("print('hi')\n", encoding="utf-8")
+        (proj_root / ".agent-hub").mkdir()
+        (proj_root / ".agent-hub" / "manifest.json").write_text(
+            json.dumps({"name": "ui_demo_proj", "tier": "small"}),
+            encoding="utf-8",
+        )
         from urllib.parse import quote
         enc_root = quote(str(proj_root), safe="")
 
@@ -727,9 +732,14 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
             proc.wait(timeout=5)
 
 
-def test_e2e_9_stop_and_session_start_hooks_and_state_ledger(tmp_path: Path) -> None:
+def test_e2e_9_stop_and_session_start_hooks_and_state_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Phase 4 E2E: Real git repo + Stop hook zero-token git seal + SessionStart briefing."""
     from agent_hub.project_graph import hub_project_action, init_project
+
+    hub_home = tmp_path / "hub_home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
 
     repo = tmp_path / "git_proj"
     repo.mkdir()
@@ -757,7 +767,6 @@ def test_e2e_9_stop_and_session_start_hooks_and_state_ledger(tmp_path: Path) -> 
     # Make working tree dirty
     tracked.write_text("x = 2\ny = 3\n", encoding="utf-8")
 
-    hub_home = tmp_path / "hub_home"
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
 
@@ -811,6 +820,11 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     proj = tmp_path / "lock_proj"
     proj.mkdir()
     (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (proj / ".agent-hub").mkdir()
+    (proj / ".agent-hub" / "manifest.json").write_text(
+        json.dumps({"name": "lock_proj", "tier": "small"}),
+        encoding="utf-8",
+    )
 
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
@@ -899,6 +913,11 @@ def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_pat
     proj = tmp_path / "t1_proj"
     proj.mkdir()
     (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
+    (proj / ".agent-hub").mkdir()
+    (proj / ".agent-hub" / "manifest.json").write_text(
+        json.dumps({"name": "t1_proj", "tier": "small"}),
+        encoding="utf-8",
+    )
 
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
@@ -1265,8 +1284,11 @@ def test_e2e_13_signal_native_router_zero_onnx_and_signals(tmp_path: Path) -> No
             os.environ["AGENT_HUB_HOME"] = old_home
 
 
-def test_e2e_14_worktree_lifecycle(tmp_path: Path) -> None:
+def test_e2e_14_worktree_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """T7: Real `hub worktree` create -> edit/commit -> list -> merge --delete lifecycle."""
+    hub_home = tmp_path / "hub_home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
+
     repo = tmp_path / "wt_repo"
     repo.mkdir()
 
@@ -1288,6 +1310,7 @@ def test_e2e_14_worktree_lifecycle(tmp_path: Path) -> None:
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    env["AGENT_HUB_HOME"] = str(hub_home)
 
     def _hub(*args: str) -> dict[str, Any]:
         proc = subprocess.run(
@@ -1503,9 +1526,14 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
         assert parsed["workers"] == ["gpt-6-luna", "qwen3.8-flash"]
 
 
-def test_universal_multi_agent_skill_and_fanout_guardrail(tmp_path: Path) -> None:
+def test_universal_multi_agent_skill_and_fanout_guardrail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Ensure universal orchestration skill is portable and decision_policy includes fan-out guardrail."""
     from agent_hub.decision_router import classify_task
+
+    hub_home = tmp_path / "hub_home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
 
     skill_path = REPO_ROOT / "skills" / "multi-agent-orchestration" / "SKILL.md"
     assert skill_path.is_file(), f"Missing skill file: {skill_path}"

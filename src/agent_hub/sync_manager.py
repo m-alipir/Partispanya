@@ -15,9 +15,11 @@ Design guarantees:
 
 from __future__ import annotations
 
+import copy
 import difflib
 import hashlib
 import json
+import os
 import re
 import sys
 import tomllib
@@ -28,9 +30,13 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from agent_hub.config import get_backups_dir, get_hub_home
+from agent_hub.state_manager import _atomic_write_text, _safe_read_json
 
-SUPPORTED_AGENTS: tuple[str, ...] = ("codex", "antigravity", "opencode")
-SUPPORTED_PROFILES: tuple[str, ...] = ("standard", "optimized")
+SUPPORTED_AGENTS: tuple[str, ...] = ("codex", "antigravity", "opencode", "claude")
+CLAUDE_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "PreToolUse", "Stop", "PreCompact")
+_CLAUDE_PRE_TOOL_MATCHER = "Read|Bash|Grep|Write|Edit"
+SUPPORTED_PROFILES: tuple[str, ...] = ("safe", "standard", "optimized")
+DEFAULT_PROFILE: str = "safe"
 OPTIMIZED_DISABLED_PLUGINS: tuple[str, ...] = (
     "pdf",
     "spreadsheets",
@@ -76,18 +82,24 @@ class SyncTargets:
     opencode_dir: Path
     adapters_dir: Path | None = None
     python_executable: str | None = None
+    claude_dir: Path | None = None
 
     @classmethod
     def default(cls) -> "SyncTargets":
         home = Path.home()
+        codex_env = os.environ.get("CODEX_HOME", "").strip()
+        codex_dir = Path(codex_env).expanduser() if codex_env else (home / ".codex")
+        claude_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+        claude_dir = Path(claude_env).expanduser() if claude_env else (home / ".claude")
         ag_config_dir = home / ".gemini" / "config"
         ag_dir = ag_config_dir if ag_config_dir.is_dir() else (home / ".gemini")
         return cls(
-            codex_dir=home / ".codex",
+            codex_dir=codex_dir,
             antigravity_dir=ag_dir,
             opencode_dir=home / ".config" / "opencode",
             adapters_dir=_default_adapters_dir(),
             python_executable=sys.executable,
+            claude_dir=claude_dir,
         )
 
     @property
@@ -134,6 +146,12 @@ class SyncTargets:
     def opencode_config_path(self) -> Path:
         return self.opencode_dir / "opencode.json"
 
+    @property
+    def claude_settings_path(self) -> Path:
+        if self.claude_dir is None:
+            raise ValueError("claude_dir is not configured on SyncTargets")
+        return self.claude_dir / "settings.json"
+
 
 @dataclass(frozen=True)
 class _PlannedWrite:
@@ -141,6 +159,7 @@ class _PlannedWrite:
     target_path: Path
     new_bytes: bytes
     is_binary: bool = False
+    managed_keys: tuple[tuple[str, ...], ...] = ()
 
 
 def _default_adapters_dir() -> Path:
@@ -174,6 +193,11 @@ def _coerce_targets(targets: SyncTargets | Mapping[str, Any] | None) -> SyncTarg
             else defaults.adapters_dir
         ),
         python_executable=targets.get("python_executable") or defaults.python_executable,
+        claude_dir=(
+            Path(targets["claude_dir"])
+            if targets.get("claude_dir") is not None
+            else defaults.claude_dir
+        ),
     )
 
 
@@ -317,7 +341,13 @@ def _render_codex_optimized_block(plugins: Sequence[str] = OPTIMIZED_DISABLED_PL
     return "\n".join(lines) + "\n"
 
 
-def _update_codex_toml(existing: str, profile: str, python_executable: str) -> str:
+def _update_codex_toml(
+    existing: str,
+    profile: str,
+    python_executable: str,
+    allow_model_downgrade: bool = False,
+    allow_plugin_disable: bool | None = None,
+) -> str:
     mcp_section = _render_codex_mcp_section(python_executable)
     text = existing.replace("\r\n", "\n")
 
@@ -342,12 +372,15 @@ def _update_codex_toml(existing: str, profile: str, python_executable: str) -> s
         text += mcp_section
 
     if profile == "optimized":
-        # Downgrade heavy default model (e.g. gpt-6.1-terra) to gpt-6-luna
-        text = _CODEX_HEAVY_MODEL_RE.sub(r'\1gpt-6-luna\3', text, count=1)
-        text, remaining = _disable_existing_codex_plugins(text)
-        opt_block = _render_codex_optimized_block(remaining)
-        if opt_block:
-            text = text.rstrip("\n") + "\n\n" + opt_block
+        if allow_model_downgrade:
+            # Downgrade heavy default model (e.g. gpt-6.1-terra) to gpt-6-luna
+            text = _CODEX_HEAVY_MODEL_RE.sub(r'\1gpt-6-luna\3', text, count=1)
+        disable_plugins = True if allow_plugin_disable is None else bool(allow_plugin_disable)
+        if disable_plugins:
+            text, remaining = _disable_existing_codex_plugins(text)
+            opt_block = _render_codex_optimized_block(remaining)
+            if opt_block:
+                text = text.rstrip("\n") + "\n\n" + opt_block
 
     text = text.rstrip("\n") + "\n"
     # Validate TOML syntax before ever returning/writing.
@@ -366,7 +399,7 @@ def _upsert_codex_hook_event(
     if not isinstance(event_list, list):
         event_list = []
 
-    cmd_str = f"node {codex_hooks_dir / script_name}"
+    cmd_str = f'node "{codex_hooks_dir / script_name}"'
     updated_existing = False
     for entry in event_list:
         if not isinstance(entry, dict):
@@ -437,10 +470,7 @@ def _update_codex_hooks_json(existing_path: Path, codex_hooks_dir: Path) -> str:
 def _load_json_object(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
-    raw = path.read_text(encoding="utf-8")
-    if not raw.strip():
-        return {}
-    data = json.loads(raw)
+    data = _safe_read_json(path, {})
     if not isinstance(data, dict):
         raise ValueError(f"Expected JSON object in {path}, got {type(data).__name__}.")
     return data
@@ -566,10 +596,113 @@ def _update_opencode_json(existing_path: Path, python_executable: str) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
 
 
+def _upsert_claude_hook_event(
+    hooks_root: dict[str, Any],
+    event_name: str,
+    command: str,
+    matcher: str | None = None,
+) -> None:
+    event_list = hooks_root.get(event_name)
+    if not isinstance(event_list, list):
+        event_list = []
+
+    def _is_managed(entry: Any) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        inner = entry.get("hooks")
+        if not isinstance(inner, list):
+            return False
+        return any(
+            isinstance(h, dict)
+            and (
+                "agent_hub" in str(h.get("command", ""))
+                or "token_guard.py" in str(h.get("command", ""))
+            )
+            for h in inner
+        )
+
+    updated_existing = False
+    for entry in event_list:
+        if _is_managed(entry):
+            if matcher is not None:
+                entry["matcher"] = matcher
+            else:
+                entry.pop("matcher", None)
+            for h in entry["hooks"]:
+                if isinstance(h, dict) and (
+                    "agent_hub" in str(h.get("command", ""))
+                    or "token_guard.py" in str(h.get("command", ""))
+                ):
+                    h["command"] = command
+                    h.setdefault("type", "command")
+                    h.setdefault("timeout", 10)
+            updated_existing = True
+            break
+
+    if not updated_existing:
+        new_entry: dict[str, Any] = {
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": command,
+                    "timeout": 10,
+                }
+            ]
+        }
+        if matcher is not None:
+            new_entry["matcher"] = matcher
+        event_list.append(new_entry)
+
+    hooks_root[event_name] = event_list
+
+
+def _update_claude_settings_json(
+    existing_path: Path,
+    python_executable: str,
+    guard_path: Path,
+) -> str:
+    """Ensure Claude settings.json registers SessionStart, PreToolUse, Stop, PreCompact hooks."""
+    data = _load_json_object(existing_path)
+    hooks_root = data.get("hooks")
+    if hooks_root is None:
+        hooks_root = {}
+    elif not isinstance(hooks_root, dict):
+        raise ValueError(
+            f"Expected 'hooks' to be an object in {existing_path}, got {type(hooks_root).__name__}."
+        )
+
+    _upsert_claude_hook_event(
+        hooks_root,
+        "SessionStart",
+        f'"{python_executable}" -m agent_hub.cli state show --compact',
+    )
+    _upsert_claude_hook_event(
+        hooks_root,
+        "PreToolUse",
+        f'"{python_executable}" "{guard_path}"',
+        matcher=_CLAUDE_PRE_TOOL_MATCHER,
+    )
+    _upsert_claude_hook_event(
+        hooks_root,
+        "Stop",
+        f'"{python_executable}" "{guard_path}" --stop',
+    )
+    _upsert_claude_hook_event(
+        hooks_root,
+        "PreCompact",
+        f'"{python_executable}" -m agent_hub.cli state show --compact',
+    )
+
+    data["hooks"] = hooks_root
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+
+
 def _plan_writes(
     targets: SyncTargets,
     profile: str,
     agents: Sequence[str],
+    allow_model_downgrade: bool = False,
+    allow_plugin_disable: bool | None = None,
 ) -> list[_PlannedWrite]:
     planned: list[_PlannedWrite] = []
     py_exe = targets.resolved_python
@@ -577,7 +710,13 @@ def _plan_writes(
     if "codex" in agents:
         cfg_path = targets.codex_config_path
         existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
-        updated = _update_codex_toml(existing, profile=profile, python_executable=py_exe)
+        updated = _update_codex_toml(
+            existing,
+            profile=profile,
+            python_executable=py_exe,
+            allow_model_downgrade=allow_model_downgrade,
+            allow_plugin_disable=allow_plugin_disable,
+        )
         planned.append(
             _PlannedWrite(
                 agent="codex",
@@ -605,6 +744,11 @@ def _plan_writes(
                 agent="codex",
                 target_path=targets.codex_hooks_json_path,
                 new_bytes=hooks_json_updated.encode("utf-8"),
+                managed_keys=(
+                    ("hooks", "PreToolUse"),
+                    ("hooks", "SessionStart"),
+                    ("hooks", "Stop"),
+                ),
             )
         )
 
@@ -616,6 +760,7 @@ def _plan_writes(
                 agent="antigravity",
                 target_path=ag_path,
                 new_bytes=updated.encode("utf-8"),
+                managed_keys=(("mcpServers", "agent-hub"),),
             )
         )
         ag_hooks_path = targets.antigravity_hooks_json_path
@@ -627,6 +772,7 @@ def _plan_writes(
                 agent="antigravity",
                 target_path=ag_hooks_path,
                 new_bytes=ag_hooks_updated.encode("utf-8"),
+                managed_keys=(("token-guard",),),
             )
         )
 
@@ -638,6 +784,28 @@ def _plan_writes(
                 agent="opencode",
                 target_path=oc_path,
                 new_bytes=updated.encode("utf-8"),
+                managed_keys=(("mcp", "agent-hub"),),
+            )
+        )
+
+    if "claude" in agents and targets.claude_dir is not None:
+        cl_path = targets.claude_settings_path
+        cl_updated = _update_claude_settings_json(
+            cl_path,
+            python_executable=py_exe,
+            guard_path=targets.antigravity_template_path,
+        )
+        planned.append(
+            _PlannedWrite(
+                agent="claude",
+                target_path=cl_path,
+                new_bytes=cl_updated.encode("utf-8"),
+                managed_keys=(
+                    ("hooks", "SessionStart"),
+                    ("hooks", "PreToolUse"),
+                    ("hooks", "Stop"),
+                    ("hooks", "PreCompact"),
+                ),
             )
         )
 
@@ -679,9 +847,8 @@ def list_backups() -> list[dict[str, Any]]:
         manifest_path = entry / "manifest.json"
         if not manifest_path.is_file():
             continue
-        try:
-            data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        data = _safe_read_json(manifest_path, None)
+        if not isinstance(data, dict):
             continue
         entries = data.get("entries") or []
         results.append(
@@ -744,12 +911,16 @@ def _agent_status(agent: str, targets: SyncTargets, profile: str) -> dict[str, A
         info["manual_snippet"] = _build_antigravity_manual_snippet(targets)
     elif agent == "opencode":
         info["config_path"] = str(targets.opencode_config_path)
+    elif agent == "claude":
+        info["config_path"] = (
+            str(targets.claude_settings_path) if targets.claude_dir is not None else None
+        )
     return info
 
 
 def get_sync_status(
     targets: SyncTargets | Mapping[str, Any] | None = None,
-    profile: str = "standard",
+    profile: str = DEFAULT_PROFILE,
 ) -> dict[str, Any]:
     """Inspect live sync status for codex, antigravity, and opencode without writing."""
     resolved = _coerce_targets(targets)
@@ -768,16 +939,96 @@ def get_sync_status(
     }
 
 
-def preview_sync(
-    profile: str = "standard",
+_MISSING = object()
+
+
+def _get_nested(data: Mapping[str, Any], key_path: Sequence[str]) -> Any:
+    cur: Any = data
+    for key in key_path:
+        if not isinstance(cur, Mapping) or key not in cur:
+            return _MISSING
+        cur = cur[key]
+    return cur
+
+
+def _set_nested(data: dict[str, Any], key_path: Sequence[str], value: Any) -> None:
+    cur = data
+    for key in key_path[:-1]:
+        nxt = cur.get(key)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            cur[key] = nxt
+        cur = nxt
+    cur[key_path[-1]] = value
+
+
+def _delete_nested_and_prune(
+    current: dict[str, Any],
+    before: Mapping[str, Any],
+    key_path: Sequence[str],
+) -> None:
+    if not key_path:
+        return
+    parents: list[tuple[dict[str, Any], str]] = []
+    cur: Any = current
+    for key in key_path[:-1]:
+        if not isinstance(cur, dict) or key not in cur:
+            return
+        parents.append((cur, key))
+        cur = cur[key]
+    if isinstance(cur, dict):
+        cur.pop(key_path[-1], None)
+    for idx in range(len(parents) - 1, -1, -1):
+        parent_dict, key = parents[idx]
+        child = parent_dict.get(key)
+        if isinstance(child, dict) and not child:
+            ancestor_path = key_path[: idx + 1]
+            if _get_nested(before, ancestor_path) is _MISSING:
+                parent_dict.pop(key, None)
+            else:
+                break
+        else:
+            break
+
+
+def _unpack_sync_args(
+    profile: str | Mapping[str, Any] = DEFAULT_PROFILE,
     targets: SyncTargets | Mapping[str, Any] | None = None,
     include_agents: Sequence[str] | None = None,
+) -> tuple[str, SyncTargets, list[str]]:
+    if isinstance(profile, Mapping):
+        raw_profile = str(profile.get("profile") or DEFAULT_PROFILE)
+        raw_targets = profile.get("targets", targets)
+        raw_agents = profile.get("include_agents")
+        if raw_agents is None:
+            raw_agents = profile.get("agents", include_agents)
+    else:
+        raw_profile = profile
+        raw_targets = targets
+        raw_agents = include_agents
+    return (
+        _normalize_profile(raw_profile),
+        _coerce_targets(raw_targets),
+        _normalize_agents(raw_agents),
+    )
+
+
+def preview_sync(
+    profile: str | Mapping[str, Any] = DEFAULT_PROFILE,
+    targets: SyncTargets | Mapping[str, Any] | None = None,
+    include_agents: Sequence[str] | None = None,
+    allow_model_downgrade: bool = False,
+    allow_plugin_disable: bool | None = None,
 ) -> dict[str, Any]:
     """Generate unified diff previews for all target files without writing to disk."""
-    norm_profile = _normalize_profile(profile)
-    resolved = _coerce_targets(targets)
-    agents = _normalize_agents(include_agents)
-    planned = _plan_writes(resolved, profile=norm_profile, agents=agents)
+    norm_profile, resolved, agents = _unpack_sync_args(profile, targets, include_agents)
+    planned = _plan_writes(
+        resolved,
+        profile=norm_profile,
+        agents=agents,
+        allow_model_downgrade=allow_model_downgrade,
+        allow_plugin_disable=allow_plugin_disable,
+    )
 
     files: list[dict[str, Any]] = []
     for write in planned:
@@ -807,15 +1058,21 @@ def preview_sync(
 
 
 def apply_sync(
-    profile: str = "standard",
+    profile: str | Mapping[str, Any] = DEFAULT_PROFILE,
     targets: SyncTargets | Mapping[str, Any] | None = None,
     include_agents: Sequence[str] | None = None,
+    allow_model_downgrade: bool = False,
+    allow_plugin_disable: bool | None = None,
 ) -> dict[str, Any]:
     """Backup target files FIRST, then apply planned sync updates."""
-    norm_profile = _normalize_profile(profile)
-    resolved = _coerce_targets(targets)
-    agents = _normalize_agents(include_agents)
-    planned = _plan_writes(resolved, profile=norm_profile, agents=agents)
+    norm_profile, resolved, agents = _unpack_sync_args(profile, targets, include_agents)
+    planned = _plan_writes(
+        resolved,
+        profile=norm_profile,
+        agents=agents,
+        allow_model_downgrade=allow_model_downgrade,
+        allow_plugin_disable=allow_plugin_disable,
+    )
 
     sync_id = _generate_sync_id()
     backup_dir = get_backups_dir() / sync_id
@@ -834,16 +1091,17 @@ def apply_sync(
             backup_relpath = None
             sha_before = None
 
-        manifest_entries.append(
-            {
-                "agent": write.agent,
-                "target_path": str(write.target_path),
-                "existed": existed,
-                "backup_relpath": backup_relpath,
-                "sha256_before": sha_before,
-                "sha256_after": _sha256_bytes(write.new_bytes),
-            }
-        )
+        entry: dict[str, Any] = {
+            "agent": write.agent,
+            "target_path": str(write.target_path),
+            "existed": existed,
+            "backup_relpath": backup_relpath,
+            "sha256_before": sha_before,
+            "sha256_after": _sha256_bytes(write.new_bytes),
+        }
+        if write.managed_keys:
+            entry["managed_keys"] = [list(kp) for kp in write.managed_keys]
+        manifest_entries.append(entry)
 
     manifest = {
         "sync_id": sync_id,
@@ -852,17 +1110,19 @@ def apply_sync(
         "agents": agents,
         "entries": manifest_entries,
     }
-    (backup_dir / "manifest.json").write_text(
+    _atomic_write_text(
+        backup_dir / "manifest.json",
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
     )
 
     # Phase 2: Apply writes to target paths.
     applied_files: list[str] = []
     for write in planned:
-        write.target_path.parent.mkdir(parents=True, exist_ok=True)
-        write.target_path.write_bytes(write.new_bytes)
+        if write.is_binary:
+            write.target_path.parent.mkdir(parents=True, exist_ok=True)
+            write.target_path.write_bytes(write.new_bytes)
+        else:
+            _atomic_write_text(write.target_path, write.new_bytes.decode("utf-8"))
         applied_files.append(str(write.target_path))
 
     return {
@@ -877,8 +1137,70 @@ def apply_sync(
     }
 
 
-def rollback_sync(sync_id: str | None = None) -> dict[str, Any]:
-    """Restore files byte-for-byte from the latest or specified sync backup."""
+def _restore_json_managed_keys(
+    target: Path,
+    bak_path: Path | None,
+    existed: bool,
+    managed_keys: Sequence[Sequence[str]],
+) -> str | None:
+    """Restore ONLY `managed_keys` in a JSON config so post-sync user keys survive.
+
+    Returns `"restored"`, `"removed"`, or `None` (caller should fall back to raw restore).
+    """
+    current_data: dict[str, Any]
+    if target.is_file():
+        try:
+            parsed_current = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(parsed_current, dict):
+            return None
+        current_data = parsed_current
+    else:
+        current_data = {}
+
+    before_data: dict[str, Any] = {}
+    if existed and bak_path is not None:
+        try:
+            parsed_before = json.loads(bak_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(parsed_before, dict):
+            return None
+        before_data = parsed_before
+
+    for raw_kp in managed_keys:
+        if not isinstance(raw_kp, (list, tuple)) or not raw_kp:
+            continue
+        kp = [str(k) for k in raw_kp]
+        before_val = _get_nested(before_data, kp)
+        if before_val is _MISSING:
+            _delete_nested_and_prune(current_data, before_data, kp)
+        else:
+            _set_nested(current_data, kp, copy.deepcopy(before_val))
+
+    if not existed and not current_data:
+        if target.exists():
+            target.unlink()
+            return "removed"
+        return None
+
+    _atomic_write_text(target, json.dumps(current_data, indent=2, ensure_ascii=False) + "\n")
+    return "restored"
+
+
+def rollback_sync(sync_id: str | Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Restore files from the latest or specified sync backup.
+
+    For JSON config entries with recorded `managed_keys`, restores ONLY those keys
+    so user-added keys written after the sync are preserved.
+    """
+    if isinstance(sync_id, Mapping):
+        raw_id = sync_id.get("sync_id")
+        sync_id = str(raw_id).strip() if raw_id is not None and str(raw_id).strip() else None
+    elif sync_id is not None:
+        sync_id = str(sync_id).strip() or None
+
     backups = list_backups()
     if not backups:
         raise FileNotFoundError("No sync backups found to roll back.")
@@ -893,19 +1215,35 @@ def rollback_sync(sync_id: str | None = None) -> dict[str, Any]:
 
     backup_dir = Path(chosen["backup_dir"])
     manifest_path = backup_dir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = _safe_read_json(manifest_path, None)
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Corrupt or missing backup manifest: {manifest_path}")
 
     restored_files: list[str] = []
     removed_files: list[str] = []
     for entry in manifest.get("entries") or []:
         target = Path(entry["target_path"])
-        if entry.get("existed"):
+        existed = bool(entry.get("existed"))
+        bak_path: Path | None = None
+        if existed:
             rel = entry.get("backup_relpath")
             if not rel:
                 raise ValueError(f"Corrupt manifest entry missing backup_relpath: {entry}")
             bak_path = backup_dir / rel
             if not bak_path.is_file():
                 raise FileNotFoundError(f"Missing backup snapshot file: {bak_path}")
+
+        managed_keys = entry.get("managed_keys")
+        if isinstance(managed_keys, list) and managed_keys:
+            outcome = _restore_json_managed_keys(target, bak_path, existed, managed_keys)
+            if outcome == "restored":
+                restored_files.append(str(target))
+                continue
+            if outcome == "removed":
+                removed_files.append(str(target))
+                continue
+
+        if existed and bak_path is not None:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(bak_path.read_bytes())
             restored_files.append(str(target))

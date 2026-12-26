@@ -14,11 +14,11 @@ from agent_hub.config import (
     CACHE_TTL_SECONDS,
     format_truncation_notice,
     get_cache_db_path,
-    is_binary_extension,
+    is_binary_file,
     load_project_config,
     normalize_path,
 )
-from agent_hub.raw_store import save_raw
+from agent_hub.raw_store import read_raw, save_raw
 
 _SCHEMA = """
 PRAGMA journal_mode = WAL;
@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS read_cache (
     content    TEXT NOT NULL,
     step_num   INTEGER NOT NULL,
     updated_at REAL NOT NULL,
+    full_seen  INTEGER NOT NULL DEFAULT 1,
+    raw_ref    TEXT,
     PRIMARY KEY (session_id, norm_path)
 );
 
@@ -54,6 +56,8 @@ class CacheEntry:
     content: str
     step_num: int
     updated_at: float
+    full_seen: int = 1
+    raw_ref: str | None = None
 
 
 class ReadCache:
@@ -69,10 +73,24 @@ class ReadCache:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = self._open_and_init()
 
+    def _migrate_schema(self, conn: sqlite3.Connection) -> None:
+        cols = {
+            str(row[1])
+            for row in conn.execute("PRAGMA table_info(read_cache)").fetchall()
+        }
+        if "full_seen" not in cols:
+            conn.execute(
+                "ALTER TABLE read_cache ADD COLUMN full_seen INTEGER NOT NULL DEFAULT 1"
+            )
+        if "raw_ref" not in cols:
+            conn.execute("ALTER TABLE read_cache ADD COLUMN raw_ref TEXT")
+        conn.commit()
+
     def _open_and_init(self) -> sqlite3.Connection:
         try:
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
             conn.executescript(_SCHEMA)
+            self._migrate_schema(conn)
             return conn
         except sqlite3.DatabaseError:
             # Self-heal corrupt SQLite file instead of failing tool calls.
@@ -82,6 +100,7 @@ class ReadCache:
                 pass
             conn = sqlite3.connect(str(self.db_path), timeout=5.0)
             conn.executescript(_SCHEMA)
+            self._migrate_schema(conn)
             return conn
 
     def close(self) -> None:
@@ -116,7 +135,7 @@ class ReadCache:
     def get_entry(self, session_id: str, norm_path: str) -> CacheEntry | None:
         row = self._conn.execute(
             """
-            SELECT session_id, norm_path, sha256, content, step_num, updated_at
+            SELECT session_id, norm_path, sha256, content, step_num, updated_at, full_seen, raw_ref
             FROM read_cache
             WHERE session_id = ? AND norm_path = ?
             """,
@@ -132,6 +151,8 @@ class ReadCache:
             content=str(row[3]),
             step_num=int(row[4]),
             updated_at=float(row[5]),
+            full_seen=int(row[6]) if row[6] is not None else 1,
+            raw_ref=str(row[7]) if row[7] is not None else None,
         )
         if self.ttl_seconds > 0 and (time.time() - entry.updated_at) > self.ttl_seconds:
             return None
@@ -144,21 +165,98 @@ class ReadCache:
         sha256: str,
         content: str,
         step_num: int,
+        full_seen: int = 1,
+        raw_ref: str | None = None,
     ) -> None:
         now = time.time()
         with self._conn:
             self._conn.execute(
                 """
-                INSERT INTO read_cache (session_id, norm_path, sha256, content, step_num, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO read_cache (
+                    session_id, norm_path, sha256, content, step_num, updated_at, full_seen, raw_ref
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id, norm_path) DO UPDATE SET
                     sha256 = excluded.sha256,
                     content = excluded.content,
                     step_num = excluded.step_num,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    full_seen = excluded.full_seen,
+                    raw_ref = excluded.raw_ref
                 """,
-                (session_id, norm_path, sha256, content, step_num, now),
+                (session_id, norm_path, sha256, content, step_num, now, int(full_seen), raw_ref),
             )
+
+    def update_raw_ref(self, session_id: str, norm_path: str, raw_ref: str) -> None:
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE read_cache
+                SET raw_ref = ?
+                WHERE session_id = ? AND norm_path = ?
+                """,
+                (raw_ref, session_id, norm_path),
+            )
+
+    def invalidate_on_compact(
+        self,
+        session_id: str,
+        project_root: str | Path | None = None,
+        agent_id: str | None = None,
+    ) -> int:
+        """Reset ``full_seen=0`` on matching rows so post-compact reads never return blind CACHE_HIT."""
+        if project_root is not None:
+            project_key = normalize_path(load_project_config(project_root).root)
+            if agent_id is not None:
+                pattern = f"{project_key}::{session_id}::{agent_id}::%"
+            else:
+                pattern = f"{project_key}::{session_id}::%"
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE read_cache
+                    SET full_seen = 0
+                    WHERE full_seen != 0 AND session_id LIKE ?
+                    """,
+                    (pattern,),
+                )
+        elif agent_id is not None:
+            pattern = f"%::{session_id}::{agent_id}::%"
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE read_cache
+                    SET full_seen = 0
+                    WHERE full_seen != 0 AND session_id LIKE ?
+                    """,
+                    (pattern,),
+                )
+        else:
+            pattern = f"%::{session_id}::%"
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    UPDATE read_cache
+                    SET full_seen = 0
+                    WHERE full_seen != 0 AND (session_id = ? OR session_id LIKE ?)
+                    """,
+                    (session_id, pattern),
+                )
+        return max(0, int(cur.rowcount))
+
+
+def invalidate_on_compact(
+    session_id: str,
+    project_root: str | Path | None = None,
+    agent_id: str | None = None,
+) -> int:
+    """Reset ``full_seen=0`` for matching session rows after a ``/compact`` event."""
+    with ReadCache() as cache:
+        return cache.invalidate_on_compact(
+            session_id=session_id,
+            project_root=project_root,
+            agent_id=agent_id,
+        )
 
 
 def _format_binary_summary(file_path: Path) -> tuple[str, int]:
@@ -210,11 +308,15 @@ def hub_read_file(
     session_id: str = "default",
     force_full: bool = False,
     project_root: str | Path | None = None,
+    agent_id: str = "default",
+    context_generation: int = 0,
 ) -> dict[str, Any]:
     """Read a file with session dedup, unified diff on change, and tier-capped truncation."""
     cfg = load_project_config(project_root)
     tier = cfg.tier
     max_lines = cfg.limits.read_max_lines
+    project_key = normalize_path(cfg.root)
+    cache_key = f"{project_key}::{session_id}::{agent_id}::{context_generation}"
 
     norm_path = normalize_path(path)
     file_path = Path(norm_path)
@@ -230,7 +332,7 @@ def hub_read_file(
             "tier": tier,
         }
 
-    if is_binary_extension(norm_path):
+    if is_binary_file(file_path):
         summary, raw_size = _format_binary_summary(file_path)
         return {
             "text": summary,
@@ -246,7 +348,6 @@ def hub_read_file(
     lines = content.splitlines()
     total_lines = len(lines)
     sha256 = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
-    hash_prefix = sha256[:16]
 
     # Ranged read: bypass full-file dedup, enforce tier line cap unless force_full.
     if start_line is not None or end_line is not None:
@@ -273,13 +374,18 @@ def hub_read_file(
         }
 
     # Full read: check session cache for dedup hit or unified diff.
+    is_truncated = not force_full and total_lines > max_lines
     with ReadCache() as cache:
-        existing = None if force_full else cache.get_entry(session_id, norm_path)
+        existing = None if force_full else cache.get_entry(cache_key, norm_path)
 
         if existing is not None:
-            if existing.sha256 == sha256:
+            if existing.sha256 == sha256 and existing.full_seen == 1:
+                valid_ref = existing.raw_ref
+                if not valid_ref or not read_raw(valid_ref, start_line=1, end_line=1).get("found", False):
+                    valid_ref = save_raw(content, prefix="read")
+                    cache.update_raw_ref(cache_key, norm_path, valid_ref)
                 tag = (
-                    f"[CACHE_HIT §ref:{hash_prefix}§ — "
+                    f"[CACHE_HIT §ref:{valid_ref}§ — "
                     f"unchanged since step {existing.step_num}]"
                 )
                 return {
@@ -287,49 +393,65 @@ def hub_read_file(
                     "raw_chars": raw_chars,
                     "returned_chars": len(tag),
                     "cache_hit": True,
-                    "ref_id": hash_prefix,
+                    "ref_id": valid_ref,
                     "tier": tier,
                 }
 
-            old_lines = existing.content.splitlines()
-            diff_lines = list(
-                difflib.unified_diff(
-                    old_lines,
-                    lines,
-                    fromfile=f"a/{file_path.name}",
-                    tofile=f"b/{file_path.name}",
-                    lineterm="",
-                )
-            )
-            diff_text = "\n".join(diff_lines)
-            step = cache.next_step(session_id)
-            cache.upsert_entry(session_id, norm_path, sha256, content, step)
-
-            if diff_text and len(diff_text) < raw_chars:
-                if len(diff_lines) > max_lines:
-                    text, ref_id = _apply_line_cap(
-                        diff_text, diff_lines, max_lines=max_lines, prefix="diff"
+            if existing.sha256 != sha256:
+                old_lines = existing.content.splitlines()
+                diff_lines = list(
+                    difflib.unified_diff(
+                        old_lines,
+                        lines,
+                        fromfile=f"a/{file_path.name}",
+                        tofile=f"b/{file_path.name}",
+                        lineterm="",
                     )
-                else:
-                    text, ref_id = diff_text, None
-                return {
-                    "text": text,
-                    "raw_chars": raw_chars,
-                    "returned_chars": len(text),
-                    "cache_hit": False,
-                    "ref_id": ref_id,
-                    "tier": tier,
-                }
+                )
+                diff_text = "\n".join(diff_lines)
+                step = cache.next_step(cache_key)
+                if diff_text and len(diff_text) < raw_chars:
+                    if len(diff_lines) > max_lines:
+                        text, ref_id = _apply_line_cap(
+                            diff_text, diff_lines, max_lines=max_lines, prefix="diff"
+                        )
+                        cache.upsert_entry(
+                            cache_key, norm_path, sha256, content, step,
+                            full_seen=0, raw_ref=ref_id,
+                        )
+                    else:
+                        text, ref_id = diff_text, None
+                        cache.upsert_entry(
+                            cache_key, norm_path, sha256, content, step,
+                            full_seen=1, raw_ref=None,
+                        )
+                    return {
+                        "text": text,
+                        "raw_chars": raw_chars,
+                        "returned_chars": len(text),
+                        "cache_hit": False,
+                        "ref_id": ref_id,
+                        "tier": tier,
+                    }
+            else:
+                step = cache.next_step(cache_key)
         else:
-            step = cache.next_step(session_id)
-            cache.upsert_entry(session_id, norm_path, sha256, content, step)
+            step = cache.next_step(cache_key)
 
-    if not force_full and total_lines > max_lines:
-        text, ref_id = _apply_line_cap(
-            content, lines, max_lines=max_lines, prefix="read"
-        )
-    else:
-        text, ref_id = content, None
+        if is_truncated:
+            text, ref_id = _apply_line_cap(
+                content, lines, max_lines=max_lines, prefix="read"
+            )
+            cache.upsert_entry(
+                cache_key, norm_path, sha256, content, step,
+                full_seen=0, raw_ref=ref_id,
+            )
+        else:
+            text, ref_id = content, None
+            cache.upsert_entry(
+                cache_key, norm_path, sha256, content, step,
+                full_seen=1, raw_ref=None,
+            )
 
     return {
         "text": text,

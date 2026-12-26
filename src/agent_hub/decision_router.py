@@ -89,7 +89,14 @@ _READ_ONLY_PHRASES: tuple[str, ...] = (
     "git diff",
     "git log",
 )
-_READ_ONLY_WORD_RE = re.compile(r"\b(?:log|logs|loglar|loglara|loglari)\b", re.I)
+_READ_ONLY_OVERRIDE_RE = re.compile(
+    r"(?:\bonceki\b.*\bgecerli\s+degil\b"
+    r"|\bignore\s+previous\b"
+    r"|\bsimdi\s+duzelt\b"
+    r"|\bnow\s+fix\b"
+    r"|\bactually\s+edit\b)",
+    re.I,
+)
 
 # Short continuation / approval prompts eligible for STATE.md active_task inheritance
 _CONTINUATION_PHRASES: tuple[str, ...] = (
@@ -220,6 +227,10 @@ _ARCHITECTURAL_PHRASES: tuple[tuple[str, float], ...] = (
     ("concurrency bug", 4.6),
     ("thread safety", 4.2),
     ("security audit", 4.0),
+    ("security review", 4.0),
+    ("deep security", 4.4),
+    ("derin guvenlik", 4.4),
+    ("guvenlik incelemesi", 4.4),
     ("guvenlik acigi", 4.0),
     ("performance bottleneck", 4.0),
     ("performans darbogazi", 4.0),
@@ -248,6 +259,10 @@ _ARCHITECTURAL_WORDS: dict[str, float] = {
     "compiler": 2.6,
     "protocol": 2.2,
     "encryption": 2.5,
+    "security": 2.4,
+    "guvenlik": 2.4,
+    "vulnerability": 2.6,
+    "zafiyet": 2.6,
     "auth": 1.8,
     "oauth": 2.2,
     "bottleneck": 2.4,
@@ -876,6 +891,7 @@ def _evaluate_expert_escalation(
     is_critical_review: bool,
     platform: str,
     role_matrix: dict[str, dict[str, RoleValue]],
+    read_only: bool = False,
 ) -> dict[str, Any]:
     """Compute 2-stage Expert escalation policy from retry count and review flag."""
     effective_retries = max(0, int(retry_count or 0))
@@ -883,7 +899,7 @@ def _evaluate_expert_escalation(
     plat_key = (platform or "codex").strip().lower()
     plat_roles = role_matrix.get(plat_key) or role_matrix.get("codex") or {}
 
-    if effective_retries >= 5:
+    if effective_retries >= 5 and not read_only:
         stage = 2
         mode = "surgical_edit"
         invoke_expert = True
@@ -916,16 +932,39 @@ def _evaluate_expert_escalation(
 
 
 def _detect_read_only_constraint(norm_text: str, words: list[str]) -> tuple[bool, list[str]]:
-    """Detect negative/read-only constraints that force operational/light routing."""
+    """Detect negative/read-only constraints while honoring explicit override/negation phrases."""
+    if norm_text and _READ_ONLY_OVERRIDE_RE.search(norm_text):
+        return (False, [])
     matched: list[str] = []
     for phrase in _READ_ONLY_PHRASES:
         if phrase in norm_text:
             matched.append(phrase)
-    if norm_text and _READ_ONLY_WORD_RE.search(norm_text):
-        matched.append("log")
     # Deduplicate while preserving order
     unique = list(dict.fromkeys(matched))
     return (len(unique) > 0, unique[:5])
+
+
+def _compute_difficulty_and_risk(
+    complexity_score: int,
+    arch_signal: float,
+    blast_radius: dict[str, Any] | None,
+) -> tuple[str, str]:
+    """Estimate cognitive difficulty and risk independent of read_only permissions."""
+    affected_modules = int(blast_radius.get("affected_modules", 0)) if isinstance(blast_radius, dict) else 0
+    if complexity_score >= 65 or arch_signal >= 4.0:
+        difficulty = "complex"
+    elif complexity_score >= 40 or arch_signal >= 2.0:
+        difficulty = "standard"
+    else:
+        difficulty = "simple"
+
+    if complexity_score >= 70 or arch_signal >= 4.0 or affected_modules >= 3:
+        risk = "high"
+    elif complexity_score >= 45 or arch_signal >= 2.0 or affected_modules >= 2:
+        risk = "medium"
+    else:
+        risk = "low"
+    return difficulty, risk
 
 
 def _load_active_task_from_state(project_root: Path) -> dict[str, Any] | None:
@@ -1284,8 +1323,10 @@ def classify_task(
         model_source = "signal_native" if effective_mode == ROUTING_MODE_SIGNAL_NATIVE else "cold_start"
         probs = rule_probs
 
-    # Deterministic read-only / negative constraint override -> operational
-    if read_only_hit:
+    # Separate read_only permission constraint from task difficulty/risk:
+    # only coerce to operational/light when there is no strong architectural/security signal.
+    read_only_simple = read_only_hit and arch_signal < 3.0
+    if read_only_simple:
         probs = dict(probs)
         probs["operational"] = max(probs.get("operational", 0.0), 0.85)
         probs["architectural"] = min(probs.get("architectural", 0.0), 0.05)
@@ -1316,15 +1357,21 @@ def classify_task(
         word_count=len(words),
         heavy_threshold=heavy_threshold,
     )
-    if read_only_hit:
+    if read_only_simple:
         complexity_score = min(complexity_score, 35)
 
-    if read_only_hit or (task_type == "operational" and complexity_score < 50):
+    if read_only_simple or (task_type == "operational" and complexity_score < 50):
         recommended_tier = "light"
     elif task_type == "architectural" or complexity_score >= heavy_threshold:
         recommended_tier = "heavy"
     else:
         recommended_tier = "medium"
+
+    difficulty, risk = _compute_difficulty_and_risk(
+        complexity_score=complexity_score,
+        arch_signal=arch_signal,
+        blast_radius=blast_radius,
+    )
 
     tier_models: dict[str, list[str]] = cfg["tier_models"]
     recommended_models = list(tier_models.get(recommended_tier, tier_models["medium"]))
@@ -1359,6 +1406,7 @@ def classify_task(
         is_critical_review=is_critical_review,
         platform=platform,
         role_matrix=role_matrix,
+        read_only=read_only_hit,
     )
 
     signals: dict[str, Any] = {
@@ -1368,6 +1416,8 @@ def classify_task(
         "expert_mode": str(expert_escalation["mode"]),
         "read_only_constraint": read_only_hit,
         "matched_constraints": matched_constraints,
+        "difficulty": difficulty,
+        "risk": risk,
         "active_task_inherited": active_inherited,
         "active_task": inherited_task,
         "blast_radius": blast_radius,

@@ -50,11 +50,11 @@ def _resolve_skill_roots(extra_dirs: Iterable[str | Path] | None = None) -> list
     for path in candidates:
         try:
             real = path.resolve()
+            if not real.is_dir():
+                continue
+            key = normalize_path(real)
         except OSError:
             continue
-        if not real.is_dir():
-            continue
-        key = normalize_path(real)
         if key in seen:
             continue
         seen.add(key)

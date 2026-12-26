@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from agent_hub.config import (
     CACHE_TTL_SECONDS,
@@ -14,7 +14,100 @@ from agent_hub.config import (
     load_project_config,
 )
 
+IDLE_ACTIVE_MINUTES = 15.0
 IDLE_MARATHON_MINUTES = CACHE_TTL_SECONDS / 60.0  # 45 minutes
+
+
+def _normalize_path_str(value: str | Path) -> str:
+    try:
+        resolved = str(Path(value).expanduser().resolve())
+    except OSError:
+        resolved = str(value)
+    return resolved.replace("\\", "/").rstrip("/").lower()
+
+
+def _extract_project_root(record: dict[str, Any]) -> str | None:
+    for key in ("project_root", "cwd", "workspace"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        for key in ("project_root", "cwd", "workspace"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        meta = payload.get("metadata")
+        if isinstance(meta, dict):
+            for key in ("project_root", "cwd", "workspace"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
+def _extract_profile(record: dict[str, Any]) -> str | None:
+    for key in ("profile", "agent_profile"):
+        val = record.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        for key in ("profile", "agent_profile"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        meta = payload.get("metadata")
+        if isinstance(meta, dict):
+            for key in ("profile", "agent_profile"):
+                val = meta.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+    return None
+
+
+def _extract_active_context_tokens(record: dict[str, Any]) -> int | None:
+    """Extract explicit active context window tokens if present; never estimate."""
+    for key in ("active_context_tokens", "context_tokens", "current_context_tokens"):
+        val = record.get(key)
+        if isinstance(val, (int, float)) and val >= 0:
+            return int(val)
+    payload = record.get("payload")
+    if isinstance(payload, dict):
+        for key in ("active_context_tokens", "context_tokens", "current_context_tokens"):
+            val = payload.get(key)
+            if isinstance(val, (int, float)) and val >= 0:
+                return int(val)
+        info = payload.get("info")
+        if isinstance(info, dict):
+            last_usage = info.get("last_token_usage")
+            if isinstance(last_usage, dict):
+                total = last_usage.get("total_tokens")
+                if isinstance(total, (int, float)) and total > 0:
+                    return int(total)
+                in_tok = last_usage.get("input_tokens")
+                if isinstance(in_tok, (int, float)) and in_tok > 0:
+                    return int(in_tok)
+    return None
+
+
+def _extract_provider_quota(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract real provider quota payload if present; never estimate."""
+    for container in (record, record.get("payload") if isinstance(record.get("payload"), dict) else None):
+        if not isinstance(container, dict):
+            continue
+        q = container.get("provider_quota")
+        if isinstance(q, dict) and q:
+            return dict(q)
+    return None
+
+
+def _compute_activity_status(idle_minutes: float) -> str:
+    if idle_minutes > IDLE_MARATHON_MINUTES:
+        return "expired"
+    if idle_minutes > IDLE_ACTIVE_MINUTES:
+        return "idle"
+    return "active"
 
 
 def _parse_iso_ts(value: Any) -> datetime | None:
@@ -99,6 +192,10 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
     total_chars = 0
     explicit_tokens_sum = 0
     max_explicit_tokens = 0
+    active_context_tokens: int | None = None
+    provider_quota: dict[str, Any] | None = None
+    session_project_root: str | None = None
+    session_profile: str | None = None
     model_counts: dict[str, int] = {}
     event_count = 0
     first_ts: datetime | None = None
@@ -135,6 +232,24 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
                     explicit_tokens_sum += tok
                     if tok > max_explicit_tokens:
                         max_explicit_tokens = tok
+
+                ctx_tok = _extract_active_context_tokens(rec)
+                if ctx_tok is not None:
+                    active_context_tokens = ctx_tok
+
+                quota = _extract_provider_quota(rec)
+                if quota is not None:
+                    provider_quota = quota
+
+                if session_project_root is None:
+                    pr = _extract_project_root(rec)
+                    if pr:
+                        session_project_root = pr
+
+                if session_profile is None:
+                    prof = _extract_profile(rec)
+                    if prof:
+                        session_profile = prof
     except OSError:
         pass
 
@@ -147,12 +262,27 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
     estimated_from_chars = total_chars // 4
     # Prefer cumulative max_explicit_tokens when present (Codex logs report running totals),
     # otherwise fall back to explicit sum or char-based estimate.
-    estimated_tokens = max(estimated_from_chars, max_explicit_tokens) if max_explicit_tokens > 0 else max(
-        estimated_from_chars, explicit_tokens_sum
+    lifetime_tokens = int(
+        max(estimated_from_chars, max_explicit_tokens)
+        if max_explicit_tokens > 0
+        else max(estimated_from_chars, explicit_tokens_sum)
+    )
+    estimated_tokens = lifetime_tokens
+
+    active_context_status = "available" if active_context_tokens is not None else "unavailable"
+    resolved_provider_quota = (
+        provider_quota
+        if provider_quota is not None
+        else {"status": "unavailable", "note": "Never estimated"}
     )
 
     idle_minutes = round(max(0.0, (now - last_ts).total_seconds() / 60.0), 1) if last_ts else 0.0
-    is_marathon = bool(estimated_tokens >= threshold or idle_minutes > IDLE_MARATHON_MINUTES)
+    activity_status = _compute_activity_status(idle_minutes)
+    # R06: idle/expired low-token sessions must NOT be flagged as marathons.
+    is_marathon = bool(
+        lifetime_tokens >= threshold
+        or (active_context_tokens is not None and active_context_tokens >= threshold)
+    )
 
     dominant_model = max(model_counts.items(), key=lambda kv: kv[1])[0] if model_counts else "unknown"
     uses_astra = any("astra" in m.lower() for m in model_counts)
@@ -164,6 +294,13 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
         "events": event_count,
         "chars": total_chars,
         "estimated_tokens": estimated_tokens,
+        "active_context_tokens": active_context_tokens,
+        "active_context_status": active_context_status,
+        "lifetime_tokens": lifetime_tokens,
+        "provider_quota": resolved_provider_quota,
+        "activity_status": activity_status,
+        "project_root": session_project_root,
+        "profile": session_profile,
         "idle_minutes": idle_minutes,
         "last_ts": last_ts.isoformat() if last_ts else "",
         "first_ts": first_ts.isoformat() if first_ts else "",
@@ -211,6 +348,8 @@ def scan_sessions(
     root: str | Path | None = None,
     sessions_dir: str | Path | None = None,
     limit: int = 25,
+    project_root: str | Path | None = None,
+    profile: str | None = None,
 ) -> dict[str, Any]:
     """Scan Codex session JSONL files and telemetry.jsonl for marathon/model diagnostics."""
     cfg = load_project_config(root)
@@ -231,14 +370,32 @@ def scan_sessions(
             all_files = []
 
     total_scanned = len(all_files)
-    selected_files = all_files[: max(0, int(limit))]
+    target_root = _normalize_path_str(project_root) if project_root else None
+    target_profile = profile.strip().lower() if isinstance(profile, str) and profile.strip() else None
 
     sessions: list[dict[str, Any]] = []
     model_distribution: dict[str, int] = {}
     warnings: list[str] = []
+    max_items = max(0, int(limit))
 
-    for path in selected_files:
+    for path in all_files:
+        if len(sessions) >= max_items:
+            break
         info = _scan_session_file(path, threshold=threshold, now=now)
+
+        if target_root is not None:
+            session_pr = info.get("project_root")
+            if not session_pr:
+                continue
+            cand = _normalize_path_str(session_pr)
+            if cand != target_root and not cand.startswith(target_root + "/"):
+                continue
+
+        if target_profile is not None:
+            session_prof = info.get("profile")
+            if not session_prof or session_prof.strip().lower() != target_profile:
+                continue
+
         sessions.append(info)
         for model, count in info["model_counts"].items():
             model_distribution[model] = model_distribution.get(model, 0) + count
@@ -246,13 +403,13 @@ def scan_sessions(
         if info["astra_marathon_warning"]:
             warnings.append(
                 f"ASTRA marathon warning: session `{info['session_id']}` "
-                f"({info['estimated_tokens']} est. tokens, idle={info['idle_minutes']}m, "
+                f"({info['lifetime_tokens']} est. tokens, idle={info['idle_minutes']}m, "
                 f"threshold={threshold})"
             )
         elif info["is_marathon"]:
             warnings.append(
                 f"Marathon session: `{info['session_id']}` "
-                f"({info['estimated_tokens']} est. tokens, idle={info['idle_minutes']}m, "
+                f"({info['lifetime_tokens']} est. tokens, idle={info['idle_minutes']}m, "
                 f"threshold={threshold})"
             )
 
@@ -267,4 +424,137 @@ def scan_sessions(
         "model_distribution": model_distribution,
         "warnings": warnings,
         "total_scanned": total_scanned,
+        "matched_count": len(sessions),
+    }
+
+
+def _event_tool_name(event: dict[str, Any]) -> str:
+    for key in ("tool", "tool_name", "name", "event"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return ""
+
+
+def _event_command(event: dict[str, Any]) -> str:
+    for key in ("command", "cmd"):
+        val = event.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    args = event.get("args")
+    if isinstance(args, dict):
+        for key in ("command", "cmd"):
+            val = args.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def _is_filtered_hub_exec(event: dict[str, Any]) -> bool:
+    if _event_tool_name(event) != "hub_exec":
+        return False
+    for flag in ("filtered", "truncated", "compressed", "filter_applied"):
+        if flag in event:
+            return bool(event[flag])
+    omitted = event.get("omitted_lines")
+    if isinstance(omitted, (int, float)) and omitted > 0:
+        return True
+    total = event.get("total_lines")
+    returned = event.get("returned_lines")
+    if isinstance(total, (int, float)) and isinstance(returned, (int, float)) and total > returned:
+        return True
+    return False
+
+
+def _is_full_raw_dump(event: dict[str, Any]) -> bool:
+    if _event_tool_name(event) != "hub_raw":
+        return False
+    if event.get("full_dump") is True or event.get("full") is True:
+        return True
+    if str(event.get("mode", "")).strip().lower() == "full":
+        return True
+    args = event.get("args") if isinstance(event.get("args"), dict) else {}
+    start = event.get("start_line", args.get("start_line"))
+    end = event.get("end_line", args.get("end_line"))
+    max_lines = event.get("max_lines", args.get("max_lines"))
+    return start is None and end is None and max_lines is None
+
+
+def detect_compression_misses(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Detect filtered `hub_exec` calls followed within 2 steps by same command or full `hub_raw` dump."""
+    event_list = [e for e in events if isinstance(e, dict)]
+    filtered_exec_count = 0
+    misses: list[dict[str, Any]] = []
+
+    for i, ev in enumerate(event_list):
+        if not _is_filtered_hub_exec(ev):
+            continue
+        filtered_exec_count += 1
+        cmd = _event_command(ev)
+        upper = min(i + 3, len(event_list))
+        for j in range(i + 1, upper):
+            followup = event_list[j]
+            f_tool = _event_tool_name(followup)
+            f_cmd = _event_command(followup)
+            reason: str | None = None
+            if cmd and f_cmd == cmd and f_tool in ("hub_exec", "bash", "shell", "exec_command", "run_command"):
+                reason = "repeated_command"
+            elif _is_full_raw_dump(followup):
+                reason = "full_raw_dump"
+            if reason is not None:
+                misses.append(
+                    {
+                        "index": i,
+                        "followup_index": j,
+                        "step_gap": j - i,
+                        "command": cmd,
+                        "reason": reason,
+                        "followup_tool": f_tool,
+                    }
+                )
+                break
+
+    miss_count = len(misses)
+    miss_rate = round(miss_count / filtered_exec_count, 4) if filtered_exec_count > 0 else 0.0
+    return {
+        "miss_count": miss_count,
+        "filtered_exec_count": filtered_exec_count,
+        "miss_rate": miss_rate,
+        "misses": misses,
+    }
+
+
+def evaluate_burn_rate(
+    step_tokens: Sequence[int | float],
+    threshold_per_step: float = 12000,
+    repeated_errors: int = 0,
+) -> dict[str, Any]:
+    """Evaluate token burn rate over the last 5 steps and detect repeated error loops."""
+    numeric_tokens = [
+        float(v)
+        for v in step_tokens
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+    ]
+    window = numeric_tokens[-5:]
+    last_5_avg = round(sum(window) / len(window), 2) if window else 0.0
+    burn_exceeded = bool(window) and last_5_avg > threshold_per_step
+    rep_errors = int(repeated_errors)
+    error_loop = rep_errors >= 3
+    runaway_alert = burn_exceeded or error_loop
+
+    reasons: list[str] = []
+    if burn_exceeded:
+        reasons.append("high_burn_rate")
+    if error_loop:
+        reasons.append("repeated_errors")
+
+    return {
+        "runaway_alert": runaway_alert,
+        "last_5_avg": last_5_avg,
+        "window_size": len(window),
+        "threshold_per_step": threshold_per_step,
+        "repeated_errors": rep_errors,
+        "burn_exceeded": burn_exceeded,
+        "error_loop": error_loop,
+        "reasons": reasons,
     }

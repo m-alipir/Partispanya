@@ -18,6 +18,7 @@ from typing import Any
 
 from agent_hub.config import (
     CACHE_TTL_SECONDS,
+    IGNORED_DIRS,
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
     STATE_JSON_FILENAME,
@@ -30,6 +31,8 @@ from agent_hub.config import (
 )
 from agent_hub.skill_loader import list_skills_index, match_skills
 from agent_hub.state_manager import (
+    _atomic_write_text,
+    _safe_read_json,
     load_state,
     render_state_md,
     save_state,
@@ -136,14 +139,14 @@ def _archive_claude_bloat(root: Path, docs_dir: Path) -> bool:
 
     legacy_path = docs_dir / "legacy-instructions.md"
     docs_dir.mkdir(parents=True, exist_ok=True)
-    legacy_path.write_text(content, encoding="utf-8")
+    _atomic_write_text(legacy_path, content)
 
     index_text = _build_claude_index(
         root=root,
         legacy_rel_path=f"{PROJECT_HUB_DIR}/docs/legacy-instructions.md",
         original_lines=original_lines,
     )
-    claude_path.write_text(index_text, encoding="utf-8")
+    _atomic_write_text(claude_path, index_text)
     return True
 
 
@@ -164,42 +167,39 @@ def init_project(root: str | Path = ".", archive_bloat: bool = False) -> dict[st
 
     manifest_data = detected.to_manifest_dict()
     if manifest_file.is_file():
-        try:
-            existing = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if isinstance(existing, dict):
-                merged = dict(manifest_data)
-                merged.update(existing)
-                merged["roles"] = normalize_role_matrix(existing.get("roles"))
-                manifest_data = merged
-        except (OSError, ValueError):
-            pass
+        existing = _safe_read_json(manifest_file, None)
+        if isinstance(existing, dict):
+            merged = dict(manifest_data)
+            merged.update(existing)
+            merged["roles"] = normalize_role_matrix(existing.get("roles"))
+            manifest_data = merged
     else:
         created.append(f"{PROJECT_HUB_DIR}/{MANIFEST_FILENAME}")
 
     if manifest_data.get("last_activity_ts") is None:
         manifest_data["last_activity_ts"] = time.time()
 
-    manifest_file.write_text(
+    _atomic_write_text(
+        manifest_file,
         json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
     )
 
     arch_file = hub_dir / "arch.md"
     if not arch_file.is_file():
-        arch_file.write_text(
+        _atomic_write_text(
+            arch_file,
             _default_arch_md(
                 root=root_path,
                 tier=detected.tier,
                 source_count=detected.source_file_count,
                 is_game=detected.is_game_project,
             ),
-            encoding="utf-8",
         )
         created.append(f"{PROJECT_HUB_DIR}/arch.md")
 
     tasks_file = hub_dir / "tasks.md"
     if not tasks_file.is_file():
-        tasks_file.write_text(_default_tasks_md(), encoding="utf-8")
+        _atomic_write_text(tasks_file, _default_tasks_md())
         created.append(f"{PROJECT_HUB_DIR}/tasks.md")
 
     state_json_file = hub_dir / STATE_JSON_FILENAME
@@ -232,10 +232,7 @@ def _load_registry_entries() -> list[dict[str, Any]]:
     registry_path = get_registry_path()
     if not registry_path.is_file():
         return []
-    try:
-        raw = json.loads(registry_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return []
+    raw = _safe_read_json(registry_path, None)
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict)]
     if isinstance(raw, dict):
@@ -247,12 +244,10 @@ def _load_registry_entries() -> list[dict[str, Any]]:
 
 def _save_registry_entries(entries: list[dict[str, Any]]) -> None:
     registry_path = get_registry_path()
-    registry_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"version": 1, "projects": entries}
-    registry_path.write_text(
+    _atomic_write_text(
+        registry_path,
         json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-        newline="\n",
     )
 
 
@@ -337,7 +332,115 @@ def _sync_arch_md_with_block(arch_path: Path, root: Path, block: str) -> None:
         cfg = load_project_config(root)
         base = _default_arch_md(root, cfg.tier, cfg.source_file_count, cfg.is_game_project)
         updated = base.rstrip() + "\n\n" + block + "\n"
-    arch_path.write_text(updated, encoding="utf-8", newline="\n")
+    _atomic_write_text(arch_path, updated)
+
+
+_BENIGN_GRAPHIFY_WARNINGS: tuple[str, ...] = (
+    "skill dir exists but skill.md is missing",
+)
+
+
+def _filter_graphify_stderr(raw: str) -> str:
+    """Drop known benign stderr warnings from graphify CLI output."""
+    kept: list[str] = []
+    for line in (raw or "").splitlines():
+        lowered = line.strip().lower()
+        if not lowered:
+            continue
+        if any(marker in lowered for marker in _BENIGN_GRAPHIFY_WARNINGS):
+            continue
+        kept.append(line.strip())
+    return "\n".join(kept)
+
+
+def check_graphify_health(root: str | Path = ".") -> dict[str, Any]:
+    """Check `graphify-out/graph.json` integrity and staleness vs `src/` mtimes."""
+    root_path = Path(root).expanduser().resolve()
+    out_dir = _graphify_out_dir(root_path)
+    graph_path = out_dir / "graph.json"
+    cli = shutil.which("graphify")
+
+    if not graph_path.is_file():
+        return {
+            "status": "UNAVAILABLE",
+            "graph_path": str(graph_path),
+            "has_graph": False,
+            "node_count": 0,
+            "edge_count": 0,
+            "stale": True,
+            "graph_mtime": None,
+            "newest_src_file": None,
+            "newest_src_mtime": None,
+            "graphify_cli": cli,
+            "error": "graphify-out/graph.json missing",
+        }
+
+    try:
+        graph_mtime = graph_path.stat().st_mtime
+    except OSError as exc:
+        return {
+            "status": "DEGRADED",
+            "graph_path": str(graph_path),
+            "has_graph": True,
+            "node_count": 0,
+            "edge_count": 0,
+            "stale": True,
+            "graph_mtime": None,
+            "newest_src_file": None,
+            "newest_src_mtime": None,
+            "graphify_cli": cli,
+            "error": f"stat failed: {exc}",
+        }
+
+    data = _safe_read_json(graph_path, None)
+    if not isinstance(data, dict):
+        return {
+            "status": "DEGRADED",
+            "graph_path": str(graph_path),
+            "has_graph": True,
+            "node_count": 0,
+            "edge_count": 0,
+            "stale": True,
+            "graph_mtime": graph_mtime,
+            "newest_src_file": None,
+            "newest_src_mtime": None,
+            "graphify_cli": cli,
+            "error": "unreadable graph.json",
+        }
+
+    node_count = len(data.get("nodes") or [])
+    edge_count = len(data.get("links") or data.get("edges") or [])
+
+    newest_src_file: str | None = None
+    newest_src_mtime: float | None = None
+    src_dir = root_path / "src"
+    if src_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(src_dir):
+            dirnames[:] = [d for d in dirnames if d not in IGNORED_DIRS]
+            for fname in filenames:
+                fpath = Path(dirpath) / fname
+                try:
+                    mtime = fpath.stat().st_mtime
+                except OSError:
+                    continue
+                if newest_src_mtime is None or mtime > newest_src_mtime:
+                    newest_src_mtime = mtime
+                    newest_src_file = str(fpath.relative_to(root_path))
+
+    stale = bool(newest_src_mtime is not None and newest_src_mtime > graph_mtime)
+    return {
+        "status": "DEGRADED" if stale else "AVAILABLE",
+        "graph_path": str(graph_path),
+        "has_graph": True,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "stale": stale,
+        "graph_mtime": graph_mtime,
+        "newest_src_file": newest_src_file,
+        "newest_src_mtime": newest_src_mtime,
+        "graphify_cli": cli,
+        "error": None,
+    }
 
 
 def refresh_graphify(root: str | Path = ".") -> dict[str, Any]:
@@ -368,7 +471,8 @@ def refresh_graphify(root: str | Path = ".") -> dict[str, Any]:
             cli_ran = True
             cli_returncode = proc.returncode
             if proc.returncode != 0:
-                stderr = (proc.stderr or proc.stdout or "").strip()
+                filtered_stderr = _filter_graphify_stderr(proc.stderr or "")
+                stderr = (filtered_stderr or (proc.stdout or "")).strip()
                 error = stderr[:300] if stderr else f"graphify exited with code {proc.returncode}"
         except (OSError, subprocess.SubprocessError) as exc:
             error = f"graphify invocation failed: {exc}"
@@ -380,12 +484,12 @@ def refresh_graphify(root: str | Path = ".") -> dict[str, Any]:
     report_text = ""
 
     if has_graph:
-        try:
-            data = json.loads(graph_path.read_text(encoding="utf-8"))
+        data = _safe_read_json(graph_path, None)
+        if isinstance(data, dict):
             node_count = len(data.get("nodes") or [])
             edge_count = len(data.get("links") or data.get("edges") or [])
-        except (OSError, ValueError) as exc:
-            error = error or f"unreadable graph.json: {exc}"
+        else:
+            error = error or "unreadable graph.json"
 
     if has_report:
         try:
@@ -426,16 +530,16 @@ def touch_activity(root: str | Path = ".") -> None:
     manifest_file = _manifest_path(root_path)
     if not manifest_file.is_file():
         return
+    data = _safe_read_json(manifest_file, None)
+    if not isinstance(data, dict):
+        return
+    data["last_activity_ts"] = time.time()
     try:
-        data = json.loads(manifest_file.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return
-        data["last_activity_ts"] = time.time()
-        manifest_file.write_text(
+        _atomic_write_text(
+            manifest_file,
             json.dumps(data, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
         )
-    except (OSError, ValueError):
+    except OSError:
         return
 
 
@@ -481,14 +585,13 @@ def _graph_stats_line(out_dir: Path) -> str:
     graph_path = out_dir / "graph.json"
     if not graph_path.is_file():
         return "Graph: not built (`graphify-out/graph.json` missing)"
-    try:
-        data = json.loads(graph_path.read_text(encoding="utf-8"))
-        nodes = data.get("nodes") or []
-        edges = data.get("links") or data.get("edges") or []
-        report_flag = "yes" if (out_dir / "GRAPH_REPORT.md").is_file() else "no"
-        return f"Graph: {len(nodes)} nodes, {len(edges)} edges (report: {report_flag})"
-    except (OSError, ValueError):
+    data = _safe_read_json(graph_path, None)
+    if not isinstance(data, dict):
         return "Graph: unreadable `graphify-out/graph.json`"
+    nodes = data.get("nodes") or []
+    edges = data.get("links") or data.get("edges") or []
+    report_flag = "yes" if (out_dir / "GRAPH_REPORT.md").is_file() else "no"
+    return f"Graph: {len(nodes)} nodes, {len(edges)} edges (report: {report_flag})"
 
 
 def _run_graphify_cli_query(graph_path: Path, query: str) -> str | None:
@@ -684,10 +787,10 @@ def _handle_tasks(root: Path, tier: str, task_update: str | None) -> dict[str, A
         hub_dir.mkdir(parents=True, exist_ok=True)
         update = task_update.strip()
         if not tasks_path.is_file():
-            tasks_path.write_text(_default_tasks_md() + f"\n- {update}\n", encoding="utf-8")
+            _atomic_write_text(tasks_path, _default_tasks_md() + f"\n- {update}\n")
         else:
             existing = tasks_path.read_text(encoding="utf-8", errors="replace").rstrip()
-            tasks_path.write_text(f"{existing}\n{update}\n", encoding="utf-8")
+            _atomic_write_text(tasks_path, f"{existing}\n{update}\n")
         touch_activity(root)
 
     if not tasks_path.is_file():
