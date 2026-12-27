@@ -13,25 +13,25 @@
 
 <br />
 
-<p align="center"><sub><strong>Synthetic micro-benchmarks</strong> (<code>scripts/benchmark.py</code> — see live-session Net ROI below)</sub></p>
+<p align="center"><sub><strong>Real-world telemetry</strong> across 1,610 live MCP calls &amp; 4,805 hook events (Antigravity + Codex)</sub></p>
 
 <table>
   <tr>
     <td align="center" width="25%">
-      <h1>99.1%</h1>
-      <sub><strong><code>hub_read</code> Cache Savings</strong><br />6,482 → 59 chars (1,620 → 15 est. tokens)</sub>
+      <h1>59.5%</h1>
+      <sub><strong>Live Net Savings</strong><br />25.1M → 10.2M chars (~3.74M est. tokens) · 422 chars refetched</sub>
     </td>
     <td align="center" width="25%">
-      <h1>90.2%</h1>
-      <sub><strong><code>hub_exec</code> Filter Savings</strong><br />11,938 → 1,170 chars across pip, build &amp; JSON</sub>
+      <h1>65.5%</h1>
+      <sub><strong><code>hub_exec</code> Live Savings</strong><br />944 calls · 4.92M → 1.72M chars · <code>hub_search</code> 83.3%</sub>
     </td>
     <td align="center" width="25%">
-      <h1>1.15 ms</h1>
-      <sub><strong><code>signal_native</code> Routing</strong><br />avg over 100 runs · min 0.756 ms</sub>
+      <h1>172 Blocked</h1>
+      <sub><strong>Hook Guardrails</strong><br />4,805 events · 5.0 ms p50 · +12 capped, 2 bounced</sub>
     </td>
     <td align="center" width="25%">
       <h1>5 Tools</h1>
-      <sub><strong>Fixed MCP Surface</strong><br />Prompt-cache safe · zero tool bloat</sub>
+      <sub><strong>Fixed MCP Surface</strong><br />Prompt-cache safe · 1.15 ms <code>signal_native</code> routing</sub>
     </td>
   </tr>
 </table>
@@ -200,7 +200,20 @@ Run `hub ui` to open the lightweight local Starlette panel (no background daemon
 
 ## Reproduce Benchmarks & Tests
 
-All headline metrics above are **synthetic micro-benchmarks** generated directly by [`scripts/benchmark.py`](scripts/benchmark.py) on real code paths with zero network calls. For real-world accounting, live-session **Net ROI** is computed via `compute_net_roi`, which subtracts any `hub_raw` refetch characters from gross filter/cache savings.
+Headline metrics above come from **real-world multi-project telemetry** (1,610 live MCP calls and 4,805 hook events across active Antigravity + Codex sessions). Live **Net ROI** is computed via `compute_net_roi`, which subtracts any `hub_raw` refetch characters from gross filter/cache savings.
+
+### Real-World Telemetry Breakdown
+
+| Tool | Calls | Raw | After | Net Saved |
+| :--- | ---: | ---: | ---: | ---: |
+| `hub_read` | 488 | 19.38M chars | 8.31M chars | **57.1%** |
+| `hub_exec` | 944 | 4.92M chars | 1.72M chars | **65.5%** |
+| `hub_search` | 129 | 694K chars | 120K chars | **83.3%** |
+| `hub_project` | 46 | 80K chars | 51K chars | **36.2%** |
+| `hub_raw` | 3 | — | 422 chars refetched | *refetch* |
+| **Total Net ROI** | **1,610** | **25.14M chars** | **10.20M chars** | **59.5% net** (~3.74M est. tokens at 4 chars/tok) |
+
+> **Hook Guardrails:** 4,805 events (176 `SessionStart`, 504 `Stop`, 1,438 `PreToolUse`) · 172 blocked (`unbounded-rg` 82, `chained-file-read` 64, `orchestrator-lock` 15, etc.) · 5.0 ms p50 latency.
 
 ```bash
 # Re-run synthetic micro-benchmarks on your machine
@@ -211,7 +224,8 @@ python scripts/benchmark.py --json
 pytest tests/test_e2e.py -q
 ```
 
-Measured synthetic micro-benchmark breakdown from `scripts/benchmark.py --json`:
+<details>
+<summary>Reproducible Synthetic Micro-Benchmarks (<code>scripts/benchmark.py --json</code>)</summary>
 
 | Benchmark | Raw | After | Saved |
 | :--- | ---: | ---: | ---: |
@@ -221,5 +235,7 @@ Measured synthetic micro-benchmark breakdown from `scripts/benchmark.py --json`:
 | `hub_exec` (80-item JSON dump) | 6,159 chars | 887 chars | **85.6%** |
 | `hub_exec` total | 11,938 chars | 1,170 chars | **90.2%** |
 | `signal_native` routing (100 runs) | — | **1.15 ms avg** (min 0.756 ms) | **deterministic** |
+
+</details>
 
 Licensed under the [MIT License](LICENSE).

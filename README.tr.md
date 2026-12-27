@@ -13,25 +13,25 @@
 
 <br />
 
-<p align="center"><sub><strong>Sentetik mikro-benchmarklar</strong> (<code>scripts/benchmark.py</code> — canlı oturum Net ROI hesabı aşağıdadır)</sub></p>
+<p align="center"><sub><strong>Gerçek dünya telemetrisi</strong> — 1,610 canlı MCP çağrısı ve 4,805 hook olayı (Antigravity + Codex)</sub></p>
 
 <table>
   <tr>
     <td align="center" width="25%">
-      <h1>99.1%</h1>
-      <sub><strong><code>hub_read</code> Önbellek Tasarrufu</strong><br />6,482 → 59 kr (1,620 → 15 tahm. token)</sub>
+      <h1>%59.5</h1>
+      <sub><strong>Canlı Net Tasarruf</strong><br />25.1M → 10.2M kr (~3.74M tahm. token) · 422 kr tekrar çekim</sub>
     </td>
     <td align="center" width="25%">
-      <h1>90.2%</h1>
-      <sub><strong><code>hub_exec</code> Filtre Tasarrufu</strong><br />11,938 → 1,170 kr (pip, build &amp; JSON)</sub>
+      <h1>%65.5</h1>
+      <sub><strong><code>hub_exec</code> Canlı Tasarrufu</strong><br />944 çağrı · 4.92M → 1.72M kr · <code>hub_search</code> %83.3</sub>
     </td>
     <td align="center" width="25%">
-      <h1>1.15 ms</h1>
-      <sub><strong><code>signal_native</code> Yönlendirme</strong><br />100 çalıştırma ort. · min 0.756 ms</sub>
+      <h1>172 Engel</h1>
+      <sub><strong>Hook Koruma Kalkanı</strong><br />4,805 olay · 5.0 ms p50 · +12 tavan, 2 sekme</sub>
     </td>
     <td align="center" width="25%">
       <h1>5 Araç</h1>
-      <sub><strong>Sabit MCP Yüzeyi</strong><br />Prompt-cache dostu · sıfır araç şişmesi</sub>
+      <sub><strong>Sabit MCP Yüzeyi</strong><br />Prompt-cache dostu · 1.15 ms <code>signal_native</code> yönlendirme</sub>
     </td>
   </tr>
 </table>
@@ -200,7 +200,20 @@ hub worktree clean t1-api            # worktree ve geçici dalı siler
 
 ## Benchmark ve Testleri Yeniden Çalıştırma
 
-Yukarıdaki tüm rakamlar [`scripts/benchmark.py`](scripts/benchmark.py) ile sıfır ağ çağrısıyla doğrudan bu repodan ölçülmüş **sentetik mikro-benchmark** sonuçlarıdır. Gerçek oturum muhasebesi için canlı **Net ROI**, `compute_net_roi` ile hesaplanır ve brüt filtre/cache tasarrufundan `hub_raw` tekrar-çekim karakterleri düşülür.
+Yukarıdaki ana metrikler, aktif Antigravity + Codex oturumlarından elde edilen **gerçek dünya çoklu-proje telemetrisine** (1,610 canlı MCP çağrısı ve 4,805 hook olayı) dayanmaktadır. Canlı **Net ROI**, `compute_net_roi` ile hesaplanır ve brüt filtre/cache tasarrufundan `hub_raw` tekrar-çekim karakterleri düşülür.
+
+### Gerçek Dünya Telemetri Kırılımı
+
+| Araç | Çağrı | Ham | Sonrası | Net Tasarruf |
+| :--- | ---: | ---: | ---: | ---: |
+| `hub_read` | 488 | 19.38M kr | 8.31M kr | **%57.1** |
+| `hub_exec` | 944 | 4.92M kr | 1.72M kr | **%65.5** |
+| `hub_search` | 129 | 694K kr | 120K kr | **%83.3** |
+| `hub_project` | 46 | 80K kr | 51K kr | **%36.2** |
+| `hub_raw` | 3 | — | 422 kr tekrar çekim | *tekrar çekim* |
+| **Toplam Net ROI** | **1,610** | **25.14M kr** | **10.20M kr** | **%59.5 net** (~3.74M tahm. token, 4 kr/tok) |
+
+> **Hook Koruma Kalkanı:** 4,805 olay (176 `SessionStart`, 504 `Stop`, 1,438 `PreToolUse`) · 172 engelleme (`unbounded-rg` 82, `chained-file-read` 64, `orchestrator-lock` 15 vb.) · 5.0 ms p50 gecikme.
 
 ```bash
 # Sentetik mikro-benchmark'ları kendi makinenizde yeniden ölçün
@@ -211,7 +224,8 @@ python scripts/benchmark.py --json
 pytest tests/test_e2e.py -q
 ```
 
-`scripts/benchmark.py --json` sentetik mikro-benchmark ölçüm kırılımı:
+<details>
+<summary>Yeniden Üretilebilir Sentetik Mikro-Benchmarklar (<code>scripts/benchmark.py --json</code>)</summary>
 
 | Benchmark | Ham | Filtrelenmiş | Tasarruf |
 | :--- | ---: | ---: | ---: |
@@ -221,5 +235,7 @@ pytest tests/test_e2e.py -q
 | `hub_exec` (80 öğeli JSON çıktısı) | 6,159 kr | 887 kr | **%85.6** |
 | `hub_exec` toplam | 11,938 kr | 1,170 kr | **%90.2** |
 | `signal_native` yönlendirme (100 tur) | — | **1.15 ms ort.** (min 0.756 ms) | **deterministik** |
+
+</details>
 
 [MIT Lisansı](LICENSE) ile sunulur.
