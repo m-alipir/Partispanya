@@ -25,6 +25,7 @@ from agent_hub.config import (
     PROJECT_HUB_DIR,
     STATE_JSON_FILENAME,
     STATE_MD_FILENAME,
+    TIER_PRESETS,
     detect_project_tier,
     get_hub_home,
     get_registry_path,
@@ -32,6 +33,7 @@ from agent_hub.config import (
     load_project_config,
     normalize_path,
     normalize_role_matrix,
+    validate_max_workers,
 )
 from agent_hub.presets import DEFAULT_PRESET, DEFAULT_ROLES
 from agent_hub.skill_loader import list_skills_index, match_skills
@@ -249,6 +251,27 @@ def _apply_additive_manifest_defaults(manifest_data: dict[str, Any]) -> list[str
         manifest_data["session_start_mode"] = "passive_brief"
         added_fields.append("session_start_mode")
 
+    tier_val = str(manifest_data.get("tier") or "small")
+    tier_preset = TIER_PRESETS.get(tier_val, TIER_PRESETS["small"])  # type: ignore[arg-type]
+    raw_limits = manifest_data.get("limits")
+    if isinstance(raw_limits, dict) and "max_parallel_workers_cap" not in raw_limits:
+        updated_limits = dict(raw_limits)
+        updated_limits["max_parallel_workers_cap"] = tier_preset.max_parallel_workers_cap
+        manifest_data["limits"] = updated_limits
+        added_fields.append("limits.max_parallel_workers_cap")
+
+    raw_hard = manifest_data.get("user_hard_limits")
+    if not isinstance(raw_hard, dict):
+        manifest_data["user_hard_limits"] = {
+            "max_parallel_workers_cap": tier_preset.max_parallel_workers_cap,
+        }
+        added_fields.append("user_hard_limits.max_parallel_workers_cap")
+    elif "max_parallel_workers_cap" not in raw_hard:
+        updated_hard = dict(raw_hard)
+        updated_hard["max_parallel_workers_cap"] = tier_preset.max_parallel_workers_cap
+        manifest_data["user_hard_limits"] = updated_hard
+        added_fields.append("user_hard_limits.max_parallel_workers_cap")
+
     raw_policies = manifest_data.get("role_policies")
     if not isinstance(raw_policies, dict):
         manifest_data["role_policies"] = {"researcher": copy.deepcopy(DEFAULT_ROLES["researcher"])}
@@ -267,6 +290,8 @@ def init_project(
     archive_bloat: bool = False,
     local_only: bool | None = None,
     upgrade: bool = False,
+    max_workers: int | None = None,
+    sync_codex: bool | None = None,
 ) -> dict[str, Any]:
     """Initialize `.agent-hub/` directory and optional CLAUDE.md bloat archiving.
 
@@ -313,6 +338,15 @@ def init_project(
 
     if manifest_data.get("last_activity_ts") is None:
         manifest_data["last_activity_ts"] = time.time()
+
+    if max_workers is not None:
+        cap_val = validate_max_workers(max_workers)
+        limits_dict = dict(manifest_data.get("limits") or {})
+        limits_dict["max_parallel_workers_cap"] = cap_val
+        manifest_data["limits"] = limits_dict
+        hard_dict = dict(manifest_data.get("user_hard_limits") or {})
+        hard_dict["max_parallel_workers_cap"] = cap_val
+        manifest_data["user_hard_limits"] = hard_dict
 
     _atomic_write_text(
         manifest_file,
@@ -369,10 +403,37 @@ def init_project(
     register_project(root_path)
 
     resolved_tier = str(manifest_data.get("tier") or detected.tier)
+    default_cap = TIER_PRESETS.get(resolved_tier, TIER_PRESETS["small"]).max_parallel_workers_cap  # type: ignore[arg-type]
+    raw_hard = manifest_data.get("user_hard_limits") if isinstance(manifest_data.get("user_hard_limits"), dict) else {}
+    raw_limits = manifest_data.get("limits") if isinstance(manifest_data.get("limits"), dict) else {}
+    effective_cap = int(
+        raw_hard.get(
+            "max_parallel_workers_cap",
+            raw_limits.get("max_parallel_workers_cap", default_cap),
+        )
+    )
+
+    codex_installed = shutil.which("codex") is not None or (Path.home() / ".codex").is_dir()
+    should_sync_codex = (
+        bool(sync_codex)
+        if sync_codex is not None
+        else (max_workers is not None or codex_installed)
+    )
+    codex_sync_result: dict[str, Any] | None = None
+    if should_sync_codex:
+        from agent_hub.sync_manager import sync_project_codex_concurrency
+
+        codex_sync_result = sync_project_codex_concurrency(
+            root_path,
+            effective_cap,
+            local_only=effective_local_only,
+        )
+
     return {
         "root": str(root_path),
         "hub_dir": str(hub_dir),
         "tier": resolved_tier,
+        "max_parallel_workers_cap": effective_cap,
         "source_file_count": int(manifest_data.get("source_file_count", detected.source_file_count)),
         "is_game_project": bool(manifest_data.get("is_game_project", detected.is_game_project)),
         "created": created,
@@ -383,6 +444,7 @@ def init_project(
         "local_only": effective_local_only,
         "local_excluded": local_excluded,
         "git_exclude_path": exclude_result.get("exclude_path") if exclude_result else None,
+        "codex_sync": codex_sync_result,
     }
 
 

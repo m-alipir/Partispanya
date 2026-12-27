@@ -224,6 +224,7 @@ class TierLimits:
     read_max_lines: int
     exec_max_chars: int
     search_max_chars: int
+    max_parallel_workers_cap: int = 3
 
 
 TIER_PRESETS: dict[TierName, TierLimits] = {
@@ -232,18 +233,21 @@ TIER_PRESETS: dict[TierName, TierLimits] = {
         read_max_lines=120,
         exec_max_chars=4_000,
         search_max_chars=4_000,
+        max_parallel_workers_cap=3,
     ),
     "medium": TierLimits(
         tier="medium",
         read_max_lines=180,
         exec_max_chars=8_000,
         search_max_chars=8_000,
+        max_parallel_workers_cap=6,
     ),
     "large": TierLimits(
         tier="large",
         read_max_lines=260,
         exec_max_chars=14_000,
         search_max_chars=14_000,
+        max_parallel_workers_cap=10,
     ),
 }
 
@@ -270,6 +274,9 @@ class ProjectConfig:
             "root": str(self.root),
             "tier": self.tier,
             "limits": asdict(self.limits),
+            "user_hard_limits": {
+                "max_parallel_workers_cap": self.limits.max_parallel_workers_cap,
+            },
             "source_file_count": self.source_file_count,
             "is_game_project": self.is_game_project,
             "created_at": self.created_at or datetime.now(timezone.utc).isoformat(),
@@ -529,31 +536,147 @@ def unignore_project(root: str | Path) -> dict[str, Any]:
     return save_global_config(cfg)
 
 
-def set_project_tier(root: str | Path, tier: TierName) -> ProjectConfig:
+def validate_max_workers(max_workers: int) -> int:
+    """Validate parallel sub-agent worker cap (1..16)."""
+    if isinstance(max_workers, bool):
+        raise ValueError("max_workers must be an integer between 1 and 16.")
+    try:
+        value = int(max_workers)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_workers must be an integer between 1 and 16.") from exc
+    if value < 1 or value > 16:
+        raise ValueError(f"max_workers must be between 1 and 16 (got {value}).")
+    return value
+
+
+def set_project_tier(
+    root: str | Path,
+    tier: TierName,
+    sync_codex: bool | None = None,
+    local_only: bool = False,
+) -> ProjectConfig:
     """Persist an explicit project tier override into .agent-hub/manifest.json."""
     if tier not in TIER_PRESETS:
         raise ValueError(f"Unsupported tier: {tier!r}. Expected one of {list(TIER_PRESETS)}.")
     root_path = Path(root).expanduser().resolve()
     current = load_project_config(root_path)
-    updated = ProjectConfig(
-        root=root_path,
-        tier=tier,
-        limits=TIER_PRESETS[tier],
-        source_file_count=current.source_file_count,
-        is_game_project=current.is_game_project,
-        created_at=current.created_at or datetime.now(timezone.utc).isoformat(),
-        last_activity_ts=current.last_activity_ts,
-        roles=current.resolved_roles(),
-    )
+    new_limits = TIER_PRESETS[tier]
     hub_dir = root_path / PROJECT_HUB_DIR
     hub_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = hub_dir / MANIFEST_FILENAME
+
+    manifest_data: dict[str, Any]
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError, TypeError):
+            manifest_data = {}
+    else:
+        manifest_data = current.to_manifest_dict()
+
+    manifest_data.setdefault("version", 2)
+    manifest_data["root"] = str(root_path)
+    manifest_data["tier"] = tier
+    manifest_data["limits"] = asdict(new_limits)
+    manifest_data["source_file_count"] = current.source_file_count
+    manifest_data["is_game_project"] = current.is_game_project
+    manifest_data.setdefault("created_at", current.created_at or datetime.now(timezone.utc).isoformat())
+    if current.last_activity_ts is not None:
+        manifest_data["last_activity_ts"] = current.last_activity_ts
+    if "roles" not in manifest_data:
+        manifest_data["roles"] = current.resolved_roles()
+    manifest_data["session_token_threshold"] = get_session_token_threshold(tier)
+
+    raw_hard = manifest_data.get("user_hard_limits")
+    hard_limits = dict(raw_hard) if isinstance(raw_hard, dict) else {}
+    hard_limits["max_parallel_workers_cap"] = new_limits.max_parallel_workers_cap
+    manifest_data["user_hard_limits"] = hard_limits
+
     manifest_path.write_text(
-        json.dumps(updated.to_manifest_dict(), indent=2, ensure_ascii=False) + "\n",
+        json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
         newline="\n",
     )
-    return updated
+
+    should_sync = (
+        bool(sync_codex)
+        if sync_codex is not None
+        else (root_path / ".codex" / "config.toml").is_file()
+    )
+    if should_sync:
+        from agent_hub.sync_manager import sync_project_codex_concurrency
+
+        sync_project_codex_concurrency(
+            root_path,
+            new_limits.max_parallel_workers_cap,
+            local_only=local_only,
+        )
+
+    return load_project_config(root_path)
+
+
+def set_project_max_workers(
+    project_root: str | Path,
+    max_workers: int,
+    sync_codex: bool = True,
+    local_only: bool = False,
+) -> ProjectConfig:
+    """Persist user-controlled `max_parallel_workers_cap` (1..16) into manifest.json.
+
+    Preserves existing `roles`, `preset`, and all other manifest fields.
+    Optionally syncs `<project_root>/.codex/config.toml` with
+    `[agents]\\nmax_concurrent_threads_per_session = <max_workers>`.
+    """
+    value = validate_max_workers(max_workers)
+    root_path = Path(project_root).expanduser().resolve()
+    current = load_project_config(root_path)
+    hub_dir = root_path / PROJECT_HUB_DIR
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = hub_dir / MANIFEST_FILENAME
+
+    manifest_data: dict[str, Any]
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError, TypeError):
+            manifest_data = {}
+    else:
+        manifest_data = current.to_manifest_dict()
+
+    manifest_data.setdefault("version", 2)
+    manifest_data.setdefault("root", str(root_path))
+    manifest_data.setdefault("tier", current.tier)
+    raw_limits = manifest_data.get("limits")
+    limits_dict = dict(raw_limits) if isinstance(raw_limits, dict) else asdict(current.limits)
+    limits_dict["max_parallel_workers_cap"] = value
+    manifest_data["limits"] = limits_dict
+
+    raw_hard = manifest_data.get("user_hard_limits")
+    hard_limits = dict(raw_hard) if isinstance(raw_hard, dict) else {}
+    hard_limits["max_parallel_workers_cap"] = value
+    manifest_data["user_hard_limits"] = hard_limits
+
+    if "roles" not in manifest_data:
+        manifest_data["roles"] = current.resolved_roles()
+    manifest_data.setdefault("source_file_count", current.source_file_count)
+    manifest_data.setdefault("is_game_project", current.is_game_project)
+    manifest_data.setdefault("created_at", current.created_at or datetime.now(timezone.utc).isoformat())
+    manifest_data.setdefault("session_token_threshold", get_session_token_threshold(current.tier))
+
+    manifest_path.write_text(
+        json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    if sync_codex:
+        from agent_hub.sync_manager import sync_project_codex_concurrency
+
+        sync_project_codex_concurrency(root_path, value, local_only=local_only)
+
+    return load_project_config(root_path)
 
 
 def get_project_roles(root: str | Path | None = None) -> dict[str, dict[str, RoleValue]]:
@@ -754,12 +877,22 @@ def load_project_config(root: str | Path | None = None) -> ProjectConfig:
                 tier_val = "small"
             tier: TierName = tier_val
             raw_limits = data.get("limits") or {}
+            raw_hard = data.get("user_hard_limits") if isinstance(data.get("user_hard_limits"), dict) else {}
             preset = TIER_PRESETS[tier]
+            raw_cap = raw_limits.get(
+                "max_parallel_workers_cap",
+                raw_hard.get("max_parallel_workers_cap", preset.max_parallel_workers_cap),
+            )
+            try:
+                cap_val = max(1, min(16, int(raw_cap)))
+            except (TypeError, ValueError):
+                cap_val = preset.max_parallel_workers_cap
             limits = TierLimits(
                 tier=tier,
                 read_max_lines=int(raw_limits.get("read_max_lines", preset.read_max_lines)),
                 exec_max_chars=int(raw_limits.get("exec_max_chars", preset.exec_max_chars)),
                 search_max_chars=int(raw_limits.get("search_max_chars", preset.search_max_chars)),
+                max_parallel_workers_cap=cap_val,
             )
             return ProjectConfig(
                 root=root_path,

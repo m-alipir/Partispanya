@@ -34,7 +34,9 @@ from agent_hub.config import (
     get_telemetry_log_path,
     load_project_config,
     set_project_roles,
+    set_project_max_workers,
     set_project_tier,
+    validate_max_workers,
 )
 from agent_hub.session_xray import scan_sessions
 from agent_hub.updater import check_for_updates
@@ -153,14 +155,28 @@ def _enrich_project_entry(entry: dict[str, Any]) -> dict[str, Any]:
             out.setdefault("tier", manifest.get("tier", "small"))
             out.setdefault("source_file_count", manifest.get("source_file_count", 0))
             out.setdefault("last_activity_ts", manifest.get("last_activity_ts"))
+            tier_name = str(out.get("tier") or "small")
+            default_cap = TIER_PRESETS.get(tier_name, TIER_PRESETS["small"]).max_parallel_workers_cap  # type: ignore[arg-type]
+            raw_hard = manifest.get("user_hard_limits") if isinstance(manifest.get("user_hard_limits"), dict) else {}
+            raw_limits = manifest.get("limits") if isinstance(manifest.get("limits"), dict) else {}
+            out.setdefault(
+                "max_parallel_workers_cap",
+                raw_hard.get("max_parallel_workers_cap", raw_limits.get("max_parallel_workers_cap", default_cap)),
+            )
 
     if "tier" not in out:
         try:
             cfg = load_project_config(root)
             out["tier"] = cfg.tier
+            out.setdefault("max_parallel_workers_cap", cfg.limits.max_parallel_workers_cap)
             out.setdefault("source_file_count", cfg.source_file_count)
         except Exception:
             out["tier"] = "small"
+    if "max_parallel_workers_cap" not in out:
+        tier_name = str(out.get("tier") or "small")
+        out["max_parallel_workers_cap"] = TIER_PRESETS.get(
+            tier_name, TIER_PRESETS["small"]  # type: ignore[arg-type]
+        ).max_parallel_workers_cap
 
     if "tasks_summary" not in out:
         tasks_path = root / PROJECT_HUB_DIR / "tasks.md"
@@ -411,7 +427,36 @@ async def handle_set_project_tier(request: Request) -> JSONResponse:
                 "ok": True,
                 "root": str(updated.root),
                 "tier": updated.tier,
+                "max_parallel_workers_cap": updated.limits.max_parallel_workers_cap,
                 "source_file_count": updated.source_file_count,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_set_project_limits(request: Request) -> JSONResponse:
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    if not root or "max_workers" not in body:
+        return JSONResponse(
+            {"ok": False, "error": "Geçersiz istek. 'root' ve 'max_workers' (1-16) gerekli."},
+            status_code=400,
+        )
+    try:
+        max_workers = validate_max_workers(body.get("max_workers"))
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    try:
+        updated = set_project_max_workers(root, max_workers, sync_codex=True)
+        _safe_register_project(updated.root)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(updated.root),
+                "tier": updated.tier,
+                "max_parallel_workers_cap": updated.limits.max_parallel_workers_cap,
+                "codex_config_path": str(updated.root / ".codex" / "config.toml"),
             }
         )
     except Exception as exc:
@@ -831,6 +876,7 @@ def create_app() -> Starlette:
         Route("/api/stats", handle_stats, methods=["GET"]),
         Route("/api/projects", handle_list_projects, methods=["GET"]),
         Route("/api/projects/tier", handle_set_project_tier, methods=["POST"]),
+        Route("/api/projects/limits", handle_set_project_limits, methods=["POST"]),
         Route("/api/projects/graphify", handle_refresh_graphify, methods=["POST"]),
         Route("/api/projects/roles", handle_get_project_roles, methods=["GET"]),
         Route("/api/projects/roles", handle_post_project_roles, methods=["POST"]),

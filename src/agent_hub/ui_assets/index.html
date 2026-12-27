@@ -1366,6 +1366,7 @@
       }
       box.innerHTML = projects.map((p) => {
         const tier = p.tier || "small";
+        const maxWorkers = Number.isFinite(Number(p.max_parallel_workers_cap)) ? Number(p.max_parallel_workers_cap) : (tier === "large" ? 10 : (tier === "medium" ? 6 : 3));
         const isSel = p.root === selectedProjectRoot;
         const graphBadge = p.graph_ready
           ? `<span class="badge badge-green">Graphify hazır</span>`
@@ -1389,6 +1390,11 @@
                 <option value="medium" ${tier === "medium" ? "selected" : ""}>medium</option>
                 <option value="large" ${tier === "large" ? "selected" : ""}>large</option>
               </select>
+              <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);" title="Maksimum paralel alt ajan (1-16)">
+                <span>Worker:</span>
+                <input class="workers-cap-input" type="number" min="1" max="16" value="${maxWorkers}" data-root="${esc(p.root)}" style="width:52px;padding:3px 6px;font-size:12px;" />
+              </label>
+              <button class="btn-sm workers-cap-btn" data-root="${esc(p.root)}" title="Worker limitini kaydet ve .codex/config.toml senkronla">Kaydet</button>
               <button class="btn-sm btn-primary graphify-btn" data-root="${esc(p.root)}">Graphify Yenile</button>
               <button class="btn-sm select-project-btn" data-root="${esc(p.root)}">Rol &amp; State</button>
             </div>
@@ -1417,13 +1423,60 @@
       box.querySelectorAll(".tier-select").forEach((sel) => {
         sel.addEventListener("change", async () => {
           try {
-            await api("/api/projects/tier", {
+            const res = await api("/api/projects/tier", {
               method: "POST",
               body: JSON.stringify({ root: sel.dataset.root, tier: sel.value }),
             });
+            const card = sel.closest(".project-card");
+            const capInput = card && card.querySelector(".workers-cap-input");
+            if (capInput && res && res.max_parallel_workers_cap != null) {
+              capInput.value = String(res.max_parallel_workers_cap);
+            }
             toast(`Vites güncellendi: ${sel.value}`);
           } catch (err) {
             toast("Vites güncellenemedi: " + err.message, true);
+          }
+        });
+      });
+
+      const saveWorkersCap = async (root, inputEl, btnEl) => {
+        const raw = Number(inputEl.value);
+        if (!Number.isInteger(raw) || raw < 1 || raw > 16) {
+          toast("Worker limiti 1 ile 16 arasında tam sayı olmalı.", true);
+          return;
+        }
+        if (btnEl) btnEl.disabled = true;
+        try {
+          const res = await api("/api/projects/limits", {
+            method: "POST",
+            body: JSON.stringify({ root, max_workers: raw }),
+          });
+          inputEl.value = String(res.max_parallel_workers_cap);
+          toast(`Worker limiti kaydedildi: ${res.max_parallel_workers_cap}`);
+        } catch (err) {
+          toast("Worker limiti kaydedilemedi: " + err.message, true);
+        } finally {
+          if (btnEl) btnEl.disabled = false;
+        }
+      };
+
+      box.querySelectorAll(".workers-cap-btn").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const card = btn.closest(".project-card");
+          const inp = card && card.querySelector(".workers-cap-input");
+          if (inp) saveWorkersCap(btn.dataset.root, inp, btn);
+        });
+      });
+
+      box.querySelectorAll(".workers-cap-input").forEach((inp) => {
+        inp.addEventListener("click", (e) => e.stopPropagation());
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            const card = inp.closest(".project-card");
+            const btn = card && card.querySelector(".workers-cap-btn");
+            saveWorkersCap(inp.dataset.root, inp, btn);
           }
         });
       });

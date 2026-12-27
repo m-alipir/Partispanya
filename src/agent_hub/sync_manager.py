@@ -391,6 +391,116 @@ def _update_codex_toml(
     return text
 
 
+_CODEX_AGENTS_HEADER_RE = re.compile(r"(?m)^\[agents\]\s*(?:#.*)?$")
+_CODEX_MAX_THREADS_RE = re.compile(
+    r"(?m)^(\s*max_concurrent_threads_per_session\s*=\s*)([^\r\n#]+)(.*)$"
+)
+
+
+def _ensure_codex_config_git_exclude(project_root: Path) -> bool:
+    """Add `.codex/config.toml` to `.git/info/exclude` if it is not git-tracked."""
+    import subprocess
+
+    from agent_hub.project_graph import _resolve_git_common_dir
+
+    git_dir = _resolve_git_common_dir(project_root)
+    if git_dir is None:
+        return False
+
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", ".codex/config.toml"],
+            cwd=str(project_root),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0:
+            # Already tracked in git; never add to info/exclude.
+            return False
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    exclude_path = git_dir / "info" / "exclude"
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = exclude_path.read_text(encoding="utf-8", errors="replace") if exclude_path.is_file() else ""
+    lines = {ln.strip() for ln in existing.splitlines() if ln.strip()}
+    entry = ".codex/config.toml"
+    if entry in lines:
+        return True
+
+    prefix = ""
+    if existing:
+        prefix = existing if existing.endswith("\n") else existing + "\n"
+    exclude_path.write_text(f"{prefix}{entry}\n", encoding="utf-8", newline="\n")
+    return True
+
+
+def sync_project_codex_concurrency(
+    project_root: str | Path,
+    max_threads: int,
+    local_only: bool = False,
+) -> dict[str, Any]:
+    """Safely create or update `<project_root>/.codex/config.toml` with `[agents]` concurrency cap.
+
+    Preserves all other TOML keys, tables, and comments, and validates syntax via `tomllib.loads`
+    before writing. When `local_only=True` and the file is not git-tracked, appends
+    `.codex/config.toml` to `.git/info/exclude`.
+    """
+    from agent_hub.config import validate_max_workers
+
+    threads = validate_max_workers(max_threads)
+    root_path = Path(project_root).expanduser().resolve()
+    config_path = root_path / ".codex" / "config.toml"
+    existed = config_path.is_file()
+    existing_text = config_path.read_text(encoding="utf-8") if existed else ""
+    text = existing_text.replace("\r\n", "\n")
+
+    match = _CODEX_AGENTS_HEADER_RE.search(text)
+    if match:
+        next_header = _TOML_SECTION_HEADER_RE.search(text, pos=match.end())
+        section_end = next_header.start() if next_header else len(text)
+        body = text[match.end() : section_end]
+        key_match = _CODEX_MAX_THREADS_RE.search(body)
+        if key_match:
+            new_body = (
+                body[: key_match.start()]
+                + f"{key_match.group(1)}{threads}{key_match.group(3)}"
+                + body[key_match.end() :]
+            )
+        else:
+            prefix_body = body if body.startswith("\n") else "\n" + body
+            # Place key right after the [agents] header line.
+            new_body = f"\nmax_concurrent_threads_per_session = {threads}" + prefix_body
+        new_text = text[: match.end()] + new_body + text[section_end:]
+    else:
+        if not text.strip():
+            new_text = f"[agents]\nmax_concurrent_threads_per_session = {threads}\n"
+        else:
+            base = text.rstrip("\n")
+            new_text = f"{base}\n\n[agents]\nmax_concurrent_threads_per_session = {threads}\n"
+
+    new_text = new_text.rstrip("\n") + "\n"
+    # Validate TOML before ever writing to disk.
+    tomllib.loads(new_text)
+
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    changed = (not existed) or (new_text != existing_text)
+    if changed:
+        config_path.write_text(new_text, encoding="utf-8", newline="\n")
+
+    git_excluded = _ensure_codex_config_git_exclude(root_path) if local_only else False
+    return {
+        "ok": True,
+        "path": str(config_path),
+        "max_concurrent_threads_per_session": threads,
+        "created": not existed,
+        "changed": changed,
+        "git_excluded": git_excluded,
+    }
+
+
 def _upsert_codex_hook_event(
     hooks_root: dict[str, Any],
     event_name: str,

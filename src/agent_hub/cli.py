@@ -31,8 +31,11 @@ from agent_hub.config import (
     load_project_config,
     normalize_role_value,
     set_install_mode,
+    set_project_max_workers,
+    set_project_tier,
     unignore_project,
     update_platform_roles,
+    validate_max_workers,
 )
 from agent_hub.doctor import run_doctor
 from agent_hub.project_graph import init_project
@@ -163,11 +166,20 @@ def _cmd_init(args: argparse.Namespace) -> int:
     elif getattr(args, "shared", False):
         local_only_opt = False
 
+    cli_max_workers = getattr(args, "max_workers", None)
+    if cli_max_workers is not None:
+        try:
+            cli_max_workers = validate_max_workers(cli_max_workers)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
     result = init_project(
         root=args.root,
         archive_bloat=args.archive_bloat,
         local_only=local_only_opt,
         upgrade=bool(getattr(args, "upgrade", False)),
+        max_workers=cli_max_workers,
     )
 
     cli_platform = getattr(args, "platform", None)
@@ -204,6 +216,24 @@ def _cmd_init(args: argparse.Namespace) -> int:
             target_plat, selected_roles, wizard_install_skill = wizard_res
             configured_platform = target_plat
             configured_roles = update_platform_roles(args.root, target_plat, selected_roles)
+            if cli_max_workers is None and getattr(args, "configure", False):
+                default_cap = int(result.get("max_parallel_workers_cap", 3))
+                try:
+                    raw_cap = input(f"Max parallel workers [1-16] (default {default_cap}): ").strip()
+                except (EOFError, KeyboardInterrupt, StopIteration):
+                    raw_cap = ""
+                if raw_cap:
+                    try:
+                        chosen_cap = validate_max_workers(int(raw_cap))
+                        set_project_max_workers(
+                            args.root,
+                            chosen_cap,
+                            sync_codex=True,
+                            local_only=bool(result.get("local_only", False)),
+                        )
+                        result["max_parallel_workers_cap"] = chosen_cap
+                    except ValueError as exc:
+                        print(f"Warning: invalid max workers ({exc}); keeping {default_cap}.")
 
     if configured_platform is not None and configured_roles is not None:
         result["configured_platform"] = configured_platform
@@ -241,7 +271,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         }
     print(
         f"  Limits: read={limits['read_max_lines']} lines | "
-        f"exec={limits['exec_max_chars']} chars | search={limits['search_max_chars']} chars"
+        f"exec={limits['exec_max_chars']} chars | search={limits['search_max_chars']} chars | "
+        f"max_workers={result.get('max_parallel_workers_cap', load_project_config(args.root).limits.max_parallel_workers_cap)}"
     )
     if configured_platform is not None and configured_roles is not None:
         print(
@@ -264,6 +295,65 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "  Tip: İlk planlama ve .agent-hub/STATE.md görev kuyruğu için güçlü bir Orchestrator model kullanın; "
         "orchestrator-lock uygulama işlerini ucuz Worker'lara yönlendirir (sıfır lokal model indirmesi)."
     )
+    return 0
+
+
+def _cmd_limits(args: argparse.Namespace) -> int:
+    project_root = Path(args.project).expanduser().resolve()
+    sync_codex = not bool(getattr(args, "no_codex_sync", False))
+    local_only = bool(getattr(args, "local_only", False))
+    tier_arg = getattr(args, "tier", None)
+    max_workers_arg = getattr(args, "max_workers", None)
+
+    try:
+        if tier_arg is not None:
+            set_project_tier(
+                project_root,
+                tier_arg,
+                sync_codex=(sync_codex if max_workers_arg is None else False),
+                local_only=local_only,
+            )
+        if max_workers_arg is not None:
+            set_project_max_workers(
+                project_root,
+                max_workers_arg,
+                sync_codex=sync_codex,
+                local_only=local_only,
+            )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    cfg = load_project_config(project_root)
+    codex_cfg_path = project_root / ".codex" / "config.toml"
+    payload = {
+        "ok": True,
+        "root": str(project_root),
+        "tier": cfg.tier,
+        "max_parallel_workers_cap": cfg.limits.max_parallel_workers_cap,
+        "limits": {
+            "read_max_lines": cfg.limits.read_max_lines,
+            "exec_max_chars": cfg.limits.exec_max_chars,
+            "search_max_chars": cfg.limits.search_max_chars,
+            "max_parallel_workers_cap": cfg.limits.max_parallel_workers_cap,
+        },
+        "codex_config_path": str(codex_cfg_path),
+        "codex_config_exists": codex_cfg_path.is_file(),
+        "codex_synced": bool(sync_codex and (tier_arg is not None or max_workers_arg is not None)),
+    }
+    if getattr(args, "json", False):
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"Project: {project_root}")
+    print(f"  Tier: {cfg.tier}")
+    print(f"  Max parallel workers cap: {cfg.limits.max_parallel_workers_cap}")
+    print(
+        f"  Limits: read={cfg.limits.read_max_lines} lines | "
+        f"exec={cfg.limits.exec_max_chars} chars | search={cfg.limits.search_max_chars} chars"
+    )
+    if payload["codex_synced"]:
+        print(f"  Codex config synced: {codex_cfg_path}")
     return 0
 
 
@@ -1018,8 +1108,44 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Non-destructively upgrade an existing .agent-hub/manifest.json with missing newer fields.",
     )
+    p_init.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Set max parallel sub-agent workers cap (1-16) and sync .codex/config.toml.",
+    )
     p_init.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_init.set_defaults(func=_cmd_init)
+
+    p_limits = sub.add_parser(
+        "limits",
+        help="Inspect or update project tier and max parallel worker cap, syncing .codex/config.toml.",
+    )
+    p_limits.add_argument("--project", default=".", help="Project root directory (default: current directory).")
+    p_limits.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Set user hard limit for parallel sub-agent workers (1-16).",
+    )
+    p_limits.add_argument(
+        "--tier",
+        choices=list(TIER_PRESETS.keys()),
+        default=None,
+        help="Set project tier override (small, medium, large).",
+    )
+    p_limits.add_argument(
+        "--no-codex-sync",
+        action="store_true",
+        help="Do not create or update <project>/.codex/config.toml.",
+    )
+    p_limits.add_argument(
+        "--local-only",
+        action="store_true",
+        help="Exclude .codex/config.toml via .git/info/exclude if not git-tracked.",
+    )
+    p_limits.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_limits.set_defaults(func=_cmd_limits)
 
     p_mode = sub.add_parser("mode", help="Get or set the global install mode (~/.agent-hub/global.json).")
     p_mode.add_argument(
