@@ -455,11 +455,13 @@ def _diff_files(src: Path, dst: Path) -> str:
 
 
 def _cmd_update(args: argparse.Namespace) -> int:
+    progress_cb = None if args.json else (lambda msg: print(msg, flush=True))
     result = run_self_update(
         check_only=bool(args.check),
         dry_run=bool(args.dry_run),
         no_sync=bool(args.no_sync),
         project_root=args.root,
+        on_progress=progress_cb,
     )
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -499,6 +501,10 @@ def _cmd_update(args: argparse.Namespace) -> int:
     print(f"Updated Partispanya ({result.get('install_mode')}).")
     if latest:
         print(f"  Version: {current} -> {latest}")
+    commit_before = result.get("commit_before")
+    commit_after = result.get("commit_after")
+    if commit_before or commit_after:
+        print(f"  Commit: {commit_before or 'unknown'} -> {commit_after or 'unknown'}")
     post_sync = result.get("post_sync")
     if isinstance(post_sync, dict):
         agents = post_sync.get("installed_agents") or []

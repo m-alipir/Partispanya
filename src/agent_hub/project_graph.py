@@ -315,16 +315,30 @@ def init_project(
     hub_dir.mkdir(parents=True, exist_ok=True)
     docs_dir.mkdir(parents=True, exist_ok=True)
 
-    detected = detect_project_tier(root_path)
     manifest_file = _manifest_path(root_path)
     created: list[str] = []
     added_fields: list[str] = []
     upgraded = False
 
-    manifest_data = detected.to_manifest_dict()
+    detected = None
+    existing: dict[str, Any] | None = None
     if manifest_file.is_file():
-        existing = _safe_read_json(manifest_file, None)
-        if isinstance(existing, dict):
+        maybe_existing = _safe_read_json(manifest_file, None)
+        if isinstance(maybe_existing, dict):
+            existing = maybe_existing
+
+    if upgrade and existing is not None:
+        manifest_data = copy.deepcopy(existing)
+        added_fields = _apply_additive_manifest_defaults(manifest_data)
+        upgraded = bool(added_fields)
+        if "roles" not in manifest_data and "role_matrix" not in manifest_data and "platform_roles" not in manifest_data:
+            manifest_data["roles"] = normalize_role_matrix(None)
+            added_fields.append("roles")
+            upgraded = True
+    else:
+        detected = detect_project_tier(root_path)
+        manifest_data = detected.to_manifest_dict()
+        if existing is not None:
             manifest_data = copy.deepcopy(existing)
             added_fields = _apply_additive_manifest_defaults(manifest_data)
             upgraded = bool(added_fields)
@@ -332,9 +346,9 @@ def init_project(
                 manifest_data["roles"] = normalize_role_matrix(None)
                 added_fields.append("roles")
                 upgraded = True
-    else:
-        _apply_additive_manifest_defaults(manifest_data)
-        created.append(f"{PROJECT_HUB_DIR}/{MANIFEST_FILENAME}")
+        else:
+            _apply_additive_manifest_defaults(manifest_data)
+            created.append(f"{PROJECT_HUB_DIR}/{MANIFEST_FILENAME}")
 
     if manifest_data.get("last_activity_ts") is None:
         manifest_data["last_activity_ts"] = time.time()
@@ -359,9 +373,9 @@ def init_project(
             arch_file,
             _default_arch_md(
                 root=root_path,
-                tier=detected.tier,
-                source_count=detected.source_file_count,
-                is_game=detected.is_game_project,
+                tier=str(manifest_data.get("tier") or (detected.tier if detected else "small")),
+                source_count=int(manifest_data.get("source_file_count", detected.source_file_count if detected else 0)),
+                is_game=bool(manifest_data.get("is_game_project", detected.is_game_project if detected else False)),
             ),
         )
         created.append(f"{PROJECT_HUB_DIR}/arch.md")
@@ -402,7 +416,7 @@ def init_project(
 
     register_project(root_path)
 
-    resolved_tier = str(manifest_data.get("tier") or detected.tier)
+    resolved_tier = str(manifest_data.get("tier") or (detected.tier if detected else "small"))
     default_cap = TIER_PRESETS.get(resolved_tier, TIER_PRESETS["small"]).max_parallel_workers_cap  # type: ignore[arg-type]
     raw_hard = manifest_data.get("user_hard_limits") if isinstance(manifest_data.get("user_hard_limits"), dict) else {}
     raw_limits = manifest_data.get("limits") if isinstance(manifest_data.get("limits"), dict) else {}

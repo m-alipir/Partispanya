@@ -233,3 +233,80 @@ def test_ui_health_and_version_endpoints() -> None:
     assert resp.status_code == 200
     mock_check.assert_called_once_with(force=True)
     assert resp.json()["latest_version"] == "0.3.0"
+
+
+def test_detect_project_tier_skips_home_dir_walk() -> None:
+    from agent_hub import config
+
+    with patch.object(config.os, "walk") as mock_walk:
+        cfg = config.detect_project_tier(Path.home())
+
+    mock_walk.assert_not_called()
+    assert cfg.tier == "small"
+    assert cfg.source_file_count == 0
+    assert cfg.is_game_project is False
+
+
+def test_run_self_update_emits_progress_and_commits_without_run_doctor(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from agent_hub import doctor, project_graph, skill_loader, sync_manager
+
+    fake_repo = tmp_path / "repo"
+    (fake_repo / ".git").mkdir(parents=True)
+    (fake_repo / "pyproject.toml").write_text("[project]\nname='agent-hub'\n", encoding="utf-8")
+
+    project_dir = tmp_path / "proj"
+    manifest_dir = project_dir / ".agent-hub"
+    manifest_dir.mkdir(parents=True)
+    (manifest_dir / "manifest.json").write_text(json.dumps({"tier": "small"}), encoding="utf-8")
+
+    rev_parse_outputs = iter(["abc1234\n", "def5678\n"])
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        assert kwargs.get("timeout") == 120
+        if cmd[:3] == ["git", "status", "--porcelain"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if cmd[:3] == ["git", "rev-parse", "--short"]:
+            return SimpleNamespace(returncode=0, stdout=next(rev_parse_outputs), stderr="")
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    progress_events: list[str] = []
+
+    with patch.object(
+        updater, "detect_install_mode", return_value=("git_checkout", fake_repo)
+    ), patch.object(
+        updater,
+        "check_for_updates",
+        return_value={"current_version": __version__, "latest_version": "0.3.0", "update_available": True, "status": "ok"},
+    ), patch.object(
+        updater.subprocess, "run", side_effect=_fake_run
+    ), patch.object(
+        doctor, "run_doctor", side_effect=AssertionError("run_doctor must not be called")
+    ), patch.object(
+        doctor,
+        "probe_agent_configs",
+        return_value={"codex": {"status": "AVAILABLE"}, "claude": {"status": "UNAVAILABLE"}},
+    ), patch.object(
+        sync_manager, "apply_sync", return_value={"agents": ["codex"]}
+    ), patch.object(
+        skill_loader, "install_orchestration_skill", return_value=tmp_path / "SKILL.md"
+    ), patch.object(
+        project_graph, "init_project", return_value={"upgraded": False}
+    ):
+        res = updater.run_self_update(
+            project_root=project_dir,
+            on_progress=progress_events.append,
+        )
+
+    assert res["ok"] is True
+    assert res["updated"] is True
+    assert res["commit_before"] == "abc1234"
+    assert res["commit_after"] == "def5678"
+    assert progress_events == [
+        "Checking for updates...",
+        "Updating package...",
+        "Syncing agents & skills...",
+        "Upgrading project manifest...",
+    ]
+    assert res["post_sync"]["installed_agents"] == ["codex"]

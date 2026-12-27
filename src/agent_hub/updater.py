@@ -201,6 +201,7 @@ def _git_is_clean(repo_root: Path) -> tuple[bool, str]:
         capture_output=True,
         text=True,
         check=False,
+        timeout=120,
     )
     if proc.returncode != 0:
         return (False, (proc.stderr or proc.stdout).strip() or "git status failed")
@@ -208,19 +209,51 @@ def _git_is_clean(repo_root: Path) -> tuple[bool, str]:
     return (output == "", output)
 
 
-def _post_update_sync(project_root: Path | None = None) -> dict[str, Any]:
-    from agent_hub.doctor import run_doctor
-    from agent_hub.project_graph import init_project
-    from agent_hub.skill_loader import PLATFORM_SKILL_RELATIVE_DIRS, install_orchestration_skill
-    from agent_hub.sync_manager import apply_sync
+def _git_short_head(repo_root: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    commit = (proc.stdout or "").strip()
+    return commit or None
 
-    report = run_doctor()
-    agent_probes = report.get("agents", {}) if isinstance(report, dict) else {}
-    installed_agents = [
+
+def _emit_progress(on_progress: Callable[[str], None] | None, message: str) -> None:
+    if on_progress is not None:
+        on_progress(message)
+
+
+def detect_installed_agents() -> list[str]:
+    """Detect installed agent configs without running full binary diagnostics."""
+    from agent_hub.doctor import probe_agent_configs
+
+    agent_probes = probe_agent_configs()
+    return [
         name
         for name in ("codex", "claude", "antigravity", "opencode")
         if str(agent_probes.get(name, {}).get("status", "")).upper() == "AVAILABLE"
     ]
+
+
+def _post_update_sync(
+    project_root: Path | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> dict[str, Any]:
+    from agent_hub.project_graph import init_project
+    from agent_hub.skill_loader import PLATFORM_SKILL_RELATIVE_DIRS, install_orchestration_skill
+    from agent_hub.sync_manager import apply_sync
+
+    _emit_progress(on_progress, "Syncing agents & skills...")
+    installed_agents = detect_installed_agents()
 
     sync_result: dict[str, Any] | None = None
     if installed_agents:
@@ -235,6 +268,7 @@ def _post_update_sync(project_root: Path | None = None) -> dict[str, Any]:
     if project_root is not None:
         manifest_path = Path(project_root).expanduser().resolve() / PROJECT_HUB_DIR / MANIFEST_FILENAME
         if manifest_path.is_file():
+            _emit_progress(on_progress, "Upgrading project manifest...")
             manifest_upgrade = init_project(root=project_root, upgrade=True)
 
     return {
@@ -251,8 +285,10 @@ def run_self_update(
     no_sync: bool = False,
     project_root: str | Path | None = None,
     cache_path: str | Path | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Check and optionally apply a self-update plus post-update sync."""
+    _emit_progress(on_progress, "Checking for updates...")
     check = check_for_updates(force=True, cache_path=cache_path)
     if check_only:
         return {
@@ -295,6 +331,8 @@ def run_self_update(
             "check": check,
         }
 
+    commit_before: str | None = None
+    commit_after: str | None = None
     if install_mode == "git_checkout" and git_root is not None:
         clean, detail = _git_is_clean(git_root)
         if not clean:
@@ -307,7 +345,9 @@ def run_self_update(
                 "error": f"Git checkout is not clean; commit or stash changes before updating. ({detail})",
                 "check": check,
             }
+        commit_before = _git_short_head(git_root)
 
+    _emit_progress(on_progress, "Updating package...")
     executed: list[dict[str, Any]] = []
     for cmd in commands:
         proc = subprocess.run(
@@ -316,6 +356,7 @@ def run_self_update(
             capture_output=True,
             text=True,
             check=False,
+            timeout=120,
         )
         executed.append(
             {
@@ -336,11 +377,14 @@ def run_self_update(
                 "check": check,
             }
 
+    if install_mode == "git_checkout" and git_root is not None:
+        commit_after = _git_short_head(git_root)
+
     post_sync: dict[str, Any] | None = None
     if not no_sync:
-        post_sync = _post_update_sync(project_root=resolved_project)
+        post_sync = _post_update_sync(project_root=resolved_project, on_progress=on_progress)
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "action": "update",
         "updated": True,
@@ -350,3 +394,7 @@ def run_self_update(
         "post_sync": post_sync,
         "check": check,
     }
+    if install_mode == "git_checkout":
+        result["commit_before"] = commit_before
+        result["commit_after"] = commit_after
+    return result

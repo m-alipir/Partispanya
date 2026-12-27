@@ -288,11 +288,11 @@ def fetch_ccusage_daily(timeout_sec: int = 15) -> dict[str, Any]:
 def run_doctor(project_root: str | Path | None = None) -> dict[str, Any]:
     """Run full read-only diagnostics across binaries, agent configs, and project state."""
     root = Path(project_root or ".").expanduser().resolve()
-    cfg = load_project_config(root)
     hub_home = get_hub_home()
     hooks_log = get_hooks_log_path()
     telemetry_log = get_telemetry_log_path()
     manifest_path = root / PROJECT_HUB_DIR / MANIFEST_FILENAME
+    project_tier = load_project_config(root).tier if manifest_path.is_file() else "uninitialized"
 
     binaries = {name: _probe_binary(name) for name in DOCTOR_BINARIES}
     agents = probe_agent_configs()
@@ -313,7 +313,7 @@ def run_doctor(project_root: str | Path | None = None) -> dict[str, Any]:
         "hooks_log_exists": hooks_log.is_file(),
         "telemetry_log_exists": telemetry_log.is_file(),
         "project_manifest": str(manifest_path) if manifest_path.is_file() else None,
-        "project_tier": cfg.tier,
+        "project_tier": project_tier,
         "binaries": binaries,
         "agents": agents,
         "graphify_health": graphify_health,

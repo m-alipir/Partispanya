@@ -829,6 +829,16 @@ def format_truncation_notice(
 def detect_project_tier(root: str | Path) -> ProjectConfig:
     """Inspect a project root and select small/medium/large tier limits."""
     root_path = Path(root).expanduser().resolve()
+    home_path = Path.home().resolve()
+    if root_path == root_path.parent or root_path == home_path:
+        return ProjectConfig(
+            root=root_path,
+            tier="small",
+            limits=TIER_PRESETS["small"],
+            source_file_count=0,
+            is_game_project=False,
+        )
+
     source_count = 0
     is_game_project = False
 
@@ -845,8 +855,14 @@ def detect_project_tier(root: str | Path) -> ProjectConfig:
                 ext = Path(filename).suffix.lower()
                 if ext in SOURCE_EXTENSIONS:
                     source_count += 1
-                    if source_count > 500 and is_game_project:
-                        break
+                    if source_count > 500:
+                        return ProjectConfig(
+                            root=root_path,
+                            tier="large",
+                            limits=TIER_PRESETS["large"],
+                            source_file_count=source_count,
+                            is_game_project=is_game_project,
+                        )
 
     if is_game_project or source_count > 500:
         tier: TierName = "large"
