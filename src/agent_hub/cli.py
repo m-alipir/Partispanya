@@ -460,6 +460,7 @@ def _cmd_update(args: argparse.Namespace) -> int:
         check_only=bool(args.check),
         dry_run=bool(args.dry_run),
         no_sync=bool(args.no_sync),
+        force=bool(getattr(args, "force", False)),
         project_root=args.root,
         on_progress=progress_cb,
     )
@@ -497,6 +498,11 @@ def _cmd_update(args: argparse.Namespace) -> int:
     if not result.get("ok"):
         print(f"Update failed: {result.get('error', 'unknown error')}", file=sys.stderr)
         return 1
+
+    if result.get("action") == "up_to_date":
+        latest_display = f"v{str(latest).lstrip('vV')}" if latest else "unknown"
+        print(f"Already up to date (installed: {current}, latest release: {latest_display}).")
+        return 0
 
     print(f"Updated Partispanya ({result.get('install_mode')}).")
     if latest:
@@ -1178,6 +1184,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--check", action="store_true", help="Only check for newer releases without updating.")
     p_update.add_argument("--dry-run", action="store_true", help="Show planned update commands without executing them.")
     p_update.add_argument("--no-sync", action="store_true", help="Skip post-update agent config, skill, and manifest sync.")
+    p_update.add_argument("--force", action="store_true", help="Force update even if installed version is equal to or newer than the latest release.")
     p_update.add_argument("--root", default=".", help="Project root for optional manifest upgrade (default: current directory).")
     p_update.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_update.set_defaults(func=_cmd_update)

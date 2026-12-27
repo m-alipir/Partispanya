@@ -283,6 +283,7 @@ def run_self_update(
     check_only: bool = False,
     dry_run: bool = False,
     no_sync: bool = False,
+    force: bool = False,
     project_root: str | Path | None = None,
     cache_path: str | Path | None = None,
     on_progress: Callable[[str], None] | None = None,
@@ -299,6 +300,24 @@ def run_self_update(
         }
 
     install_mode, git_root = detect_install_mode()
+    current = check.get("current_version", __version__)
+    latest = check.get("latest_version")
+    status = check.get("status", "unavailable")
+    if (
+        not force
+        and not dry_run
+        and status == "ok"
+        and latest
+        and not is_newer_version(latest, current)
+    ):
+        return {
+            "ok": True,
+            "action": "up_to_date",
+            "updated": False,
+            "install_mode": install_mode,
+            "check": check,
+        }
+
     if install_mode == "git_checkout" and git_root is not None:
         commands = [
             ["git", "pull", "--ff-only"],

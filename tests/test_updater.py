@@ -310,3 +310,44 @@ def test_run_self_update_emits_progress_and_commits_without_run_doctor(tmp_path:
         "Upgrading project manifest...",
     ]
     assert res["post_sync"]["installed_agents"] == ["codex"]
+
+
+def test_run_self_update_skips_when_ahead_or_equal(tmp_path: Path, capsys) -> None:
+    with patch.object(
+        updater, "detect_install_mode", return_value=("pip", None)
+    ), patch.object(
+        updater,
+        "check_for_updates",
+        return_value={
+            "current_version": "0.2.2",
+            "latest_version": "v0.2.0",
+            "update_available": False,
+            "status": "ok",
+        },
+    ), patch.object(updater.subprocess, "run") as mock_run:
+        res = updater.run_self_update(project_root=tmp_path)
+
+    mock_run.assert_not_called()
+    assert res["ok"] is True
+    assert res["action"] == "up_to_date"
+    assert res["updated"] is False
+
+    # Verify CLI prints clear message and exits 0 without running pip install
+    with patch.object(
+        updater, "detect_install_mode", return_value=("pip", None)
+    ), patch.object(
+        updater,
+        "check_for_updates",
+        return_value={
+            "current_version": "0.2.2",
+            "latest_version": "v0.2.0",
+            "update_available": False,
+            "status": "ok",
+        },
+    ), patch.object(updater.subprocess, "run") as mock_run_cli:
+        rc = cli.main(["update", "--no-sync"])
+
+    mock_run_cli.assert_not_called()
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Already up to date (installed: 0.2.2, latest release: v0.2.0)." in out
