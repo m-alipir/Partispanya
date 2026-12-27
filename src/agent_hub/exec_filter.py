@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -812,6 +813,12 @@ def _cap_raw_for_store(text: str) -> str:
     return text[:_MAX_RAW_SAVE_CHARS] + "\n[RAW TRUNCATED AT 2 MB]"
 
 
+@functools.lru_cache(maxsize=1)
+def _get_rtk_bin() -> str | None:
+    """Resolve `rtk` binary path once per process; call `.cache_clear()` in tests."""
+    return shutil.which("rtk")
+
+
 def run_exec(
     command: str,
     cwd: str | Path | None = None,
@@ -826,7 +833,7 @@ def run_exec(
     effective_timeout = _resolve_timeout_sec(timeout_sec)
 
     use_rtk = not bypass_filter and not kill_switch
-    rtk_bin = shutil.which("rtk") if use_rtk else None
+    rtk_bin = _get_rtk_bin() if use_rtk else None
     rtk_argv = _can_wrap_with_rtk(command) if rtk_bin else None
     used_rtk = False
 

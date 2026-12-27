@@ -45,7 +45,7 @@ from agent_hub.state_manager import (
     seal_checkpoint,
     update_state_fields,
 )
-from agent_hub.telemetry import _iter_jsonl, compute_net_roi, summarize_telemetry
+from agent_hub.telemetry import _iter_jsonl, compute_net_roi, entry_matches_project, summarize_telemetry
 
 _LOCALHOST_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _MUTATING_METHODS = frozenset({"POST", "PUT", "DELETE"})
@@ -97,25 +97,6 @@ class _LocalMutationGuardMiddleware(BaseHTTPMiddleware):
 
 UI_ASSETS_DIR = Path(__file__).resolve().parent / "ui_assets"
 INDEX_HTML_PATH = UI_ASSETS_DIR / "index.html"
-
-_DEFAULT_ROUTER_CONFIG: dict[str, Any] = {
-    "enabled": True,
-    "routing_mode": "signal_native",
-    "confidence_threshold": 0.65,
-    "small_file_limit": 3,
-    "large_file_limit": 15,
-    "tier_models": {
-        "small": "flash",
-        "medium": "default",
-        "large": "pro",
-    },
-    "weights": {
-        "code_edit": 1.0,
-        "multi_file": 1.2,
-        "architecture": 1.5,
-        "debug": 1.1,
-    },
-}
 
 
 # ---------------------------------------------------------------------------
@@ -181,18 +162,42 @@ def _enrich_project_entry(entry: dict[str, Any]) -> dict[str, Any]:
 
     if "tasks_summary" not in out:
         tasks_path = root / PROJECT_HUB_DIR / "tasks.md"
+        filtered_lines: list[str] = []
         if tasks_path.is_file():
             try:
-                lines = [
-                    ln.strip()
-                    for ln in tasks_path.read_text(encoding="utf-8").splitlines()
-                    if ln.strip() and not ln.strip().startswith("#")
-                ]
-                out["tasks_summary"] = lines[:5]
+                for ln in tasks_path.read_text(encoding="utf-8").splitlines():
+                    s = ln.strip()
+                    if not s or s.startswith("#"):
+                        continue
+                    if "populate architecture summary" in s.lower() and "arch.md" in s.lower():
+                        continue
+                    filtered_lines.append(s)
             except OSError:
-                out["tasks_summary"] = []
+                filtered_lines = []
+        if filtered_lines:
+            out["tasks_summary"] = filtered_lines[:5]
         else:
-            out["tasks_summary"] = []
+            fallback: list[str] = []
+            state_path = root / PROJECT_HUB_DIR / "state.json"
+            if state_path.is_file():
+                state_data = _safe_read_json(state_path, None)
+                if isinstance(state_data, dict):
+                    active_task = state_data.get("active_task")
+                    if isinstance(active_task, dict):
+                        title = str(active_task.get("title") or "").strip()
+                        if title:
+                            fallback.append(title)
+                    if not fallback:
+                        next_q = state_data.get("next_queue")
+                        if isinstance(next_q, list) and next_q:
+                            first_item = next_q[0]
+                            if isinstance(first_item, dict):
+                                first_txt = str(first_item.get("title") or first_item.get("id") or "").strip()
+                            else:
+                                first_txt = str(first_item).strip()
+                            if first_txt:
+                                fallback.append(first_txt)
+            out["tasks_summary"] = fallback or ["Henüz görev kaydı yok"]
 
     if "graph_ready" not in out:
         graph_candidates = [
@@ -258,130 +263,6 @@ def _safe_refresh_graphify(root: str | Path) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
 
-def _router_config_path() -> Path:
-    return get_models_dir() / "router_config.json"
-
-
-def _safe_load_router_config() -> dict[str, Any]:
-    try:
-        from agent_hub.decision_router import load_router_config  # type: ignore[import-not-found]
-
-        cfg = load_router_config()
-        if isinstance(cfg, dict):
-            return cfg
-    except Exception:
-        pass
-
-    cfg_path = _router_config_path()
-    if cfg_path.is_file():
-        raw = _safe_read_json(cfg_path, None)
-        if isinstance(raw, dict):
-            merged = dict(_DEFAULT_ROUTER_CONFIG)
-            merged.update(raw)
-            return merged
-    return dict(_DEFAULT_ROUTER_CONFIG)
-
-
-def _safe_save_router_config(payload: dict[str, Any]) -> dict[str, Any]:
-    try:
-        from agent_hub.decision_router import save_router_config  # type: ignore[import-not-found]
-
-        res = save_router_config(payload)
-        if isinstance(res, dict):
-            return {"ok": True, "config": res}
-        return {"ok": True, "config": payload}
-    except Exception:
-        pass
-
-    cfg_path = _router_config_path()
-    merged = _safe_load_router_config()
-    merged.update(payload)
-    _atomic_write_text(
-        cfg_path,
-        json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
-    )
-    return {"ok": True, "config": merged, "fallback": True}
-
-
-def _safe_classify_task(
-    prompt: str,
-    file_count: int,
-    retry_count: int = 0,
-    platform: str = "codex",
-    project_root: str | None = None,
-) -> dict[str, Any]:
-    try:
-        from agent_hub.decision_router import classify_task  # type: ignore[import-not-found]
-
-        res = classify_task(
-            prompt=prompt,
-            file_count=file_count,
-            retry_count=retry_count,
-            platform=platform,
-            project_root=project_root,
-        )
-        if isinstance(res, dict):
-            return {"ok": True, **res}
-        return {"ok": True, "decision": str(res)}
-    except Exception:
-        pass
-
-    cfg = _safe_load_router_config()
-    text = (prompt or "").lower()
-    small_lim = int(cfg.get("small_file_limit", 3) or 3)
-    large_lim = int(cfg.get("large_file_limit", 15) or 15)
-    tier_models = cfg.get("tier_models", _DEFAULT_ROUTER_CONFIG["tier_models"])
-
-    arch_kw = ("mimari", "architect", "refactor", "migration", "security", "güvenlik", "redesign", "sistem")
-    debug_kw = ("bug", "hata", "fix", "error", "crash", "debug", "test", "fail")
-
-    if file_count >= large_lim or any(k in text for k in arch_kw):
-        tier = "large"
-        confidence = 0.82
-        reason = "Çoklu dosya veya mimari/kritik anahtar kelime tespit edildi (fallback)."
-    elif file_count > small_lim or any(k in text for k in debug_kw):
-        tier = "medium"
-        confidence = 0.71
-        reason = "Orta ölçekli görev veya hata ayıklama sinyali (fallback)."
-    else:
-        tier = "small"
-        confidence = 0.88
-        reason = "Dar kapsamlı görev / düşük dosya sayısı (fallback)."
-
-    return {
-        "ok": True,
-        "fallback": True,
-        "tier": tier,
-        "model": tier_models.get(tier, "default"),
-        "confidence": confidence,
-        "reason": reason,
-        "file_count": file_count,
-    }
-
-
-def _safe_train_model(embedding_model: str | None = None) -> dict[str, Any]:
-    try:
-        from agent_hub.trainer import train_decision_model  # type: ignore[import-not-found]
-
-        kwargs: dict[str, Any] = {}
-        if embedding_model:
-            kwargs["embedding_model"] = embedding_model
-        res = train_decision_model(**kwargs)
-        if isinstance(res, dict):
-            return {"ok": True, **res}
-        return {"ok": True, "result": res}
-    except ImportError:
-        entries = _iter_jsonl(get_telemetry_log_path())
-        return {
-            "ok": False,
-            "available": False,
-            "samples": len(entries),
-            "message": "trainer.train_decision_model() modülü henüz kurulmadı.",
-        }
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-
-
 def _call_sync_fn(candidates: tuple[str, ...], *args: Any, **kwargs: Any) -> tuple[bool, Any]:
     try:
         import agent_hub.sync_manager as sync_manager  # type: ignore[import-not-found]
@@ -417,12 +298,17 @@ def _default_sync_status() -> dict[str, Any]:
 # Telemetry / stats helpers
 # ---------------------------------------------------------------------------
 
-def _build_stats_payload() -> dict[str, Any]:
-    summary = summarize_telemetry()
+def _build_stats_payload(project: str | None = None) -> dict[str, Any]:
+    active_project = project.strip() if isinstance(project, str) and project.strip().lower() not in ("", "all") else None
+    summary = summarize_telemetry(project=active_project)
     hooks = _iter_jsonl(get_hooks_log_path())
+    if active_project:
+        hooks = [h for h in hooks if entry_matches_project(h, active_project)]
     recent_hooks = list(reversed(hooks[-50:]))
 
     telemetry_entries = _iter_jsonl(get_telemetry_log_path())
+    if active_project:
+        telemetry_entries = [e for e in telemetry_entries if entry_matches_project(e, active_project)]
     sorted_by_cost = sorted(
         telemetry_entries,
         key=lambda e: int(e.get("raw_chars", 0) or 0),
@@ -491,8 +377,9 @@ async def handle_health(_request: Request) -> JSONResponse:
     return JSONResponse({"status": "ok", "service": "agent-hub-ui"})
 
 
-async def handle_stats(_request: Request) -> JSONResponse:
-    return JSONResponse(_build_stats_payload())
+async def handle_stats(request: Request) -> JSONResponse:
+    project = (request.query_params.get("project") or "").strip() or None
+    return JSONResponse(_build_stats_payload(project=project))
 
 
 async def handle_list_projects(_request: Request) -> JSONResponse:
@@ -837,7 +724,10 @@ async def handle_post_project_state(request: Request) -> JSONResponse:
 async def handle_sessions_xray(request: Request) -> JSONResponse:
     raw_root = (request.query_params.get("root") or "").strip() or None
     try:
-        result = scan_sessions(root=raw_root)
+        if raw_root and raw_root.lower() != "all":
+            result = scan_sessions(root=raw_root, project_root=raw_root)
+        else:
+            result = scan_sessions(root=None, project_root=None)
         return JSONResponse({"ok": True, **result})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
@@ -853,84 +743,6 @@ async def handle_sessions_handoff(request: Request) -> JSONResponse:
         return JSONResponse({"ok": True, **result, "state_md": state_md})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
-
-
-async def handle_get_router_config(_request: Request) -> JSONResponse:
-    return JSONResponse({"ok": True, "config": _safe_load_router_config()})
-
-
-async def handle_post_router_config(request: Request) -> JSONResponse:
-    body = await _read_json_body(request)
-    if not body:
-        return JSONResponse({"ok": False, "error": "Boş konfigürasyon gönderildi."}, status_code=400)
-    return JSONResponse(_safe_save_router_config(body))
-
-
-async def handle_router_simulate(request: Request) -> JSONResponse:
-    body = await _read_json_body(request)
-    prompt = str(body.get("prompt") or "")
-    try:
-        file_count = max(0, int(body.get("file_count", 0) or 0))
-    except (TypeError, ValueError):
-        file_count = 0
-    try:
-        retry_count = max(0, int(body.get("retry_count", 0) or 0))
-    except (TypeError, ValueError):
-        retry_count = 0
-    platform = str(body.get("platform") or "codex").strip() or "codex"
-    project_root = str(body.get("project_root") or "").strip() or None
-    return JSONResponse(
-        _safe_classify_task(
-            prompt,
-            file_count,
-            retry_count=retry_count,
-            platform=platform,
-            project_root=project_root,
-        )
-    )
-
-
-async def handle_router_train(request: Request) -> JSONResponse:
-    body = await _read_json_body(request)
-    emb_model = str(body.get("embedding_model") or "").strip() or None
-    return JSONResponse(_safe_train_model(embedding_model=emb_model))
-
-
-async def handle_router_get_outcomes(request: Request) -> JSONResponse:
-    from agent_hub.telemetry import load_routing_outcomes
-
-    try:
-        limit = max(1, min(1000, int(request.query_params.get("limit", "100"))))
-    except (TypeError, ValueError):
-        limit = 100
-    items = load_routing_outcomes(limit=limit)
-    return JSONResponse({"ok": True, "count": len(items), "outcomes": items})
-
-
-async def handle_router_post_outcome(request: Request) -> JSONResponse:
-    from agent_hub.telemetry import log_routing_outcome
-
-    body = await _read_json_body(request)
-    prompt = str(body.get("prompt") or "").strip()
-    if not prompt:
-        return JSONResponse({"ok": False, "error": "prompt alanı gerekli."}, status_code=400)
-    resolved_delegate_raw = body.get("resolved_delegate")
-    resolved_delegate = bool(resolved_delegate_raw) if isinstance(resolved_delegate_raw, bool) else None
-    record = log_routing_outcome(
-        prompt=prompt,
-        chosen_role=str(body.get("chosen_role") or body.get("role") or "worker"),
-        test_status=str(body.get("test_status") or "UNKNOWN"),
-        predicted_category=str(body.get("predicted_category") or ""),
-        retry_count=int(body.get("retry_count", 0) or 0),
-        file_count=int(body.get("file_count", 0) or 0),
-        tier=str(body.get("tier") or "medium"),
-        resolved_category=body.get("resolved_category"),
-        resolved_delegate=resolved_delegate,
-        model_used=str(body.get("model_used") or ""),
-        tokens_used=int(body.get("tokens_used", 0) or 0),
-        source="ui",
-    )
-    return JSONResponse({"ok": True, "outcome": record})
 
 
 async def handle_sync_status(_request: Request) -> JSONResponse:
@@ -1018,12 +830,6 @@ def create_app() -> Starlette:
         Route("/api/projects/inbox", handle_get_project_inbox, methods=["GET"]),
         Route("/api/sessions/xray", handle_sessions_xray, methods=["GET"]),
         Route("/api/sessions/handoff", handle_sessions_handoff, methods=["POST"]),
-        Route("/api/router/config", handle_get_router_config, methods=["GET"]),
-        Route("/api/router/config", handle_post_router_config, methods=["POST"]),
-        Route("/api/router/simulate", handle_router_simulate, methods=["POST"]),
-        Route("/api/router/train", handle_router_train, methods=["POST"]),
-        Route("/api/router/outcomes", handle_router_get_outcomes, methods=["GET"]),
-        Route("/api/router/outcome", handle_router_post_outcome, methods=["POST"]),
         Route("/api/sync/status", handle_sync_status, methods=["GET"]),
         Route("/api/sync/preview", handle_sync_preview, methods=["POST"]),
         Route("/api/sync/apply", handle_sync_apply, methods=["POST"]),

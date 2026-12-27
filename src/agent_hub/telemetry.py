@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 from datetime import datetime, timezone
@@ -69,6 +70,7 @@ def log_telemetry(
     exit_code: int | None = None,
     cmd: str | None = None,
     is_refetch: bool = False,
+    duration_ms: float | None = None,
 ) -> dict[str, Any]:
     """Append a single telemetry entry to telemetry.jsonl and return it."""
     raw = max(0, int(raw_chars))
@@ -84,6 +86,8 @@ def log_telemetry(
         "cache_hit": bool(cache_hit),
         "is_refetch": bool(is_refetch),
     }
+    if duration_ms is not None:
+        record["duration_ms"] = round(max(0.0, float(duration_ms)), 2)
     if project_root is not None and str(project_root).strip():
         try:
             record["project_root"] = str(Path(project_root).resolve())
@@ -332,16 +336,71 @@ def load_routing_outcomes(limit: int = 500) -> list[dict[str, Any]]:
     return records
 
 
-def summarize_telemetry() -> dict[str, Any]:
-    """Aggregate telemetry.jsonl and hooks.jsonl for `hub stats`."""
-    entries = _iter_jsonl(get_telemetry_log_path())
-    hooks = _iter_jsonl(get_hooks_log_path())
+@functools.lru_cache(maxsize=256)
+def _cached_git_common_dir(path_str: str) -> str | None:
+    """Resolve and cache a directory's git common dir for worktree rollup matching."""
+    if not path_str or not path_str.strip():
+        return None
+    try:
+        p = Path(path_str).expanduser()
+        if not p.is_dir():
+            return None
+        from agent_hub.project_graph import _resolve_git_common_dir
+
+        common = _resolve_git_common_dir(p.resolve())
+        return _norm_project_root(common) if common is not None else None
+    except Exception:
+        return None
+
+
+def entry_matches_project(entry: dict[str, Any], project: str | None) -> bool:
+    """Return True if a telemetry/hook entry matches the given project root, worktree sibling, or name."""
+    if not project or project.strip().lower() in ("", "all"):
+        return True
+    target_raw = project.strip()
+    target_norm = _norm_project_root(target_raw)
+    target_low = target_raw.lower()
+    target_common = _cached_git_common_dir(target_raw)
+    for key in ("project_root", "project", "cwd", "root"):
+        raw_val = entry.get(key)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            continue
+        val_norm = _norm_project_root(raw_val)
+        if val_norm == target_norm or val_norm.startswith(target_norm + "/"):
+            return True
+        if raw_val.strip().lower() == target_low:
+            return True
+        base_name = val_norm.rsplit("/", 1)[-1]
+        if base_name == target_low:
+            return True
+        if target_common is not None and _cached_git_common_dir(raw_val) == target_common:
+            return True
+    return False
+
+
+def summarize_telemetry(project: str | None = None) -> dict[str, Any]:
+    """Aggregate telemetry.jsonl and hooks.jsonl for `hub stats`, optionally filtered by project."""
+    raw_entries = _iter_jsonl(get_telemetry_log_path())
+    raw_hooks = _iter_jsonl(get_hooks_log_path())
+
+    active_project = project.strip() if isinstance(project, str) and project.strip().lower() not in ("", "all") else None
+    if active_project:
+        entries = [e for e in raw_entries if entry_matches_project(e, active_project)]
+        hooks = [h for h in raw_hooks if entry_matches_project(h, active_project)]
+    else:
+        entries = raw_entries
+        hooks = raw_hooks
 
     total_raw = 0
     total_returned = 0
     total_saved = 0
     cache_hits = 0
-    by_tool: dict[str, dict[str, int]] = {}
+    cacheable_calls = 0
+    duration_total = 0.0
+    duration_count = 0
+    duration_max = 0.0
+    by_tool: dict[str, dict[str, Any]] = {}
+    tool_durations: dict[str, list[float]] = {}
     by_tier: dict[str, int] = {}
 
     for entry in entries:
@@ -351,32 +410,55 @@ def summarize_telemetry() -> dict[str, Any]:
         total_raw += raw
         total_returned += returned
         total_saved += saved
-        if entry.get("cache_hit"):
-            cache_hits += 1
 
         tool_name = str(entry.get("tool", "unknown"))
+        if tool_name == "hub_read":
+            cacheable_calls += 1
+            if entry.get("cache_hit"):
+                cache_hits += 1
+
         bucket = by_tool.setdefault(tool_name, {"calls": 0, "saved_chars": 0})
         bucket["calls"] += 1
         bucket["saved_chars"] += saved
 
+        dur = entry.get("duration_ms")
+        if isinstance(dur, (int, float)) and dur >= 0:
+            dur_f = float(dur)
+            duration_total += dur_f
+            duration_count += 1
+            if dur_f > duration_max:
+                duration_max = dur_f
+            tool_durations.setdefault(tool_name, []).append(dur_f)
+
         tier = str(entry.get("project_tier", "unknown"))
         by_tier[tier] = by_tier.get(tier, 0) + 1
 
+    for tool_name, durs in tool_durations.items():
+        if durs and tool_name in by_tool:
+            by_tool[tool_name]["avg_duration_ms"] = round(sum(durs) / len(durs), 2)
+            by_tool[tool_name]["max_duration_ms"] = round(max(durs), 2)
+
     total_calls = len(entries)
-    cache_hit_rate = round(cache_hits / total_calls, 4) if total_calls else 0.0
+    cache_hit_rate = round(cache_hits / cacheable_calls, 4) if cacheable_calls else 0.0
+    avg_duration_ms = round(duration_total / duration_count, 2) if duration_count else 0.0
     hook_decisions: dict[str, int] = {}
     for hook in hooks:
         dec = str(hook.get("decision", "unknown"))
         hook_decisions[dec] = hook_decisions.get(dec, 0) + 1
 
     return {
+        "project_filter": active_project or "all",
         "total_calls": total_calls,
         "total_raw_chars": total_raw,
         "total_returned_chars": total_returned,
         "total_saved_chars": total_saved,
         "estimated_tokens_saved": total_saved // 4,
         "cache_hits": cache_hits,
+        "cacheable_calls": cacheable_calls,
         "cache_hit_rate": cache_hit_rate,
+        "avg_duration_ms": avg_duration_ms,
+        "max_duration_ms": round(duration_max, 2),
+        "timed_calls": duration_count,
         "hook_events": len(hooks),
         "hook_decisions": hook_decisions,
         "by_tool": by_tool,

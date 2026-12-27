@@ -61,19 +61,30 @@ def _get_index_db_path() -> Path:
     return get_raw_dir() / _RAW_INDEX_NAME
 
 
+_INITIALIZED_INDEX_DBS: dict[str, bool] = {}
+
+
 def _open_index_db() -> tuple[sqlite3.Connection, bool]:
     """Open raw_index.db in WAL mode and return ``(conn, fts5_available)``."""
     db_path = _get_index_db_path()
+    db_key = str(db_path)
+    if db_key in _INITIALIZED_INDEX_DBS and db_path.is_file():
+        try:
+            conn = sqlite3.connect(db_key, timeout=5.0)
+            return conn, _INITIALIZED_INDEX_DBS[db_key]
+        except sqlite3.DatabaseError:
+            _INITIALIZED_INDEX_DBS.pop(db_key, None)
+
     db_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn = sqlite3.connect(db_key, timeout=5.0)
         conn.executescript(_INDEX_META_SCHEMA)
     except sqlite3.DatabaseError:
         try:
             db_path.unlink(missing_ok=True)
         except OSError:
             pass
-        conn = sqlite3.connect(str(db_path), timeout=5.0)
+        conn = sqlite3.connect(db_key, timeout=5.0)
         conn.executescript(_INDEX_META_SCHEMA)
 
     fts_ok = True
@@ -82,6 +93,7 @@ def _open_index_db() -> tuple[sqlite3.Connection, bool]:
         conn.commit()
     except sqlite3.OperationalError:
         fts_ok = False
+    _INITIALIZED_INDEX_DBS[db_key] = fts_ok
     return conn, fts_ok
 
 

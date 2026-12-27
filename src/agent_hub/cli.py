@@ -33,7 +33,6 @@ from agent_hub.config import (
     unignore_project,
     update_platform_roles,
 )
-from agent_hub.decision_router import classify_task
 from agent_hub.doctor import run_doctor
 from agent_hub.project_graph import init_project
 from agent_hub.state_manager import (
@@ -51,8 +50,7 @@ from agent_hub.sync_manager import (
     preview_sync,
     rollback_sync,
 )
-from agent_hub.telemetry import log_routing_outcome, summarize_telemetry
-from agent_hub.trainer import export_unlabeled_prompts, train_decision_model
+from agent_hub.telemetry import summarize_telemetry
 from agent_hub.worktree_manager import (
     clean_worktree,
     create_worktree,
@@ -464,113 +462,6 @@ def _cmd_presets(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_train(args: argparse.Namespace) -> int:
-    kwargs: dict[str, Any] = {
-        "sessions_dir": args.sessions_dir,
-        "telemetry_path": args.telemetry,
-        "gold_file": args.gold_file,
-    }
-    if getattr(args, "embedding_model", None):
-        kwargs["embedding_model"] = args.embedding_model
-    metrics = train_decision_model(**kwargs)
-    if args.json:
-        print(json.dumps(metrics, indent=2, ensure_ascii=False))
-        return 0
-
-    print("Decision Model Trained")
-    print("-" * 40)
-    print(f"  Algorithm       : {metrics.get('algorithm', 'unknown')} ({metrics.get('embedding_model') or 'lexical'})")
-    print(
-        f"  Samples total   : {metrics.get('samples_total', 0)} "
-        f"(seeds={metrics.get('from_seeds', 0)}, gold={metrics.get('from_gold', 0)}, "
-        f"outcomes={metrics.get('from_outcomes', 0)}, "
-        f"sessions={metrics.get('from_sessions', 0)}, telemetry={metrics.get('from_telemetry', 0)})"
-    )
-    print(f"  CV accuracy     : {float(metrics.get('cv_accuracy', metrics.get('accuracy', 0.0))) * 100:.1f}%")
-    print(f"  Avg latency     : {metrics.get('avg_latency_ms', 0.0):.3f} ms")
-    print(f"  Model path      : {metrics.get('model_path', '')}")
-    return 0
-
-
-def _cmd_outcome(args: argparse.Namespace) -> int:
-    resolved_delegate: bool | None = None
-    if args.resolved_delegate == "true":
-        resolved_delegate = True
-    elif args.resolved_delegate == "false":
-        resolved_delegate = False
-
-    record = log_routing_outcome(
-        prompt=args.prompt,
-        chosen_role=args.role,
-        test_status=args.test_status,
-        predicted_category=args.predicted_category,
-        retry_count=args.retry_count,
-        file_count=args.file_count,
-        tier=args.tier,
-        resolved_category=args.resolved_category,
-        resolved_delegate=resolved_delegate,
-        model_used=args.model_used,
-        tokens_used=args.tokens_used,
-        source="cli",
-    )
-    if args.json:
-        print(json.dumps(record, indent=2, ensure_ascii=False))
-        return 0
-    print(f"Recorded outcome: resolved_category={record['resolved_category']} resolved_delegate={record['resolved_delegate']}")
-    return 0
-
-
-def _cmd_export_prompts(args: argparse.Namespace) -> int:
-    result = export_unlabeled_prompts(
-        sessions_dir=args.sessions_dir,
-        output_path=args.output,
-        max_prompts=args.max_prompts,
-        max_chars_per_prompt=args.max_chars,
-    )
-    if args.json:
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-        return 0
-
-    print(f"Exported {result['exported_count']} unique prompts ({result['total_bytes']} bytes) from {result['sessions_scanned']} sessions")
-    print(f"  Output: {result['output_path']}")
-    return 0
-
-
-def _cmd_route(args: argparse.Namespace) -> int:
-    cfg = load_project_config()
-    decision = classify_task(
-        prompt=args.prompt,
-        file_count=args.file_count,
-        retry_count=args.retry_count,
-        platform=args.platform,
-        project_roles=cfg.resolved_roles(),
-        is_critical_review=args.critical_review,
-    )
-    if args.json:
-        print(json.dumps(decision, indent=2, ensure_ascii=False))
-        return 0
-
-    print(f"Task Type       : {decision['task_type']} ({decision['model_source']} | mode={decision.get('routing_mode', 'signal_native')})")
-    print(f"Recommended Tier: {decision['recommended_tier']} -> {decision['recommended_models']}")
-    if decision.get("blocked_models"):
-        print(f"Blocked Models  : {decision['blocked_models']}")
-    print(f"Delegation      : {decision['delegation_score']}% (delegate={decision['should_delegate']})")
-    esc = decision.get("expert_escalation") or {}
-    if esc:
-        print(f"Expert Stage    : stage={esc.get('stage')} mode={esc.get('mode')} invoke_expert={esc.get('invoke_expert')}")
-    sigs = decision.get("signals") or {}
-    if sigs:
-        br = sigs.get("blast_radius")
-        br_txt = f"{br.get('affected_modules', 0)} modules/{br.get('neighbor_nodes', 0)} neighbors" if isinstance(br, dict) else "none"
-        print(
-            f"Signals         : read_only={sigs.get('read_only_constraint')} | "
-            f"inherited={sigs.get('active_task_inherited')} | blast={br_txt}"
-        )
-    print(f"Complexity      : {decision['complexity_score']}% | Latency: {decision['latency_ms']:.3f} ms")
-    print(f"Probabilities   : {decision['probabilities']}")
-    return 0
-
-
 def _cmd_state(args: argparse.Namespace) -> int:
     state = seal_checkpoint(args.root) if args.seal else load_state(args.root)
     if args.json:
@@ -920,11 +811,12 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 def _cmd_ui(args: argparse.Namespace) -> int:
     url = f"http://{args.host}:{args.port}/"
+    open_browser = bool(args.open and not getattr(args, "no_open", False))
     if args.background:
         pid, url, stop_cmd = _launch_ui_background(
             host=args.host,
             port=args.port,
-            open_browser=args.open,
+            open_browser=open_browser,
         )
         print(f"Agent Hub UI started in background: {url} (PID: {pid})")
         print(f"Stop command: {stop_cmd}")
@@ -933,7 +825,7 @@ def _cmd_ui(args: argparse.Namespace) -> int:
     from agent_hub.ui_server import start_ui_server
 
     print(f"Starting Agent Hub UI at {url} (Ctrl+C to stop)")
-    start_ui_server(host=args.host, port=args.port, open_browser=args.open)
+    start_ui_server(host=args.host, port=args.port, open_browser=open_browser)
     return 0
 
 
@@ -1104,46 +996,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_presets.add_argument("--json", action="store_true", help="Output presets as JSON.")
     p_presets.set_defaults(func=_cmd_presets)
 
-    p_train = sub.add_parser("train", help="Train local decision model from sessions, telemetry, gold_training, and seed corpus.")
-    p_train.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
-    p_train.add_argument("--telemetry", default=None, help="Optional telemetry.jsonl path.")
-    p_train.add_argument("--gold-file", default=None, help="Optional gold_training.jsonl path (default: ~/.agent-hub/models/gold_training.jsonl).")
-    p_train.add_argument("--embedding-model", default=None, help="Embedding preset (qwen3-q, potion-multi, minilm) or full model id.")
-    p_train.add_argument("--json", action="store_true", help="Output training metrics as JSON.")
-    p_train.set_defaults(func=_cmd_train)
-
-    p_out = sub.add_parser("outcome", help="Record a RouteLLM closed-loop routing outcome for future hub train runs.")
-    p_out.add_argument("--prompt", required=True, help="Task prompt text.")
-    p_out.add_argument("--role", default="worker", choices=["orchestrator", "worker", "expert"], help="Role that executed the task.")
-    p_out.add_argument("--test-status", default="UNKNOWN", help="Test outcome (PASS, FAIL, UNKNOWN).")
-    p_out.add_argument("--predicted-category", default="", help="Router's initial predicted category.")
-    p_out.add_argument("--retry-count", type=int, default=0, help="Number of retries needed.")
-    p_out.add_argument("--file-count", type=int, default=0, help="Number of files involved.")
-    p_out.add_argument("--tier", default="medium", choices=["small", "medium", "large"], help="Project tier.")
-    p_out.add_argument("--resolved-category", default=None, choices=["operational", "standard", "architectural"], help="Explicit corrected category.")
-    p_out.add_argument("--resolved-delegate", default=None, choices=["true", "false"], help="Explicit corrected delegation label.")
-    p_out.add_argument("--model-used", default="", help="Model name actually used.")
-    p_out.add_argument("--tokens-used", type=int, default=0, help="Approximate tokens consumed.")
-    p_out.add_argument("--json", action="store_true", help="Output recorded outcome as JSON.")
-    p_out.set_defaults(func=_cmd_outcome)
-
-    p_exp = sub.add_parser("export-prompts", help="Extract clean unique user prompts (<80KB) from Codex sessions for Teacher labeling.")
-    p_exp.add_argument("--sessions-dir", default=None, help="Optional sessions directory (default: ~/.codex/sessions).")
-    p_exp.add_argument("--output", default=None, help="Optional output JSONL path (default: ~/.agent-hub/models/unlabeled_prompts.jsonl).")
-    p_exp.add_argument("--max-prompts", type=int, default=200, help="Max unique prompts (default: 200).")
-    p_exp.add_argument("--max-chars", type=int, default=500, help="Max chars per prompt (default: 500).")
-    p_exp.add_argument("--json", action="store_true", help="Output summary as JSON.")
-    p_exp.set_defaults(func=_cmd_export_prompts)
-
-    p_route = sub.add_parser("route", help="Simulate local <30ms task classification and model routing.")
-    p_route.add_argument("prompt", help="Task prompt to classify.")
-    p_route.add_argument("--file-count", type=int, default=0, help="Optional target file count hint.")
-    p_route.add_argument("--retry-count", type=int, default=0, help="Current retry/stall count for 2-stage Expert escalation.")
-    p_route.add_argument("--platform", choices=["codex", "antigravity", "qwen"], default="codex", help="Target platform role matrix.")
-    p_route.add_argument("--critical-review", action="store_true", help="Flag task as critical review (Stage 1 Expert).")
-    p_route.add_argument("--json", action="store_true", help="Output routing decision as JSON.")
-    p_route.set_defaults(func=_cmd_route)
-
     p_state = sub.add_parser("state", help="Show or git-seal the hybrid .agent-hub/STATE.md ledger.")
     p_state.add_argument("--root", default=".", help="Project root directory (default: current directory).")
     p_state.add_argument("--seal", action="store_true", help="Run zero-token git/telemetry checkpoint seal before printing.")
@@ -1177,6 +1029,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_ui.add_argument("--port", type=int, default=8765, help="Bind port (default: 8765).")
     p_ui.add_argument("--open", action="store_true", help="Open browser automatically.")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not open browser automatically.")
     p_ui.add_argument("-b", "--background", action="store_true", help="Run detached in the background and print PID/stop command.")
     p_ui.set_defaults(func=_cmd_ui)
 

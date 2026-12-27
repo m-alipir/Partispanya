@@ -124,6 +124,7 @@ async function main() {
     agent: "codex",
     hook: "PreToolUse",
     tool: toolName,
+    cwd: cwd || process.cwd(),
     project_root: projectRoot,
     model: model || null,
     decision: decision.blocked ? "deny" : "allow",

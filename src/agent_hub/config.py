@@ -63,6 +63,33 @@ SESSION_TOKEN_THRESHOLDS: dict[TierName, int] = {
     "large": 80_000,
 }
 
+MODEL_TOKEN_THRESHOLDS: dict[str, dict[str, Any]] = {
+    "heavy": {
+        "keywords": ("astra", "carbon", "neon", "opus", "qwen-max", "pro"),
+        "warn": 150_000,
+        "critical": 200_000,
+        "hard_block": True,
+    },
+    "medium": {
+        "keywords": ("sol", "helium", "sonnet", "qwen-coder", "qwen-plus"),
+        "warn": 325_000,
+        "critical": 400_000,
+        "hard_block": True,
+    },
+    "worker": {
+        "keywords": ("luna", "hydrogen", "flash", "haiku", "qwen3.8-flash"),
+        "warn": 250_000,
+        "critical": None,
+        "hard_block": False,
+    },
+    "local": {
+        "keywords": ("llama", "ollama", "local", "opencoder"),
+        "warn": 180_000,
+        "critical": None,
+        "hard_block": False,
+    },
+}
+
 BINARY_EXTENSIONS: frozenset[str] = frozenset(
     {
         ".png",
@@ -308,6 +335,26 @@ def normalize_role_matrix(raw_roles: dict[str, Any] | None) -> dict[str, dict[st
 def get_session_token_threshold(tier: str) -> int:
     """Return marathon session token ceiling for the given project tier."""
     return SESSION_TOKEN_THRESHOLDS.get(tier, SESSION_TOKEN_THRESHOLDS["medium"])  # type: ignore[arg-type]
+
+
+def get_model_token_thresholds(model_name: str | None) -> dict[str, Any]:
+    """Return warn/critical/hard_block token thresholds for a given model name."""
+    low = str(model_name or "").strip().lower()
+    for tier_key in ("local", "worker", "heavy", "medium"):
+        spec = MODEL_TOKEN_THRESHOLDS[tier_key]
+        if any(kw in low for kw in spec["keywords"]):
+            return {
+                "tier": tier_key,
+                "warn": spec["warn"],
+                "critical": spec["critical"],
+                "hard_block": spec["hard_block"],
+            }
+    return {
+        "tier": "medium",
+        "warn": MODEL_TOKEN_THRESHOLDS["medium"]["warn"],
+        "critical": MODEL_TOKEN_THRESHOLDS["medium"]["critical"],
+        "hard_block": MODEL_TOKEN_THRESHOLDS["medium"]["hard_block"],
+    }
 
 
 def get_hub_home() -> Path:

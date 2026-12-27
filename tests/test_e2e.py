@@ -295,99 +295,27 @@ def test_e2e_cli_init_stats_doctor(tmp_path: Path) -> None:
     assert (proj / ".agent-hub" / "tasks.md").is_file()
 
 
-def test_e2e_5_decision_model_train_and_fast_routing(tmp_path: Path) -> None:
-    """BLUEPRINT Section 4 Scenario 2:
-    Real `hub train` on sample session traces + telemetry, followed by <30ms routing
-    separating operational tasks from architectural tasks via CLI and real MCP stdio.
-    """
+def test_e2e_5_route_action_removed_from_hub_project_schema(tmp_path: Path) -> None:
+    """Verify 'route' is removed from hub_project's Literal/schema and rejected by MCP."""
     hub_home = tmp_path / "hub_home"
-    sessions_dir = tmp_path / "sessions"
-    sessions_dir.mkdir(parents=True)
-
-    # Create a real Codex-style session trace JSONL
-    (sessions_dir / "session_01.jsonl").write_text(
-        json.dumps({"role": "user", "content": "sunucuyu başlat ve loglara bak", "model": "flash", "tokens": 450}) + "\n"
-        + json.dumps({"role": "user", "content": "dosyayı bul ve port kontrol et", "model": "flash", "tokens": 300}) + "\n"
-        + json.dumps({"role": "user", "content": "distributed lock deadlock ve mimari kök neden analizi yap", "model": "opus", "tokens": 24000}) + "\n",
-        encoding="utf-8",
-    )
-
-    env = os.environ.copy()
-    env["AGENT_HUB_HOME"] = str(hub_home)
-    env["PYTHONPATH"] = str(REPO_ROOT / "src")
-    env["AGENT_HUB_DISABLE_ONNX"] = "1"
-
-    # 1) Real `hub train` subprocess
-    train_proc = subprocess.run(
-        [sys.executable, "-m", "agent_hub.cli", "train", "--sessions-dir", str(sessions_dir), "--json"],
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=20,
-        check=False,
-    )
-    assert train_proc.returncode == 0, f"hub train failed: {train_proc.stderr}"
-    metrics = json.loads(train_proc.stdout)
-    assert metrics["samples_total"] >= 75
-    assert metrics["from_sessions"] >= 1
-    assert metrics["avg_latency_ms"] < 30.0
-    assert Path(metrics["model_path"]).is_file()
-
-    # 2) Operational prompt via `hub route` -> light tier, blocks expensive models, <30ms
-    ops_proc = subprocess.run(
-        [sys.executable, "-m", "agent_hub.cli", "route", "sunucuyu başlat ve loglara bak", "--json"],
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=10,
-        check=False,
-    )
-    assert ops_proc.returncode == 0, f"hub route ops failed: {ops_proc.stderr}"
-    ops = json.loads(ops_proc.stdout)
-    assert ops["model_source"] == "trained"
-    assert ops["task_type"] == "operational"
-    assert ops["recommended_tier"] == "light"
-    assert "sol" in ops["blocked_models"]
-    assert ops["latency_ms"] < 30.0
-
-    # 3) Architectural prompt via `hub route` -> heavy tier, <30ms
-    arch_proc = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "agent_hub.cli",
-            "route",
-            "distributed cache deadlock ve race condition mimari kök neden analizi",
-            "--json",
-        ],
-        text=True,
-        capture_output=True,
-        env=env,
-        timeout=10,
-        check=False,
-    )
-    assert arch_proc.returncode == 0, f"hub route arch failed: {arch_proc.stderr}"
-    arch = json.loads(arch_proc.stdout)
-    assert arch["task_type"] == "architectural"
-    assert arch["recommended_tier"] == "heavy"
-    assert arch["latency_ms"] < 30.0
-
-    # 4) Real MCP stdio `hub_project(action="route")`
     proj = tmp_path / "proj"
     proj.mkdir()
 
-    async def _run_mcp_route() -> dict[str, Any]:
+    async def _run_mcp_check() -> tuple[list[str], bool]:
         params = _mcp_server_params(proj, hub_home)
         async with stdio_client(params) as (read_stream, write_stream):
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
+                tools_resp = await session.list_tools()
+                hp = next(t for t in tools_resp.tools if t.name == "hub_project")
+                schema = getattr(hp, "input_schema", None) or getattr(hp, "inputSchema", {})
+                actions = list(schema.get("properties", {}).get("action", {}).get("enum", []))
                 res = await session.call_tool("hub_project", {"action": "route", "query": "dosyayı bul"})
-                return json.loads(_extract_text(res))
+                return actions, bool(getattr(res, "is_error", False) or getattr(res, "isError", False))
 
-    mcp_route = asyncio.run(_run_mcp_route())
-    assert mcp_route["task_type"] == "operational"
-    assert mcp_route["recommended_tier"] == "light"
-    assert mcp_route["latency_ms"] < 30.0
+    actions, is_error = asyncio.run(_run_mcp_check())
+    assert "route" not in actions
+    assert is_error is True
 
 
 def test_e2e_6_project_graphify_ttl_and_lazy_skills(tmp_path: Path) -> None:
@@ -658,21 +586,6 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
         assert st_proj == 200
         assert "projects" in json.loads(proj_body)
 
-        st_cfg, cfg_body = _http_get("/api/router/config")
-        assert st_cfg == 200
-        cfg_json = json.loads(cfg_body)
-        assert "delegation_threshold" in cfg_json.get("config", cfg_json)
-
-        st_sim, sim = _http_post("/api/router/simulate", {"prompt": "sunucuyu başlat ve loglara bak", "file_count": 1})
-        assert st_sim == 200
-        assert sim["task_type"] == "operational"
-        assert sim["recommended_tier"] == "light"
-        assert sim["latency_ms"] < 30.0
-
-        st_train, trained = _http_post("/api/router/train", {})
-        assert st_train == 200
-        assert trained["samples_total"] >= 70
-
         st_sync, sync_body = _http_get("/api/sync/status")
         assert st_sync == 200
         assert "agents" in json.loads(sync_body)
@@ -828,9 +741,7 @@ def test_e2e_9_stop_and_session_start_hooks_and_state_ledger(
 
 
 def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path: Path) -> None:
-    """Phase 4 E2E: Strict Orchestrator Lock, Worker freedom, Marathon guard, and 2-stage Expert escalation."""
-    from agent_hub.decision_router import classify_task
-
+    """Phase 4 E2E: Strict Orchestrator Lock, Worker freedom, and Marathon guard."""
     hub_home = tmp_path / "hub_home"
     proj = tmp_path / "lock_proj"
     proj.mkdir()
@@ -904,22 +815,6 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     assert deny_marathon is not None
     assert deny_marathon["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "handoff" in deny_marathon["hookSpecificOutput"]["permissionDecisionReason"].lower()
-
-    # 4) 2-stage Expert escalation in decision_router
-    s0 = classify_task("fix unit test", file_count=1, retry_count=0, platform="codex")
-    assert s0["expert_escalation"]["stage"] == 0
-    assert s0["expert_escalation"]["invoke_expert"] is False
-
-    s1 = classify_task("fix unit test", file_count=1, retry_count=2, platform="codex")
-    assert s1["expert_escalation"]["stage"] == 1
-    assert s1["expert_escalation"]["invoke_expert"] is True
-    assert s1["expert_escalation"]["mode"] == "read_only_diagnosis"
-
-    s2 = classify_task("fix unit test", file_count=1, retry_count=5, platform="codex")
-    assert s2["expert_escalation"]["stage"] == 2
-    assert s2["expert_escalation"]["invoke_expert"] is True
-    assert s2["expert_escalation"]["mode"] == "surgical_edit"
-    assert s2["expert_escalation"]["allowed_scope"] == "single_blocking_point"
 
 
 def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_path: Path) -> None:
@@ -1073,84 +968,10 @@ def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_pat
     assert any(r.get("agent") == "antigravity" and r.get("hook") == "SessionStart" for r in hook_lines)
 
 
-def test_e2e_12_v4_router_outcomes_and_rtk_exec_filters(tmp_path: Path) -> None:
-    """Router v4 (LogReg + structural features), RouteLLM outcome loop, and new rtk exec filters."""
-    from agent_hub.decision_router import extract_structural_features
+def test_e2e_12_rtk_exec_filters(tmp_path: Path) -> None:
+    """Deterministic rtk-style exec filters."""
     from agent_hub.exec_filter import compress_output
-    from agent_hub.telemetry import derive_outcome_labels, log_routing_outcome
-    from agent_hub.trainer import train_decision_model
 
-    # 1) Structural feature extractor bounds & shape
-    sv = extract_structural_features("```python\nerror in src/a.py and src/b.py\n```\n1. step one\n2. step two", file_count=4, retry_count=2, tier="large")
-    assert len(sv) == 8
-    assert all(0.0 <= x <= 1.0 for x in sv)
-    assert sv[5] == 1.0  # code block / error signal
-    assert sv[6] == 1.0  # multi-step signal
-    assert sv[7] == 1.0  # large tier
-
-    # 2) RouteLLM outcome derivation rules
-    assert derive_outcome_labels("architectural", "worker", retry_count=0, test_status="PASS") == ("standard", False)
-    assert derive_outcome_labels("standard", "worker", retry_count=2, test_status="FAIL") == ("architectural", True)
-    assert derive_outcome_labels("standard", "expert", retry_count=0, test_status="PASS") == ("architectural", True)
-    assert derive_outcome_labels("operational", "worker", retry_count=0, test_status="PASS") == ("operational", None)
-
-    # 3) hub outcome CLI -> train_decision_model picks up from_outcomes >= 1
-    hub_home = tmp_path / "hub_home"
-    old_home = os.environ.get("AGENT_HUB_HOME")
-    old_disable = os.environ.get("AGENT_HUB_DISABLE_ONNX")
-    os.environ["AGENT_HUB_HOME"] = str(hub_home)
-    os.environ["AGENT_HUB_DISABLE_ONNX"] = "1"
-    try:
-        cli_env = os.environ.copy()
-        cli_env["AGENT_HUB_HOME"] = str(hub_home)
-        cli_proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "agent_hub.cli",
-                "outcome",
-                "--prompt",
-                "Refactor core pipeline and sync modules",
-                "--role",
-                "expert",
-                "--test-status",
-                "PASS",
-                "--retry-count",
-                "2",
-                "--json",
-            ],
-            capture_output=True,
-            text=True,
-            env=cli_env,
-            timeout=10,
-            check=False,
-        )
-        assert cli_proc.returncode == 0, cli_proc.stderr
-        cli_out = json.loads(cli_proc.stdout.strip())
-        assert cli_out["resolved_category"] == "architectural"
-        assert cli_out["resolved_delegate"] is True
-
-        # Add a second outcome via helper
-        log_routing_outcome(
-            prompt="Check git status quickly",
-            chosen_role="worker",
-            test_status="PASS",
-            predicted_category="operational",
-        )
-
-        metrics = train_decision_model()
-        assert metrics["from_outcomes"] >= 2
-    finally:
-        if old_home is None:
-            os.environ.pop("AGENT_HUB_HOME", None)
-        else:
-            os.environ["AGENT_HUB_HOME"] = old_home
-        if old_disable is None:
-            os.environ.pop("AGENT_HUB_DISABLE_ONNX", None)
-        else:
-            os.environ["AGENT_HUB_DISABLE_ONNX"] = old_disable
-
-    # 4) New rtk-style deterministic exec filters
     pip_raw = "\n".join(
         [f"Requirement already satisfied: pkg{i} in .venv/lib/site-packages (1.0.{i})" for i in range(25)]
         + ["Successfully installed newpkg-2.0.0"]
@@ -1173,130 +994,6 @@ def test_e2e_12_v4_router_outcomes_and_rtk_exec_filters(tmp_path: Path) -> None:
     json_out = compress_output("cat dump.json", json_raw)
     assert "+40 more items; use hub_raw" in json_out
     assert len(json_out) < len(json_raw)
-
-
-def test_e2e_13_signal_native_router_zero_onnx_and_signals(tmp_path: Path) -> None:
-    """T5: Default signal_native router runs <1ms, never loads ONNX/fastembed, and emits signals + decision_policy."""
-    hub_home = tmp_path / "hub_home"
-    models_dir = hub_home / "models"
-    models_dir.mkdir(parents=True)
-    # Place a semantic_router_onnx model file to prove signal_native strictly ignores it
-    (models_dir / "decision_model.json").write_text(
-        json.dumps(
-            {
-                "algorithm": "semantic_router_onnx",
-                "embedding_model": "Qwen/Qwen3-Embedding-0.6B-Q",
-                "semantic_head": {"invalid": True},
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    proj = tmp_path / "proj"
-    hub_dir = proj / ".agent-hub"
-    hub_dir.mkdir(parents=True)
-    (hub_dir / "state.json").write_text(
-        json.dumps(
-            {
-                "active_task": {
-                    "id": "T5",
-                    "title": "Signal-native router",
-                    "status": "in_progress",
-                    "retry_count": 2,
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    old_home = os.environ.get("AGENT_HUB_HOME")
-    os.environ["AGENT_HUB_HOME"] = str(hub_home)
-    try:
-        from agent_hub.decision_router import classify_task, load_router_config
-
-        cfg = load_router_config()
-        assert cfg["routing_mode"] == "signal_native"
-
-        # Ensure semantic_embedder is NOT loaded by classify_task in default signal_native mode
-        had_sem = "agent_hub.semantic_embedder" in sys.modules
-        if had_sem:
-            saved_sem = sys.modules.pop("agent_hub.semantic_embedder")
-        try:
-            # 1) Read-only / negative constraint -> operational/light + blast_radius None (no graph.json)
-            ro = classify_task(
-                "decision_router.py dosyasını kontrol et, fixleme, refactor yapma, sadece raporla",
-                project_root=proj,
-            )
-            assert ro["routing_mode"] == "signal_native"
-            assert ro["model_source"] == "signal_native"
-            assert ro["task_type"] == "operational"
-            assert ro["recommended_tier"] == "light"
-            assert ro["signals"]["read_only_constraint"] is True
-            assert ro["signals"]["blast_radius"] is None
-            assert isinstance(ro["decision_policy"], dict)
-            assert ro["decision_policy"]["mode"] == "signal_native"
-            assert "roles" in ro["decision_policy"] and "rules" in ro["decision_policy"]
-            assert ro["decision_policy"]["active_action"] == "read_only_operational"
-            assert "agent_hub.semantic_embedder" not in sys.modules
-
-            # 2) retry >= 2 and >= 5 escalation
-            r2 = classify_task("hata devam ediyor", retry_count=2, project_root=proj)
-            assert r2["signals"]["expert_required"] is True
-            assert r2["signals"]["expert_mode"] == "read_only_diagnosis"
-            assert r2["expert_escalation"]["stage"] == 1
-
-            r5 = classify_task("hata devam ediyor", retry_count=5, project_root=proj)
-            assert r5["signals"]["expert_required"] is True
-            assert r5["signals"]["expert_mode"] == "surgical_edit"
-            assert r5["expert_escalation"]["stage"] == 2
-
-            # 3) Active task inheritance from state.json on short continuation message
-            cont = classify_task("devam", project_root=proj)
-            assert cont["signals"]["active_task_inherited"] is True
-            assert cont["signals"]["active_task"]["id"] == "T5"
-            assert cont["signals"]["retry_count"] == 2
-            assert cont["signals"]["expert_required"] is True
-
-            # 4) graphify blast_radius calculation when graphify-out/graph.json exists
-            g_dir = proj / "graphify-out"
-            g_dir.mkdir(parents=True)
-            (g_dir / "graph.json").write_text(
-                json.dumps(
-                    {
-                        "nodes": [
-                            {"id": "n1", "label": "Router", "source_file": "src/agent_hub/decision_router.py"},
-                            {"id": "n2", "label": "Server", "source_file": "src/agent_hub/server.py"},
-                            {"id": "n3", "label": "CLI", "source_file": "src/agent_hub/cli.py"},
-                        ],
-                        "links": [
-                            {"source": "n1", "target": "n2"},
-                            {"source": "n1", "target": "n3"},
-                        ],
-                    }
-                ),
-                encoding="utf-8",
-            )
-            br_res = classify_task("decision_router.py içindeki sinyalleri kontrol et", project_root=proj)
-            br = br_res["signals"]["blast_radius"]
-            assert isinstance(br, dict)
-            assert br["matched_nodes"] == 1
-            assert br["neighbor_nodes"] == 2
-            assert br["affected_modules"] == 3
-
-            # 5) Latency check: warm signal_native avg < 1.0 ms
-            times = [
-                classify_task("decision_router.py kontrol et", project_root=proj)["latency_ms"]
-                for _ in range(10)
-            ]
-            assert sum(times) / len(times) < 1.0, f"Expected <1ms avg, got {times}"
-        finally:
-            if had_sem:
-                sys.modules["agent_hub.semantic_embedder"] = saved_sem
-    finally:
-        if old_home is None:
-            os.environ.pop("AGENT_HUB_HOME", None)
-        else:
-            os.environ["AGENT_HUB_HOME"] = old_home
 
 
 def test_e2e_14_worktree_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1367,12 +1064,6 @@ def test_e2e_14_worktree_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert (repo / "feature.txt").read_text(encoding="utf-8") == "parallel worker output\n"
     assert not wt_path.exists()
 
-    # 4) Verify policy rule exists in decision_router
-    from agent_hub.decision_router import classify_task
-
-    res = classify_task("paralel worker çalıştır", project_root=repo)
-    assert any("hub worktree create" in r for r in res["decision_policy"]["rules"])
-
 
 def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: Any) -> None:
     """Verify updated 4-platform presets, multi-model normalization, non-TTY safety, and wizard."""
@@ -1384,7 +1075,6 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
         normalize_role_value,
         update_platform_roles,
     )
-    from agent_hub.decision_router import classify_task
     from agent_hub.state_manager import evaluate_expert_escalation
 
     # 1) Exact 4-platform default matrix, no legacy qwen-coder leftover
@@ -1507,7 +1197,7 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
     assert m_cust["custom_flag"] == "keep-me"
     assert m_cust["roles"]["codex"]["worker"] == "custom-codex-worker"
 
-    # 6) Multi-model consumer compatibility: decision_router, state_manager, guard-rules.mjs
+    # 6) Multi-model consumer compatibility: state_manager, guard-rules.mjs
     roles_mm = normalize_role_matrix(
         {
             "codex": {
@@ -1516,11 +1206,6 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
             }
         }
     )
-    routed = classify_task("kısa kontrol yap, düzenleme", platform="codex", project_roles=roles_mm, project_root=proj)
-    assert "gpt-6.3-astra, gpt-6.2-sol" in routed["decision_policy"]["roles"]["orchestrator"]
-    assert "gpt-6-luna, qwen3.8-flash" in routed["decision_policy"]["roles"]["worker"]
-    assert routed["expert_escalation"]["recommended_model"] == ["gpt-6-luna", "qwen3.8-flash"]
-
     esc = evaluate_expert_escalation(retry_count=0, roles=roles_mm, platform="codex")
     assert esc["model"] == ["gpt-6-luna", "qwen3.8-flash"]
 
@@ -1544,9 +1229,7 @@ def test_e2e_15_role_presets_wizard_and_multimodel(tmp_path: Path, monkeypatch: 
 def test_universal_multi_agent_skill_and_fanout_guardrail(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Ensure universal orchestration skill is portable and decision_policy includes fan-out guardrail."""
-    from agent_hub.decision_router import classify_task
-
+    """Ensure universal orchestration skill is portable and contains no personal paths."""
     hub_home = tmp_path / "hub_home"
     monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
 
@@ -1566,12 +1249,6 @@ def test_universal_multi_agent_skill_and_fanout_guardrail(
     # No personal or local-only terms
     for forbidden in ("Mali", "qwen_acp", "PlanB", "C:\\Users"):
         assert forbidden.lower() not in content.lower(), f"Forbidden term {forbidden!r} found in SKILL.md"
-
-    # decision_policy fan-out / single-worker rules
-    routed = classify_task("update README and config", platform="codex", project_root=tmp_path)
-    rules = routed["decision_policy"]["rules"]
-    assert any("1 worker" in r.lower() and "parallel" in r.lower() for r in rules), rules
-    assert any("hub worktree create" in r for r in rules), rules
 
 
 def test_hub_init_skill_install_all_platforms_and_flags(

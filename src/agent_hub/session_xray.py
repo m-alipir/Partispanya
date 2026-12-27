@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
 from agent_hub.config import (
     CACHE_TTL_SECONDS,
+    get_model_token_thresholds,
     get_session_token_threshold,
     get_telemetry_log_path,
     load_project_config,
@@ -260,14 +263,19 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
             last_ts = None
 
     estimated_from_chars = total_chars // 4
-    # Prefer cumulative max_explicit_tokens when present (Codex logs report running totals),
-    # otherwise fall back to explicit sum or char-based estimate.
-    lifetime_tokens = int(
-        max(estimated_from_chars, max_explicit_tokens)
-        if max_explicit_tokens > 0
-        else max(estimated_from_chars, explicit_tokens_sum)
+    # Prefer explicit token counts (Codex logs include large base_instructions/tool JSONL boilerplate
+    # that inflates raw char-count estimates). Fall back to char-based estimate only if absent.
+    if max_explicit_tokens > 0:
+        lifetime_tokens = int(max_explicit_tokens)
+    elif explicit_tokens_sum > 0:
+        lifetime_tokens = int(explicit_tokens_sum)
+    else:
+        lifetime_tokens = int(estimated_from_chars)
+    estimated_tokens = (
+        int(active_context_tokens)
+        if active_context_tokens is not None and active_context_tokens > 0
+        else lifetime_tokens
     )
-    estimated_tokens = lifetime_tokens
 
     active_context_status = "available" if active_context_tokens is not None else "unavailable"
     resolved_provider_quota = (
@@ -278,15 +286,36 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
 
     idle_minutes = round(max(0.0, (now - last_ts).total_seconds() / 60.0), 1) if last_ts else 0.0
     activity_status = _compute_activity_status(idle_minutes)
-    # R06: idle/expired low-token sessions must NOT be flagged as marathons.
-    is_marathon = bool(
-        lifetime_tokens >= threshold
-        or (active_context_tokens is not None and active_context_tokens >= threshold)
+    dominant_model = max(model_counts.items(), key=lambda kv: kv[1])[0] if model_counts else "unknown"
+    model_limits = get_model_token_thresholds(dominant_model)
+    warn_threshold = int(model_limits["warn"])
+    critical_threshold = model_limits["critical"]
+    hard_block = bool(model_limits["hard_block"])
+    effective_threshold = (
+        int(critical_threshold)
+        if (hard_block and critical_threshold is not None)
+        else warn_threshold
+    )
+    threshold_pct = (
+        round((estimated_tokens / effective_threshold) * 100.0, 1)
+        if effective_threshold > 0
+        else 0.0
     )
 
-    dominant_model = max(model_counts.items(), key=lambda kv: kv[1])[0] if model_counts else "unknown"
+    if critical_threshold is not None and estimated_tokens >= int(critical_threshold):
+        warning_severity = "critical"
+    elif estimated_tokens >= warn_threshold:
+        warning_severity = "warn" if hard_block else "info"
+    else:
+        warning_severity = "ok"
+
+    # R06: idle/expired low-token sessions must NOT be flagged as marathons.
+    is_marathon = bool(warning_severity in ("warn", "critical", "info"))
     uses_astra = any("astra" in m.lower() for m in model_counts)
-    astra_marathon_warning = bool(is_marathon and uses_astra)
+    astra_marathon_warning = bool(is_marathon and uses_astra and warning_severity in ("warn", "critical"))
+
+    project_name = Path(session_project_root).name if session_project_root else None
+    codex_profile = _infer_codex_profile(path)
 
     return {
         "session_id": path.stem,
@@ -300,12 +329,21 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
         "provider_quota": resolved_provider_quota,
         "activity_status": activity_status,
         "project_root": session_project_root,
+        "project_name": project_name,
+        "codex_profile": codex_profile,
         "profile": session_profile,
         "idle_minutes": idle_minutes,
         "last_ts": last_ts.isoformat() if last_ts else "",
         "first_ts": first_ts.isoformat() if first_ts else "",
         "dominant_model": dominant_model,
         "model_counts": model_counts,
+        "model_tier": model_limits["tier"],
+        "warn_threshold": warn_threshold,
+        "critical_threshold": critical_threshold,
+        "hard_block": hard_block,
+        "effective_threshold": effective_threshold,
+        "threshold_pct": threshold_pct,
+        "warning_severity": warning_severity,
         "is_marathon": is_marathon,
         "astra_marathon_warning": astra_marathon_warning,
     }
@@ -336,12 +374,75 @@ def _scan_telemetry_models() -> tuple[dict[str, int], int, int]:
                 total_events += 1
                 total_returned_chars += int(rec.get("returned_chars", 0) or 0)
                 model = str(rec.get("model_hint", "") or "").strip()
-                if model:
+                if model and model.lower() != "unknown":
                     model_counts[model] = model_counts.get(model, 0) + 1
     except OSError:
         pass
 
     return (model_counts, total_events, total_returned_chars)
+
+
+@functools.lru_cache(maxsize=256)
+def _cached_git_common_dir(path_str: str) -> str | None:
+    """Resolve and cache a directory's git common dir for worktree sibling matching."""
+    if not path_str or not path_str.strip():
+        return None
+    try:
+        p = Path(path_str).expanduser()
+        if not p.is_dir():
+            return None
+        from agent_hub.project_graph import _resolve_git_common_dir
+
+        common = _resolve_git_common_dir(p.resolve())
+        return _normalize_path_str(common) if common is not None else None
+    except Exception:
+        return None
+
+
+def _infer_codex_profile(session_path: Path) -> str:
+    """Infer Codex profile dir name (e.g. `.codex-plus2`, `.codex`) from a session file path."""
+    parts = session_path.parts
+    for idx in range(len(parts) - 1, 0, -1):
+        if parts[idx].lower() == "sessions":
+            return parts[idx - 1]
+    for part in reversed(parts[:-1]):
+        if part.lower().startswith(".codex"):
+            return part
+    return session_path.parent.name
+
+
+def _discover_session_dirs(sessions_dir: str | Path | None) -> list[Path]:
+    """Return deduplicated existing Codex session directories to scan."""
+    if sessions_dir is not None:
+        return [Path(sessions_dir).expanduser().resolve()]
+
+    candidates: list[Path] = []
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    if env_home:
+        candidates.append(Path(env_home).expanduser() / "sessions")
+
+    home = Path.home()
+    candidates.append(home / ".codex" / "sessions")
+    try:
+        for entry in sorted(home.glob(".codex*/sessions")):
+            candidates.append(entry)
+    except OSError:
+        pass
+
+    seen: set[str] = set()
+    result: list[Path] = []
+    for cand in candidates:
+        try:
+            if not cand.is_dir():
+                continue
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        key = _normalize_path_str(resolved)
+        if key not in seen:
+            seen.add(key)
+            result.append(resolved)
+    return result
 
 
 def scan_sessions(
@@ -351,26 +452,40 @@ def scan_sessions(
     project_root: str | Path | None = None,
     profile: str | None = None,
 ) -> dict[str, Any]:
-    """Scan Codex session JSONL files and telemetry.jsonl for marathon/model diagnostics."""
+    """Scan Codex session JSONL files across profiles and telemetry.jsonl for marathon/model diagnostics."""
     cfg = load_project_config(root)
     tier = cfg.tier
     threshold = get_session_token_threshold(tier)
     now = datetime.now(timezone.utc)
 
-    base_dir = Path(sessions_dir).expanduser().resolve() if sessions_dir else (Path.home() / ".codex" / "sessions")
-    all_files: list[Path] = []
-    if base_dir.is_dir():
+    dirs = _discover_session_dirs(sessions_dir)
+    seen_files: set[str] = set()
+    file_entries: list[tuple[float, Path]] = []
+    for base_dir in dirs:
+        if not base_dir.is_dir():
+            continue
         try:
-            all_files = sorted(
-                (p for p in base_dir.rglob("*.jsonl") if p.is_file()),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
+            for p in base_dir.rglob("*.jsonl"):
+                if not p.is_file():
+                    continue
+                try:
+                    key = _normalize_path_str(p.resolve())
+                    if key in seen_files:
+                        continue
+                    seen_files.add(key)
+                    mtime = p.stat().st_mtime
+                except OSError:
+                    continue
+                file_entries.append((mtime, p))
         except OSError:
-            all_files = []
+            continue
+
+    file_entries.sort(key=lambda item: item[0], reverse=True)
+    all_files = [p for _, p in file_entries]
 
     total_scanned = len(all_files)
     target_root = _normalize_path_str(project_root) if project_root else None
+    target_common = _cached_git_common_dir(str(project_root)) if project_root else None
     target_profile = profile.strip().lower() if isinstance(profile, str) and profile.strip() else None
 
     sessions: list[dict[str, Any]] = []
@@ -388,7 +503,12 @@ def scan_sessions(
             if not session_pr:
                 continue
             cand = _normalize_path_str(session_pr)
-            if cand != target_root and not cand.startswith(target_root + "/"):
+            direct_match = cand == target_root or cand.startswith(target_root + "/")
+            worktree_match = (
+                target_common is not None
+                and _cached_git_common_dir(session_pr) == target_common
+            )
+            if not direct_match and not worktree_match:
                 continue
 
         if target_profile is not None:
@@ -400,17 +520,23 @@ def scan_sessions(
         for model, count in info["model_counts"].items():
             model_distribution[model] = model_distribution.get(model, 0) + count
 
-        if info["astra_marathon_warning"]:
+        if info["warning_severity"] == "critical":
             warnings.append(
-                f"ASTRA marathon warning: session `{info['session_id']}` "
-                f"({info['lifetime_tokens']} est. tokens, idle={info['idle_minutes']}m, "
-                f"threshold={threshold})"
+                f"CRITICAL ({info['model_tier']}) marathon warning: session `{info['session_id']}` "
+                f"({info['estimated_tokens']} est. tokens, {info['threshold_pct']}% of {info['effective_threshold']}, "
+                f"idle={info['idle_minutes']}m, model={info['dominant_model']})"
             )
-        elif info["is_marathon"]:
+        elif info["warning_severity"] == "warn":
             warnings.append(
-                f"Marathon session: `{info['session_id']}` "
-                f"({info['lifetime_tokens']} est. tokens, idle={info['idle_minutes']}m, "
-                f"threshold={threshold})"
+                f"Marathon warning ({info['model_tier']}): session `{info['session_id']}` "
+                f"({info['estimated_tokens']} est. tokens, {info['threshold_pct']}% of {info['effective_threshold']}, "
+                f"idle={info['idle_minutes']}m, model={info['dominant_model']})"
+            )
+        elif info["warning_severity"] == "info":
+            warnings.append(
+                f"Soft info ({info['model_tier']}): session `{info['session_id']}` "
+                f"({info['estimated_tokens']} est. tokens, {info['threshold_pct']}% of {info['effective_threshold']}, "
+                f"idle={info['idle_minutes']}m, model={info['dominant_model']})"
             )
 
     tel_models, _tel_events, _tel_chars = _scan_telemetry_models()

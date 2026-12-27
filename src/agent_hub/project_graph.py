@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -25,6 +26,7 @@ from agent_hub.config import (
     STATE_JSON_FILENAME,
     STATE_MD_FILENAME,
     detect_project_tier,
+    get_hub_home,
     get_registry_path,
     load_global_config,
     load_project_config,
@@ -407,6 +409,16 @@ def _save_registry_entries(entries: list[dict[str, Any]]) -> None:
     )
 
 
+def _is_temp_or_pytest_path(path: Path) -> bool:
+    norm = normalize_path(path).lower()
+    temp_root = normalize_path(Path(tempfile.gettempdir())).lower()
+    if norm == temp_root or norm.startswith(temp_root + "/"):
+        return True
+    if "/pytest-" in norm or "/appdata/local/temp/" in norm or "/tmp/" in norm:
+        return True
+    return False
+
+
 def register_project(root: str | Path = ".") -> dict[str, Any]:
     """Register or update a project entry in the global `projects.json` registry."""
     root_path = Path(root).expanduser().resolve()
@@ -423,6 +435,9 @@ def register_project(root: str | Path = ".") -> dict[str, Any]:
         "tasks_preview": _active_tasks_preview(tasks_path),
         "last_activity_ts": cfg.last_activity_ts if cfg.last_activity_ts is not None else time.time(),
     }
+
+    if _is_temp_or_pytest_path(root_path) and not _is_temp_or_pytest_path(get_hub_home()):
+        return entry
 
     target_key = normalize_path(root_path)
     entries = _load_registry_entries()
@@ -441,8 +456,12 @@ def register_project(root: str | Path = ".") -> dict[str, Any]:
 
 
 def list_registered_projects() -> list[dict[str, Any]]:
-    """Return registered projects sorted by most recent activity first."""
-    entries = _load_registry_entries()
+    """Return registered projects that exist on disk, sorted by most recent activity first."""
+    entries = [
+        item
+        for item in _load_registry_entries()
+        if isinstance(item.get("root"), str) and Path(item["root"]).is_dir()
+    ]
     entries.sort(
         key=lambda item: float(item.get("last_activity_ts") or 0.0),
         reverse=True,

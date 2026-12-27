@@ -264,37 +264,39 @@ def test_ui_mutating_endpoints_enforce_localhost_and_json_content_type(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AGENT_HUB_HOME", str(tmp_path / "hub_home"))
+    proj_dir = tmp_path / "proj"
+    (proj_dir / ".agent-hub").mkdir(parents=True)
     app = ui_server.create_app()
     client = TestClient(app, base_url="http://127.0.0.1:8765")
 
     # Non-localhost Host -> 403
     r_host = client.post(
-        "/api/router/config",
-        json={"enabled": True},
+        "/api/projects/tier",
+        json={"root": str(proj_dir), "tier": "medium"},
         headers={"host": "evil.example.com"},
     )
     assert r_host.status_code == 403
 
     # Non-localhost Origin -> 403
     r_origin = client.post(
-        "/api/router/config",
-        json={"enabled": True},
+        "/api/projects/tier",
+        json={"root": str(proj_dir), "tier": "medium"},
         headers={"origin": "https://evil.example.com"},
     )
     assert r_origin.status_code == 403
 
     # Missing/non-JSON Content-Type -> 415
     r_ct = client.post(
-        "/api/router/config",
-        content="enabled=true",
+        "/api/projects/tier",
+        content="tier=medium",
         headers={"content-type": "text/plain"},
     )
     assert r_ct.status_code == 415
 
     # Valid localhost + Origin + application/json -> 200
     r_ok = client.post(
-        "/api/router/config",
-        json={"enabled": True},
+        "/api/projects/tier",
+        json={"root": str(proj_dir), "tier": "medium"},
         headers={"origin": "http://127.0.0.1:8765"},
     )
     assert r_ok.status_code == 200

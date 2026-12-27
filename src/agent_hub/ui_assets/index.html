@@ -280,15 +280,16 @@
 
   .bar-row {
     display: grid;
-    grid-template-columns: 150px 1fr 110px;
+    grid-template-columns: 150px 1fr 135px;
     align-items: center;
     gap: 10px;
     margin-bottom: 8px;
     font-size: 12px;
   }
   .bar-track {
-    height: 8px;
-    background: var(--bg-input);
+    height: 10px;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.28);
     border-radius: 999px;
     overflow: hidden;
   }
@@ -422,7 +423,9 @@
     color: var(--text);
     margin: 0;
   }
-  .role-table input {
+  .role-table input,
+  .role-table select {
+    width: 100%;
     padding: 5px 8px;
     font-size: 12px;
     font-family: var(--mono);
@@ -445,7 +448,6 @@
   <nav class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="lens">Tasarruf &amp; Kara Delik</button>
     <button class="tab-btn" data-tab="projects">Projeler &amp; Graphify</button>
-    <button class="tab-btn" data-tab="router">Karar Modeli &amp; Routing</button>
     <button class="tab-btn" data-tab="sync">Ajan Bağlantıları (Sync)</button>
     <button class="tab-btn" data-tab="xray">Sohbet &amp; Kota Röntgeni</button>
   </nav>
@@ -454,6 +456,15 @@
 <main>
   <!-- TAB 1: AgentLens -->
   <section id="tab-lens" class="tab-panel active">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
+      <div class="card-sub">Genel bakış metriklerini tüm projeler veya tek bir proje için filtreleyin.</div>
+      <div class="row-actions">
+        <label for="lens-project-filter" style="font-size:12px;color:var(--muted);margin:0;">Proje:</label>
+        <select id="lens-project-filter" style="width:auto;min-width:190px;padding:5px 10px;font-size:12px;">
+          <option value="all">Tümü (Evrensel)</option>
+        </select>
+      </div>
+    </div>
     <div class="grid grid-kpi">
       <div class="card">
         <div class="kpi-label">Kurtarılan Token (Tahmini)</div>
@@ -514,7 +525,7 @@
       <div class="card-header">
         <div>
           <h3 class="card-title">Canlı <code>hooks.jsonl</code> Akışı (Son 50)</h3>
-          <div class="card-sub">Hook kararları, araç ve sebep özeti</div>
+          <div class="card-sub">Ajan araç çağrılarına uygulanan hook kararlarını (izin, engelleme, yeniden yazma) gerçek zamanlı listeler.</div>
         </div>
         <div class="row-actions">
           <div class="filter-pills" id="hook-filters">
@@ -534,6 +545,7 @@
           <thead>
             <tr>
               <th>Zaman</th>
+              <th>Proje</th>
               <th>Adapter</th>
               <th>Araç</th>
               <th>Karar</th>
@@ -541,7 +553,7 @@
             </tr>
           </thead>
           <tbody id="hooks-tbody">
-            <tr><td colspan="5" class="empty">Kayıt bulunamadı.</td></tr>
+            <tr><td colspan="6" class="empty">Kayıt bulunamadı.</td></tr>
           </tbody>
         </table>
       </div>
@@ -598,27 +610,27 @@
               <tbody>
                 <tr>
                   <td class="mono" style="font-weight:600;">codex</td>
-                  <td><input id="role-codex-orchestrator" type="text" /></td>
-                  <td><input id="role-codex-expert" type="text" /></td>
-                  <td><input id="role-codex-worker" type="text" /></td>
+                  <td><select id="role-codex-orchestrator"></select></td>
+                  <td><select id="role-codex-expert"></select></td>
+                  <td><select id="role-codex-worker"></select></td>
                 </tr>
                 <tr>
                   <td class="mono" style="font-weight:600;">antigravity</td>
-                  <td><input id="role-antigravity-orchestrator" type="text" /></td>
-                  <td><input id="role-antigravity-expert" type="text" /></td>
-                  <td><input id="role-antigravity-worker" type="text" /></td>
+                  <td><select id="role-antigravity-orchestrator"></select></td>
+                  <td><select id="role-antigravity-expert"></select></td>
+                  <td><select id="role-antigravity-worker"></select></td>
                 </tr>
                 <tr>
                   <td class="mono" style="font-weight:600;">qwen</td>
-                  <td><input id="role-qwen-orchestrator" type="text" /></td>
-                  <td><input id="role-qwen-expert" type="text" /></td>
-                  <td><input id="role-qwen-worker" type="text" /></td>
+                  <td><select id="role-qwen-orchestrator"></select></td>
+                  <td><select id="role-qwen-expert"></select></td>
+                  <td><select id="role-qwen-worker"></select></td>
                 </tr>
                 <tr>
                   <td class="mono" style="font-weight:600;">claude</td>
-                  <td><input id="role-claude-orchestrator" type="text" /></td>
-                  <td><input id="role-claude-expert" type="text" /></td>
-                  <td><input id="role-claude-worker" type="text" /></td>
+                  <td><select id="role-claude-orchestrator"></select></td>
+                  <td><select id="role-claude-expert"></select></td>
+                  <td><select id="role-claude-worker"></select></td>
                 </tr>
               </tbody>
             </table>
@@ -633,7 +645,7 @@
           <div class="card-header">
             <div>
               <h3 class="card-title">Canlı Durum &amp; Görev Kuyruğu</h3>
-              <div class="card-sub"><code>.agent-hub/state.json</code> → <code>STATE.md</code> (&le;44 satır)</div>
+              <div class="card-sub">Aktif görev, kilitli kararlar ve sıradaki işler burada tutulur; değişiklikler <code>state.json</code> ve <code>STATE.md</code> (&le;44 satır) dosyalarına yazılır.</div>
             </div>
             <span class="badge badge-green">ledger</span>
           </div>
@@ -655,6 +667,7 @@
                 <option value="in_progress">in_progress</option>
                 <option value="blocked">blocked</option>
                 <option value="done">done</option>
+                <option value="completed">completed</option>
               </select>
             </div>
           </div>
@@ -692,69 +705,7 @@
           <h3 class="card-title">Önizleme: <code>.agent-hub/STATE.md</code></h3>
           <button id="copy-state-md-btn" class="btn-sm">STATE.md Kopyala</button>
         </div>
-        <pre id="state-md-preview" class="code-preview">—</pre>
-      </div>
-    </div>
-  </section>
-
-  <!-- TAB 3: Decision Model & Routing -->
-  <section id="tab-router" class="tab-panel">
-    <div class="grid grid-2">
-      <div class="card">
-        <div class="card-header">
-          <h3 class="card-title">Eşik ve Model Yönlendirme Ayarları</h3>
-          <span class="badge badge-cyan">router_config</span>
-        </div>
-        <div class="field">
-          <label for="cfg-threshold">Güven Eşiği (confidence_threshold)</label>
-          <input id="cfg-threshold" type="number" step="0.05" min="0" max="1" value="0.65" />
-        </div>
-        <div class="grid grid-2" style="gap:10px;">
-          <div class="field">
-            <label for="cfg-small-limit">Small Dosya Limiti</label>
-            <input id="cfg-small-limit" type="number" min="1" value="3" />
-          </div>
-          <div class="field">
-            <label for="cfg-large-limit">Large Dosya Limiti</label>
-            <input id="cfg-large-limit" type="number" min="1" value="15" />
-          </div>
-        </div>
-        <div class="grid grid-3" style="gap:10px;">
-          <div class="field">
-            <label for="cfg-model-small">Small Model</label>
-            <input id="cfg-model-small" type="text" value="flash" />
-          </div>
-          <div class="field">
-            <label for="cfg-model-medium">Medium Model</label>
-            <input id="cfg-model-medium" type="text" value="default" />
-          </div>
-          <div class="field">
-            <label for="cfg-model-large">Large Model</label>
-            <input id="cfg-model-large" type="text" value="pro" />
-          </div>
-        </div>
-        <div class="row-actions">
-          <button id="save-router-btn" class="btn-primary">Ayarları Kaydet</button>
-          <button id="train-model-btn" class="btn-green">Geçmiş Verilerle Modeli Eğit</button>
-        </div>
-        <div id="train-result" class="sim-result" style="display:none;"></div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <h3 class="card-title">Canlı Prompt Simülatörü</h3>
-          <span class="badge badge-muted">dry-run</span>
-        </div>
-        <div class="field">
-          <label for="sim-prompt">Örnek Görev Prompt'u</label>
-          <textarea id="sim-prompt" placeholder="Örn: Auth token refresh akışındaki race condition bug'ını 6 dosyada refactor et..."></textarea>
-        </div>
-        <div class="field">
-          <label for="sim-files">Etkilenecek Dosya Sayısı</label>
-          <input id="sim-files" type="number" min="0" value="2" />
-        </div>
-        <button id="sim-run-btn" class="btn-primary">Simüle Et</button>
-        <div id="sim-result" class="sim-result" style="display:none;"></div>
+        <pre id="state-md-preview" class="code-preview">Henüz STATE.md içeriği oluşturulmadı. 'State Kaydet' veya 'Kaydet &amp; Mühürle' ile oluşturabilirsiniz.</pre>
       </div>
     </div>
   </section>
@@ -795,10 +746,11 @@
           <div class="card-sub">Tier token eşiği (<code>45K</code> / <code>60K</code> / <code>80K</code>), model dağılımı ve maraton oturum tespiti.</div>
         </div>
         <div class="row-actions">
-          <select id="xray-root-select" style="width:auto;padding:5px 8px;font-size:12px;">
-            <option value="">Varsayılan (cwd)</option>
+          <select id="xray-root-select" style="width:auto;padding:5px 8px;font-size:12px;" title="Taranacak proje filtresi">
+            <option value="all">Tümü (Tüm Projeler)</option>
           </select>
-          <select id="xray-platform-select" style="width:auto;padding:5px 8px;font-size:12px;">
+          <label for="xray-platform-select" style="font-size:12px;color:var(--muted);margin:0;">Handoff Hedefi:</label>
+          <select id="xray-platform-select" style="width:auto;padding:5px 8px;font-size:12px;" title="Handoff prompt'unun hazırlanacağı hedef platform (X-Ray oturum filtresi değildir)">
             <option value="codex">codex</option>
             <option value="antigravity">antigravity</option>
             <option value="qwen">qwen</option>
@@ -834,14 +786,20 @@
       <div class="grid grid-2">
         <div class="card" style="background:var(--bg-elev);">
           <div class="card-header">
-            <h3 class="card-title">Model Dağılımı</h3>
+            <div>
+              <h3 class="card-title">Model Dağılımı</h3>
+              <div class="card-sub">Oturumlarda ve telemetride en sık kullanılan modellerin dağılımı; yüksek maliyetli modeller uyarı rozetiyle işaretlenir.</div>
+            </div>
             <span class="badge badge-muted">sessions + telemetry</span>
           </div>
           <div id="xray-models-container"><div class="empty">Veri yok.</div></div>
         </div>
         <div class="card" style="background:var(--bg-elev);">
           <div class="card-header">
-            <h3 class="card-title">Maraton &amp; Kota Uyarıları</h3>
+            <div>
+              <h3 class="card-title">Maraton &amp; Kota Uyarıları</h3>
+              <div class="card-sub">Tier eşiği aşıldığında veya oturum uzadığında kota riski artar; devam etmeden önce <code>/compact</code> çalıştırın veya yeni oturum başlatın.</div>
+            </div>
             <span class="badge badge-amber">diagnostics</span>
           </div>
           <div id="xray-warnings-container"><div class="empty">Aktif uyarı yok.</div></div>
@@ -850,14 +808,18 @@
 
       <div class="card mt-16" style="background:var(--bg-elev);">
         <div class="card-header">
-          <h3 class="card-title">Son Oturumlar</h3>
-          <span class="card-sub">tahmini token / tier eşiği ilerleme çubuğu</span>
+          <div>
+            <h3 class="card-title">Son Oturumlar</h3>
+            <div class="card-sub">Taranan JSONL oturumlarının tahmini token tüketimi ve tier eşiği doluluk oranı; kritik satırlarda handoff ile yeni sohbete geçin.</div>
+          </div>
+          <span class="card-sub">token / tier eşiği</span>
         </div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
               <tr>
                 <th>Oturum ID</th>
+                <th>Proje</th>
                 <th>Dominant Model</th>
                 <th>Tahmini Token</th>
                 <th style="min-width:160px;">Eşik Doluluğu</th>
@@ -866,7 +828,7 @@
               </tr>
             </thead>
             <tbody id="xray-sessions-tbody">
-              <tr><td colspan="6" class="empty">Henüz oturum taranmadı.</td></tr>
+              <tr><td colspan="7" class="empty">Henüz oturum taranmadı.</td></tr>
             </tbody>
           </table>
         </div>
@@ -910,14 +872,40 @@
   let autoTimer = null;
   let cachedProjects = [];
   let selectedProjectRoot = "";
+  let isBackendOnline = null;
+  let offlineToastShown = false;
   const ROLE_PLATFORMS = ["codex", "antigravity", "qwen", "claude"];
   const ROLE_KEYS = ["orchestrator", "expert", "worker"];
+  const ROLE_MODEL_OPTIONS = {
+    codex: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"],
+    antigravity: ["carbon/neon", "helium", "hydrogen/flash"],
+    qwen: ["qwen-max/plus", "qwen-coder", "qwen3.8-flash"],
+    claude: ["opus", "sonnet", "haiku"],
+  };
 
   const $ = (id) => document.getElementById(id);
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
   }[c]));
   const fmt = (n) => Number(n || 0).toLocaleString("tr-TR");
+  function fmtCompact(n) {
+    const v = Number(n || 0);
+    if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (v >= 100_000) return `${Math.round(v / 1_000)}K`;
+    if (v >= 1_000) return `${(v / 1_000).toFixed(1).replace(/\.0$/, "")}K`;
+    return String(Math.round(v));
+  }
+  function pathBase(p) {
+    const s = String(p || "").replace(/[\\/]+$/, "");
+    if (!s) return "";
+    const parts = s.split(/[\\/]/);
+    return parts[parts.length - 1] || "";
+  }
+  function fmtTimeHHMM(ts) {
+    if (!ts) return "—";
+    const m = String(ts).match(/T(\d{2}:\d{2})/) || String(ts).match(/(\d{2}:\d{2})/);
+    return m ? m[1] : "—";
+  }
 
   function toast(msg, isErr = false) {
     const el = $("toast");
@@ -949,16 +937,40 @@
     });
   });
 
-  // Health
-  async function loadHealth() {
+  // Health & Offline status
+  function setBackendStatus(online, serviceLabel) {
     const badge = $("health-badge");
+    if (online) {
+      if (isBackendOnline === false) {
+        toast("Sunucu bağlantısı yeniden kuruldu.");
+      }
+      isBackendOnline = true;
+      offlineToastShown = false;
+      badge.className = "badge badge-green";
+      badge.title = "Arka uç sunucusu çevrimiçi.";
+      if (serviceLabel) {
+        badge.innerHTML = `<span class="dot"></span>${esc(serviceLabel)}`;
+      } else if (badge.textContent.includes("çevrimdışı") || badge.textContent.includes("bağlanıyor")) {
+        badge.innerHTML = `<span class="dot"></span>ok`;
+      }
+    } else {
+      isBackendOnline = false;
+      badge.className = "badge badge-rose";
+      badge.title = "Arka uç sunucusuna ulaşılamıyor. Otomatik yenileme sessizce tekrar deneyecek.";
+      badge.innerHTML = `<span class="dot"></span>çevrimdışı`;
+      if (!offlineToastShown) {
+        offlineToastShown = true;
+        toast("Sunucu çevrimdışı — bağlantı kesildi.", true);
+      }
+    }
+  }
+
+  async function loadHealth() {
     try {
       const d = await api("/api/health");
-      badge.className = "badge badge-green";
-      badge.innerHTML = `<span class="dot"></span>${esc(d.service || "ok")}`;
+      setBackendStatus(true, d.service || "ok");
     } catch {
-      badge.className = "badge badge-rose";
-      badge.innerHTML = `<span class="dot"></span>çevrimdışı`;
+      setBackendStatus(false);
     }
   }
 
@@ -978,16 +990,21 @@
       return String(h.decision || "").toLowerCase().includes(hookFilter);
     });
     if (!rows.length) {
-      tbody.innerHTML = `<tr><td colspan="5" class="empty">Bu filtreyle eşleşen hook kaydı yok.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" class="empty">Bu filtreyle eşleşen hook kaydı yok.</td></tr>`;
       return;
     }
     tbody.innerHTML = rows.map((h) => {
       const ts = h.ts ? String(h.ts).replace("T", " ").slice(0, 19) : "—";
-      const detail = [h.reason, h.raw_command].filter(Boolean).join(" — ");
+      const projRaw = h.cwd || h.project_root || h.root || "";
+      const proj = pathBase(projRaw) || "—";
+      const adapter = h.adapter || h.agent || "—";
+      const tool = h.tool || h.rule || "—";
+      const detail = [h.reason, h.raw_command, h.cmd, h.target].filter(Boolean).join(" — ");
       return `<tr>
         <td class="mono" style="white-space:nowrap;color:var(--muted);">${esc(ts)}</td>
-        <td>${esc(h.adapter || "—")}</td>
-        <td class="mono">${esc(h.tool || "—")}</td>
+        <td class="mono" style="white-space:nowrap;" title="${esc(projRaw)}">${esc(proj)}</td>
+        <td>${esc(adapter)}</td>
+        <td class="mono">${esc(tool)}</td>
         <td>${decisionBadge(h.decision)}</td>
         <td class="mono" style="color:var(--muted);">${esc(detail || "—")}</td>
       </tr>`;
@@ -996,10 +1013,17 @@
 
   async function loadStats() {
     try {
-      const s = await api("/api/stats");
+      const projVal = $("lens-project-filter") ? $("lens-project-filter").value : "all";
+      const statsUrl = projVal && projVal !== "all"
+        ? `/api/stats?project=${encodeURIComponent(projVal)}`
+        : "/api/stats";
+      const s = await api(statsUrl);
+      setBackendStatus(true);
       $("kpi-tokens").textContent = fmt(s.estimated_tokens_saved);
       $("kpi-ratio").textContent = `Tasarruf oranı: %${s.savings_ratio_pct ?? 0}`;
-      $("kpi-raw").textContent = `${fmt(s.total_raw_chars)} / ${fmt(s.total_returned_chars)}`;
+      const kpiRaw = $("kpi-raw");
+      kpiRaw.textContent = `${fmtCompact(s.total_raw_chars)} / ${fmtCompact(s.total_returned_chars)}`;
+      kpiRaw.title = `Ham: ${fmt(s.total_raw_chars)} karakter · Dönen: ${fmt(s.total_returned_chars)} karakter`;
       $("kpi-saved-chars").textContent = `${fmt(s.total_saved_chars)} karakter budandı`;
       $("kpi-cache").textContent = `%${Math.round((s.cache_hit_rate || 0) * 100)}`;
       $("kpi-calls").textContent = `${fmt(s.total_calls)} toplam çağrı (${fmt(s.cache_hits)} hit)`;
@@ -1024,7 +1048,7 @@
             return `<div class="bar-row">
               <span class="mono" title="${esc(name)}" style="overflow:hidden;text-overflow:ellipsis;">${esc(name)}</span>
               <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-              <span class="mono" style="text-align:right;color:var(--muted);">${fmt(info.calls)} · ${fmt(info.saved_chars)}</span>
+              <span class="mono" title="${fmt(info.calls)} çağrı · ${fmt(info.saved_chars)} karakter kurtarıldı" style="text-align:right;color:var(--text);font-weight:500;">${fmt(info.calls)} · ${fmtCompact(info.saved_chars)}</span>
             </div>`;
           }).join("")
         : `<div class="empty">Henüz telemetri kaydı yok.</div>`;
@@ -1038,22 +1062,28 @@
       // Top costly
       const costly = s.top_costly || [];
       $("top-costly-container").innerHTML = costly.length
-        ? `<table><thead><tr><th>Araç</th><th>Ham</th><th>Dönen</th><th>Model</th></tr></thead><tbody>` +
-          costly.slice(0, 6).map((c) =>
-            `<tr>
+        ? `<table><thead><tr><th>Saat</th><th>Proje</th><th>Araç</th><th>Ham</th><th>Dönen</th><th>Model</th></tr></thead><tbody>` +
+          costly.slice(0, 6).map((c) => {
+            const projRaw = c.project_root || "";
+            const proj = pathBase(projRaw) || "—";
+            const hhmm = fmtTimeHHMM(c.ts);
+            const modelText = (c.model_hint && c.model_hint !== "unknown") ? c.model_hint : "—";
+            return `<tr>
+              <td class="mono" style="white-space:nowrap;color:var(--muted);" title="${esc(c.ts || "")}">${esc(hhmm)}</td>
+              <td class="mono" style="white-space:nowrap;" title="${esc(projRaw)}">${esc(proj)}</td>
               <td class="mono">${esc(c.tool || "—")}</td>
               <td class="mono">${fmt(c.raw_chars)}</td>
               <td class="mono">${fmt(c.returned_chars)}</td>
-              <td><span class="badge badge-muted">${esc(c.model_hint || "unknown")}</span></td>
-            </tr>`
-          ).join("") + `</tbody></table>`
+              <td><span class="badge badge-muted">${esc(modelText)}</span></td>
+            </tr>`;
+          }).join("") + `</tbody></table>`
         : `<div class="empty">Henüz yüksek maliyetli çağrı yok.</div>`;
 
       cachedHooks = s.recent_hooks || [];
       renderHooks();
       $("last-updated").textContent = new Date().toLocaleTimeString("tr-TR");
-    } catch (err) {
-      toast("İstatistikler alınamadı: " + err.message, true);
+    } catch {
+      setBackendStatus(false);
     }
   }
 
@@ -1081,11 +1111,21 @@
   function populateRoleInputs(roles) {
     ROLE_PLATFORMS.forEach((plat) => {
       const pRoles = (roles && roles[plat]) || {};
+      const known = ROLE_MODEL_OPTIONS[plat] || [];
       ROLE_KEYS.forEach((rk) => {
         const el = $(`role-${plat}-${rk}`);
         if (!el) return;
         const val = pRoles[rk];
-        el.value = Array.isArray(val) ? val.join(", ") : (val || "");
+        const current = Array.isArray(val) ? val.join(", ") : String(val || "").trim();
+        const opts = known.slice();
+        if (current && !opts.includes(current)) {
+          opts.push(current);
+        }
+        el.innerHTML = `<option value="">— seç —</option>` + opts.map((m) => {
+          const isCustom = !known.includes(m);
+          return `<option value="${esc(m)}">${esc(m)}${isCustom ? " (özel)" : ""}</option>`;
+        }).join("");
+        el.value = current;
       });
     });
   }
@@ -1119,7 +1159,8 @@
       if (item && typeof item === "object") return item.title || item.id || JSON.stringify(item);
       return String(item || "");
     }).join("\n");
-    $("state-md-preview").textContent = stateMd || "—";
+    const mdText = String(stateMd || "").trim();
+    $("state-md-preview").textContent = mdText || "Henüz STATE.md içeriği oluşturulmadı. 'State Kaydet' veya 'Kaydet & Mühürle' ile oluşturabilirsiniz.";
   }
 
   async function loadProjectEditor(root) {
@@ -1152,10 +1193,29 @@
   function syncXrayRootOptions(projects) {
     const sel = $("xray-root-select");
     const prev = sel.value;
-    sel.innerHTML = `<option value="">Varsayılan (cwd)</option>` +
+    sel.innerHTML = `<option value="all">Tümü (Tüm Projeler)</option>` +
       projects.map((p) => `<option value="${esc(p.root)}">${esc(p.name || p.root)}</option>`).join("");
-    if (prev && projects.some((p) => p.root === prev)) sel.value = prev;
+    if (prev && prev !== "all" && projects.some((p) => p.root === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = "all";
+    }
   }
+
+  function syncLensProjectOptions(projects) {
+    const sel = $("lens-project-filter");
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = `<option value="all">Tümü (Evrensel)</option>` +
+      projects.map((p) => `<option value="${esc(p.root)}">${esc(p.name || p.root)}</option>`).join("");
+    if (prev && prev !== "all" && projects.some((p) => p.root === prev)) {
+      sel.value = prev;
+    } else {
+      sel.value = "all";
+    }
+  }
+
+  $("lens-project-filter").addEventListener("change", loadStats);
 
   // Projects
   async function loadProjects() {
@@ -1165,6 +1225,7 @@
       const projects = data.projects || [];
       cachedProjects = projects;
       syncXrayRootOptions(projects);
+      syncLensProjectOptions(projects);
       if (!projects.length) {
         box.innerHTML = `<div class="empty" style="grid-column:1/-1;">Kayıtlı proje bulunamadı. Bir projede <code>hub init</code> çalıştırın.</div>`;
         $("project-editor-panel").style.display = "none";
@@ -1314,92 +1375,43 @@
   $("save-seal-state-btn").addEventListener("click", () => saveProjectState(true));
   $("copy-state-md-btn").addEventListener("click", () => copyText($("state-md-preview").textContent, "STATE.md"));
 
-  // Router config & simulator
-  async function loadRouterConfig() {
-    try {
-      const data = await api("/api/router/config");
-      const cfg = data.config || {};
-      $("cfg-threshold").value = cfg.confidence_threshold ?? 0.65;
-      $("cfg-small-limit").value = cfg.small_file_limit ?? 3;
-      $("cfg-large-limit").value = cfg.large_file_limit ?? 15;
-      const tm = cfg.tier_models || {};
-      $("cfg-model-small").value = tm.small || "flash";
-      $("cfg-model-medium").value = tm.medium || "default";
-      $("cfg-model-large").value = tm.large || "pro";
-    } catch (err) {
-      toast("Router ayarları okunamadı: " + err.message, true);
+  // Sync
+  function syncBadgeMeta(status) {
+    const s = String(status || "").toLowerCase();
+    if (s === "synced" || s === "active" || s === "ok" || s === "installed") {
+      return { cls: "badge-green", label: "Senkronize", tip: "Yapılandırma güncel ve eşleşmiş." };
     }
+    if (s === "differs") {
+      return { cls: "badge-amber", label: "Farklı - Güncellenebilir", tip: "Yerel dosya ile şablon farklı; 'Uygula' ile güncellenebilir." };
+    }
+    if (s === "protected") {
+      return { cls: "badge-amber", label: "Korumalı - Manuel", tip: "token_guard.py korumalı; değişiklikler manuel uygulanmalı." };
+    }
+    if (s === "missing") {
+      return { cls: "badge-muted", label: "Eksik", tip: "Ajan yapılandırma dosyası bulunamadı." };
+    }
+    if (s === "not_installed") {
+      return { cls: "badge-muted", label: "Kurulu Değil", tip: "Bu ajan sistemde kurulu görünmüyor; kurulduğunda otomatik algılanır." };
+    }
+    return { cls: "badge-muted", label: status || "Bilinmiyor", tip: "Durum bilgisi alınamadı." };
   }
 
-  $("save-router-btn").addEventListener("click", async () => {
-    try {
-      const payload = {
-        confidence_threshold: Number($("cfg-threshold").value || 0.65),
-        small_file_limit: Number($("cfg-small-limit").value || 3),
-        large_file_limit: Number($("cfg-large-limit").value || 15),
-        tier_models: {
-          small: $("cfg-model-small").value.trim() || "flash",
-          medium: $("cfg-model-medium").value.trim() || "default",
-          large: $("cfg-model-large").value.trim() || "pro",
-        },
-      };
-      const res = await api("/api/router/config", { method: "POST", body: JSON.stringify(payload) });
-      toast(res.fallback ? "Ayarlar kaydedildi (yerel fallback)." : "Router ayarları kaydedildi.");
-    } catch (err) {
-      toast("Kaydetme hatası: " + err.message, true);
-    }
-  });
-
-  $("sim-run-btn").addEventListener("click", async () => {
-    const out = $("sim-result");
-    try {
-      const res = await api("/api/router/simulate", {
-        method: "POST",
-        body: JSON.stringify({
-          prompt: $("sim-prompt").value,
-          file_count: Number($("sim-files").value || 0),
-        }),
+  function formatSyncOutput(res) {
+    if (res && Array.isArray(res.files) && res.files.length) {
+      const blocks = res.files.map((f) => {
+        const hdr = `=== [${f.agent || "?"}] ${f.path || ""} (${f.action || (f.changed ? "update" : "noop")}) ===`;
+        if (f.diff && String(f.diff).trim()) {
+          return `${hdr}\n${String(f.diff).trimEnd()}`;
+        }
+        return `${hdr}\n${f.changed ? "(değişiklik var, diff boş)" : "(değişiklik yok)"}`;
       });
-      out.style.display = "block";
-      const tier = res.recommended_tier || res.tier || res.decision || "—";
-      const models = Array.isArray(res.recommended_models) ? res.recommended_models.slice(0, 4).join(", ") : (res.model || "default");
-      const badgeCls = (tier === "large" || tier === "heavy") ? "badge-rose" : ((tier === "medium" || tier === "standard") ? "badge-amber" : "badge-green");
-      const meta = [];
-      if (res.task_type) meta.push(`tip: ${res.task_type}`);
-      if (res.complexity_score != null) meta.push(`karmaşıklık: ${res.complexity_score}`);
-      if (res.delegation_score != null) meta.push(`delegasyon: ${res.delegation_score} (${res.should_delegate ? "evet" : "hayır"})`);
-      if (res.confidence != null) meta.push(`güven: %${Math.round(res.confidence * 100)}`);
-      out.innerHTML = `<div class="row-actions" style="margin-bottom:6px;">
-          <span class="badge ${badgeCls}">${esc(tier)}</span>
-          <span class="badge badge-cyan">model: ${esc(models)}</span>
-          ${res.model_source ? `<span class="badge badge-muted">${esc(res.model_source)}</span>` : ""}
-        </div>
-        ${meta.length ? `<div style="margin-bottom:4px;">${esc(meta.join(" · "))}</div>` : ""}
-        <div style="color:var(--muted);">${esc(res.reason || (res.probabilities ? "Olasılıklar: " + JSON.stringify(res.probabilities) : JSON.stringify(res)))}</div>`;
-    } catch (err) {
-      out.style.display = "block";
-      out.textContent = "Simülasyon hatası: " + err.message;
+      return blocks.join("\n\n");
     }
-  });
+    if (res && res.diff) return res.diff;
+    if (res && res.message) return res.message;
+    return "Tüm dosyalar güncel, değişiklik yok.";
+  }
 
-  $("train-model-btn").addEventListener("click", async () => {
-    const btn = $("train-model-btn");
-    const out = $("train-result");
-    btn.disabled = true;
-    try {
-      const res = await api("/api/router/train", { method: "POST" });
-      out.style.display = "block";
-      out.innerHTML = `<span class="badge ${res.ok ? "badge-green" : "badge-amber"}">${res.ok ? "Eğitim Tamamlandı" : "Hazır Değil"}</span>
-        <pre class="mono" style="margin:8px 0 0;color:var(--muted);white-space:pre-wrap;">${esc(JSON.stringify(res, null, 2))}</pre>`;
-      toast(res.ok ? "Model eğitildi." : (res.message || "Eğitim modülü henüz aktif değil."), !res.ok);
-    } catch (err) {
-      toast("Eğitim hatası: " + err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
-  });
-
-  // Sync
   function renderDiff(text) {
     const box = $("sync-diff");
     if (!text) {
@@ -1407,6 +1419,7 @@
       return;
     }
     box.innerHTML = String(text).split("\n").map((line) => {
+      if (line.startsWith("===")) return `<span class="diff-hdr" style="font-weight:700;margin-top:4px;">${esc(line)}</span>`;
       if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
       if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
       if (line.startsWith("@@") || line.startsWith("+++") || line.startsWith("---")) return `<span class="diff-hdr">${esc(line)}</span>`;
@@ -1430,21 +1443,19 @@
         }));
       } else {
         adapters = [
-          { name: "Codex", status: "unknown", connected: false },
-          { name: "Antigravity", status: "unknown", connected: false },
-          { name: "OpenCode", status: "unknown", connected: false },
+          { name: "Codex", status: "missing", connected: false },
+          { name: "Antigravity", status: "missing", connected: false },
+          { name: "OpenCode", status: "missing", connected: false },
         ];
       }
       const backupCount = data.backup_count ?? (Array.isArray(data.backups) ? data.backups.length : 0);
       $("sync-backup-info").textContent = `Yedek sayısı: ${backupCount}`;
       $("sync-adapters").innerHTML = adapters.map((a) => {
-        const active = a.connected || a.status === "active" || a.status === "ok" || a.status === "synced";
-        const badgeCls = active ? "badge-green" : ((a.status === "protected" || a.status === "differs") ? "badge-amber" : "badge-muted");
-        const label = active ? "aktif" : (a.status || "pasif");
+        const meta = syncBadgeMeta(a.connected && (!a.status || a.status === "unknown") ? "synced" : a.status);
         return `<div class="card" style="background:var(--bg-elev);">
           <div class="card-header" style="margin-bottom:6px;">
             <span style="font-weight:700;">${esc(a.name || a.adapter || "Adapter")}</span>
-            <span class="badge ${badgeCls}"><span class="dot"></span>${esc(label)}</span>
+            <span class="badge ${meta.cls}" title="${esc(meta.tip)}"><span class="dot"></span>${esc(meta.label)}</span>
           </div>
           <div class="card-sub mono" style="word-break:break-all;">${esc(a.path || a.note || "—")}</div>
           ${a.path && a.note ? `<div class="card-sub" style="margin-top:4px;">${esc(a.note)}</div>` : ""}
@@ -1458,7 +1469,7 @@
   $("sync-preview-btn").addEventListener("click", async () => {
     try {
       const res = await api("/api/sync/preview", { method: "POST" });
-      renderDiff(res.diff || res.message || JSON.stringify(res, null, 2));
+      renderDiff(formatSyncOutput(res));
       toast(res.ok ? "Diff önizleme hazır." : (res.message || "Önizleme yapılamadı."), !res.ok);
     } catch (err) {
       toast("Önizleme hatası: " + err.message, true);
@@ -1468,7 +1479,7 @@
   $("sync-apply-btn").addEventListener("click", async () => {
     try {
       const res = await api("/api/sync/apply", { method: "POST" });
-      renderDiff(res.diff || res.message || JSON.stringify(res, null, 2));
+      renderDiff(formatSyncOutput(res));
       toast(res.ok ? "Senkronizasyon uygulandı." : (res.message || "Apply başarısız."), !res.ok);
       await loadSyncStatus();
     } catch (err) {
@@ -1479,7 +1490,7 @@
   $("sync-rollback-btn").addEventListener("click", async () => {
     try {
       const res = await api("/api/sync/rollback", { method: "POST" });
-      renderDiff(res.diff || res.message || JSON.stringify(res, null, 2));
+      renderDiff(formatSyncOutput(res));
       toast(res.ok ? "Yedeğe geri dönüldü." : (res.message || "Rollback başarısız."), !res.ok);
       await loadSyncStatus();
     } catch (err) {
@@ -1489,8 +1500,8 @@
 
   // Session X-Ray & Handoff
   async function loadXray() {
-    const root = $("xray-root-select").value || "";
-    const qs = root ? `?root=${encodeURIComponent(root)}` : "";
+    const rawRoot = $("xray-root-select").value || "all";
+    const qs = (rawRoot && rawRoot !== "all") ? `?root=${encodeURIComponent(rawRoot)}` : "";
     try {
       const data = await api(`/api/sessions/xray${qs}`);
       const threshold = Number(data.token_threshold || 0);
@@ -1543,27 +1554,51 @@
       // Sessions table
       const tbody = $("xray-sessions-tbody");
       if (!sessions.length) {
-        tbody.innerHTML = `<tr><td colspan="6" class="empty">Oturum dosyası bulunamadı.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="7" class="empty">Oturum dosyası bulunamadı.</td></tr>`;
       } else {
         tbody.innerHTML = sessions.map((s) => {
           const est = Number(s.estimated_tokens || 0);
-          const pct = threshold > 0 ? Math.min(100, Math.round((est / threshold) * 100)) : 0;
-          const barCls = s.astra_marathon_warning || pct >= 100 ? "danger" : (pct >= 70 || s.is_marathon ? "warn" : "");
+          const rowThreshold = Number(s.effective_threshold || s.warn_threshold || s.threshold || threshold || 0);
+          const rawPct = s.threshold_pct != null
+            ? Math.round(Number(s.threshold_pct))
+            : (rowThreshold > 0 ? Math.round((est / rowThreshold) * 100) : 0);
+          const rowPct = Math.max(0, Math.min(100, rawPct));
+          const sev = String(s.warning_severity || "").toLowerCase();
+          const projRaw = s.project_root || "";
+          const projName = s.project_name || pathBase(projRaw) || "—";
+          const profileTag = s.codex_profile
+            ? ` <span class="badge badge-muted" style="font-size:10px;padding:1px 6px;">${esc(s.codex_profile)}</span>`
+            : "";
           const astraBadge = s.astra_marathon_warning
             ? ` <span class="badge badge-rose">Astra Maraton</span>`
             : "";
-          const statusBadge = s.astra_marathon_warning
-            ? `<span class="badge badge-rose">kritik</span>`
-            : (s.is_marathon ? `<span class="badge badge-amber">maraton</span>` : `<span class="badge badge-green">normal</span>`);
+          let barCls = "";
+          let statusBadge;
+          if (sev === "critical" || (!sev && s.astra_marathon_warning)) {
+            barCls = "danger";
+            statusBadge = `<span class="badge badge-rose" title="Kritik kota riski — handoff ile yeni sohbete geçin">kritik</span>`;
+          } else if (sev === "marathon" || (!sev && s.is_marathon)) {
+            barCls = "warn";
+            statusBadge = `<span class="badge badge-amber" title="Maraton oturum — /compact veya yeni sohbet önerilir">maraton</span>`;
+          } else if (sev === "soft_info" || sev === "info" || sev === "warning") {
+            barCls = "warn";
+            statusBadge = `<span class="badge badge-cyan" title="Yumuşak uyarı — eşiğe yaklaşılıyor">bilgi</span>`;
+          } else {
+            barCls = "";
+            statusBadge = `<span class="badge badge-green">normal</span>`;
+          }
+          const tierLabel = s.model_tier || s.tier || "";
+          const thresholdLabel = tierLabel ? `${fmt(rowThreshold)} (${esc(tierLabel)})` : fmt(rowThreshold);
           return `<tr>
             <td class="mono" style="font-size:11px;word-break:break-all;">${esc(s.session_id || "—")}</td>
+            <td class="mono" style="white-space:nowrap;" title="${esc(projRaw)}">${esc(projName)}${profileTag}</td>
             <td class="mono" style="font-size:12px;">${esc(s.dominant_model || "unknown")}${astraBadge}</td>
             <td class="mono">${fmt(est)}</td>
             <td>
               <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);">
-                <span>%${pct}</span><span>${fmt(threshold)}</span>
+                <span>%${rowPct}</span><span>${thresholdLabel}</span>
               </div>
-              <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${pct}%;"></div></div>
+              <div class="progress-track"><div class="progress-fill ${barCls}" style="width:${rowPct}%;"></div></div>
             </td>
             <td class="mono">${fmt(s.idle_minutes)} dk</td>
             <td>${statusBadge}</td>
@@ -1582,7 +1617,8 @@
     const btn = $("xray-handoff-btn");
     btn.disabled = true;
     try {
-      const root = $("xray-root-select").value || selectedProjectRoot || undefined;
+      const rawRoot = $("xray-root-select").value;
+      const root = (rawRoot && rawRoot !== "all") ? rawRoot : (selectedProjectRoot || undefined);
       const platform = $("xray-platform-select").value || "codex";
       const res = await api("/api/sessions/handoff", {
         method: "POST",
@@ -1605,7 +1641,7 @@
 
   // Global refresh & auto-refresh
   async function refreshAll() {
-    await Promise.all([loadHealth(), loadStats(), loadProjects(), loadRouterConfig(), loadSyncStatus(), loadXray()]);
+    await Promise.all([loadHealth(), loadStats(), loadProjects(), loadSyncStatus(), loadXray()]);
   }
   $("refresh-all-btn").addEventListener("click", refreshAll);
   $("reload-projects-btn").addEventListener("click", loadProjects);
