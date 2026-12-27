@@ -73,6 +73,8 @@ hub setup
 | `hub ui --open --background` | Yerel tasarruf ve sağlık panelini terminali kilitlemeden açar |
 | `hub report --project .` | Bu repo için Net ROI, MCP kullanımı, hook ve Graphify özetini yazar |
 | `hub upgrade --project .` | Eski `.agent-hub/manifest.json` dosyalarını tahribatsız yükseltir |
+| `hub update [--check\|--dry-run]` | GitHub sürümlerini kontrol eder ve Partispanya'yı günceller (ajan, skill ve manifest eşitler) |
+| `hub --version` | Kurulu Partispanya sürümünü gösterir (`-V`) |
 | `hub doctor --json` | Tespit edilen ajanları, hook'ları ve adaptör sağlığını kontrol eder |
 
 <details>

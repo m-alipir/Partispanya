@@ -187,3 +187,33 @@ def test_hub_setup_no_agents_detected_prompts_manual_list(tmp_path: Path, monkey
     assert rc == 0
     assert any("No agents detected automatically" in p for p in prompts)
     mock_sync.assert_called_once_with(profile="safe", include_agents=["codex"])
+
+
+def test_hub_setup_cancel_at_step2_does_not_mutate_global_json(tmp_path: Path, monkeypatch, capsys) -> None:
+    hub_home = tmp_path / "hub-home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
+    hub_home.mkdir(parents=True)
+    global_json = hub_home / "global.json"
+    original_bytes = json.dumps({"install_mode": "project_only", "ignored_projects": []}, indent=2).encode("utf-8")
+    global_json.write_bytes(original_bytes)
+
+    step_calls = 0
+
+    def _cancel_on_step2(_prompt: str = "") -> str:
+        nonlocal step_calls
+        step_calls += 1
+        if step_calls == 1:
+            return "4"  # select global_shared in Step 1
+        raise KeyboardInterrupt()  # cancel in Step 2
+
+    monkeypatch.setattr("builtins.input", _cancel_on_step2)
+    mock_sync = MagicMock()
+    mock_doctor = MagicMock(return_value=_fake_doctor_report(("codex",)))
+
+    with patch.object(cli, "apply_sync", mock_sync), patch.object(cli, "run_doctor", mock_doctor):
+        rc = cli.main(["setup"])
+
+    assert rc == 130
+    assert global_json.read_bytes() == original_bytes
+    mock_sync.assert_not_called()
+    assert "Setup cancelled." in capsys.readouterr().out

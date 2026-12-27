@@ -73,6 +73,8 @@ hub setup
 | `hub ui --open --background` | Open the local savings & health dashboard without blocking your terminal |
 | `hub report --project .` | Print Net ROI, MCP usage, hooks, and Graphify summary for this repo |
 | `hub upgrade --project .` | Non-destructively upgrade legacy `.agent-hub/manifest.json` files |
+| `hub update [--check\|--dry-run]` | Check GitHub releases and self-update Partispanya (syncs agents, skill & manifest) |
+| `hub --version` | Print installed Partispanya version (`-V`) |
 | `hub doctor --json` | Check detected agents, hooks, and adapter health |
 
 <details>

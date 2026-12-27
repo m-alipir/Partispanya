@@ -615,6 +615,23 @@ def _render_state_md(state: dict) -> str:
     return "\n".join(lines[:MAX_STATE_LINES]) + "\n"
 
 
+def _missing_manifest_fields(manifest: dict | None) -> list[str]:
+    if not isinstance(manifest, dict):
+        return ["schema_version", "preset", "session_start_mode", "role_policies.researcher"]
+    missing: list[str] = []
+    sv = manifest.get("schema_version")
+    if not isinstance(sv, (int, float)) or isinstance(sv, bool) or sv < 2:
+        missing.append("schema_version")
+    if not manifest.get("preset"):
+        missing.append("preset")
+    if not manifest.get("session_start_mode"):
+        missing.append("session_start_mode")
+    role_policies = manifest.get("role_policies")
+    if not isinstance(role_policies, dict) or not role_policies.get("researcher"):
+        missing.append("role_policies.researcher")
+    return missing
+
+
 def _handle_session_start(payload: dict, cwd: str) -> dict:
     ts = datetime.now(timezone.utc).isoformat()
     project_root = _find_project_root(cwd)
@@ -634,6 +651,8 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
     state_md = _read_text_safe(hub_dir / "STATE.md")
     arch_head = _read_text_safe(hub_dir / "arch.md", ARCH_HEAD_LINES)
     state_json = _read_json_safe(hub_dir / "state.json")
+    manifest_json = _read_json_safe(hub_dir / "manifest.json")
+    missing_fields = _missing_manifest_fields(manifest_json)
     directive = _build_auto_continue_directive(state_json)
 
     sections = []
@@ -641,6 +660,12 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
         sections.append(state_md)
     if arch_head:
         sections.append(f"## Arch Summary\n{arch_head}")
+    if missing_fields:
+        sections.append(
+            "Upgrade Notice: This repo uses an older .agent-hub/manifest.json schema "
+            f"(missing: {', '.join(missing_fields)}). Mention to the user in one sentence "
+            "that they can safely run `hub upgrade` (non-destructive) when convenient."
+        )
     sections.append(f"## Directive\n{directive}")
     additional_context = "\n\n".join(sections)
 

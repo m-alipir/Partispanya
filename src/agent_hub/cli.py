@@ -13,6 +13,7 @@ import webbrowser
 from pathlib import Path
 from typing import Sequence
 
+from agent_hub import __version__
 from agent_hub.config import (
     DEFAULT_ROLE_MATRIX,
     INSTALL_MODES,
@@ -41,6 +42,7 @@ from agent_hub.state_manager import (
     render_state_md,
     seal_checkpoint,
 )
+from agent_hub.updater import read_cached_update, run_self_update
 from agent_hub.sync_manager import (
     DEFAULT_PROFILE,
     SUPPORTED_AGENTS,
@@ -362,6 +364,63 @@ def _diff_files(src: Path, dst: Path) -> str:
     return "".join(diff) if diff else "[UP TO DATE]"
 
 
+def _cmd_update(args: argparse.Namespace) -> int:
+    result = run_self_update(
+        check_only=bool(args.check),
+        dry_run=bool(args.dry_run),
+        no_sync=bool(args.no_sync),
+        project_root=args.root,
+    )
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result.get("ok") else 1
+
+    check = result.get("check") or {}
+    current = check.get("current_version", __version__)
+    latest = check.get("latest_version")
+    status = check.get("status", "unavailable")
+
+    if args.check:
+        print(f"Current version: {current}")
+        if status != "ok":
+            print("Update check unavailable (offline or no published release).")
+            return 0
+        print(f"Latest version : {latest}")
+        if check.get("update_available"):
+            print(f"Update available! Run `{check.get('update_command', 'hub update')}`.")
+            if check.get("release_url"):
+                print(f"Release notes  : {check['release_url']}")
+        else:
+            print("You are up to date.")
+        return 0
+
+    if args.dry_run:
+        print(f"Dry run ({result.get('install_mode')}):")
+        for cmd in result.get("commands") or []:
+            print(f"  would run: {' '.join(cmd)}")
+        for step in result.get("planned_sync") or []:
+            print(f"  would sync: {step}")
+        return 0
+
+    if not result.get("ok"):
+        print(f"Update failed: {result.get('error', 'unknown error')}", file=sys.stderr)
+        return 1
+
+    print(f"Updated Partispanya ({result.get('install_mode')}).")
+    if latest:
+        print(f"  Version: {current} -> {latest}")
+    post_sync = result.get("post_sync")
+    if isinstance(post_sync, dict):
+        agents = post_sync.get("installed_agents") or []
+        print(f"  Synced agents: {', '.join(agents) if agents else 'none'}")
+        skills = sorted((post_sync.get("skills") or {}).keys())
+        if skills:
+            print(f"  Synced skills: {', '.join(skills)}")
+        if post_sync.get("manifest_upgrade"):
+            print("  Project manifest upgraded.")
+    return 0
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     root = Path(args.root).expanduser().resolve()
     adapters_dir = _repo_adapters_dir()
@@ -372,15 +431,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     report = run_doctor(project_root=root)
     report["adapters_dir"] = str(adapters_dir)
     report["antigravity_template_ready"] = ag_template.is_file()
+    cached_update = read_cached_update()
+    if cached_update is not None:
+        report["update"] = cached_update
 
     if args.install:
-        codex_dir.mkdir(parents=True, exist_ok=True)
-        for fname in codex_files:
-            src = adapters_dir / "codex" / fname
-            if src.is_file():
-                shutil.copy2(src, codex_dir / fname)
-        print(f"Installed Codex hook templates into: {codex_dir}")
-        print(f"Antigravity template ready at: {ag_template} (apply manually per hooks.md)")
+        sync_result = apply_sync(include_agents=["codex"])
+        report["doctor_install_sync"] = sync_result
+        if not args.json:
+            print(f"Synced Codex configuration via sync_manager (sync_id={sync_result.get('sync_id')})")
+            print(f"Antigravity template ready at: {ag_template} (apply manually per hooks.md)")
 
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
@@ -422,6 +482,11 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  {fname:28s}: {status}")
 
     print(f"\nAntigravity hook template: {ag_template} ({'OK' if ag_template.is_file() else 'MISSING'})")
+    if cached_update and cached_update.get("update_available"):
+        print(
+            f"\nUpdate available: {cached_update['current_version']} -> {cached_update['latest_version']} "
+            f"(run `{cached_update.get('update_command', 'hub update')}`)"
+        )
     print("Note: Global ~/.codex, ~/.gemini, and AGENTS.md are never modified unless explicitly requested.")
     return 0
 
@@ -651,12 +716,6 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             else:
                 selected_mode = mode_map[raw_mode]
 
-    try:
-        mode_cfg = set_install_mode(selected_mode)
-    except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-
     # Step 2: Detect available agents
     initial_doctor = run_doctor()
     agent_order = ("codex", "claude", "antigravity", "opencode")
@@ -723,6 +782,13 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             print("\nSetup cancelled.")
             return 130
         should_install_skill = _parse_yes_no(raw_skill, default=True)
+
+    # Persist global install mode only after all wizard selection prompts succeed.
+    try:
+        mode_cfg = set_install_mode(selected_mode)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     installed_skills: dict[str, str] = {}
     skipped_skills: list[str] = []
@@ -890,6 +956,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="hub",
         description="Partispanya (agent-hub) CLI — token-bleed control, decision router, sync, and UI.",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_init = sub.add_parser("init", help="Initialize .agent-hub/ scaffold and auto-detect project tier.")
@@ -969,6 +1041,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_upgrade.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_upgrade.set_defaults(func=_cmd_upgrade)
+
+    p_update = sub.add_parser("update", help="Check for updates and self-update Partispanya (git checkout or pip).")
+    p_update.add_argument("--check", action="store_true", help="Only check for newer releases without updating.")
+    p_update.add_argument("--dry-run", action="store_true", help="Show planned update commands without executing them.")
+    p_update.add_argument("--no-sync", action="store_true", help="Skip post-update agent config, skill, and manifest sync.")
+    p_update.add_argument("--root", default=".", help="Project root for optional manifest upgrade (default: current directory).")
+    p_update.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_update.set_defaults(func=_cmd_update)
 
     p_ignore = sub.add_parser("ignore", help="Add or remove a project from global ignored_projects.")
     p_ignore.add_argument("project", nargs="?", default=".", help="Project root directory (default: current directory).")

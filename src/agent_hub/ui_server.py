@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 from starlette.routing import Route
 
+from agent_hub import __version__
 from agent_hub.config import (
     PROJECT_HUB_DIR,
     MANIFEST_FILENAME,
@@ -36,6 +37,7 @@ from agent_hub.config import (
     set_project_tier,
 )
 from agent_hub.session_xray import scan_sessions
+from agent_hub.updater import check_for_updates
 from agent_hub.state_manager import (
     _atomic_write_text,
     _safe_read_json,
@@ -374,7 +376,13 @@ async def handle_index(_request: Request) -> HTMLResponse:
 
 
 async def handle_health(_request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok", "service": "agent-hub-ui"})
+    return JSONResponse({"status": "ok", "service": "agent-hub-ui", "version": __version__})
+
+
+async def handle_version(request: Request) -> JSONResponse:
+    force_raw = (request.query_params.get("force") or "").strip().lower()
+    force = force_raw in {"1", "true", "yes"}
+    return JSONResponse(check_for_updates(force=force))
 
 
 async def handle_stats(request: Request) -> JSONResponse:
@@ -819,6 +827,7 @@ def create_app() -> Starlette:
     routes = [
         Route("/", handle_index, methods=["GET"]),
         Route("/api/health", handle_health, methods=["GET"]),
+        Route("/api/version", handle_version, methods=["GET"]),
         Route("/api/stats", handle_stats, methods=["GET"]),
         Route("/api/projects", handle_list_projects, methods=["GET"]),
         Route("/api/projects/tier", handle_set_project_tier, methods=["POST"]),
