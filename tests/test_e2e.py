@@ -918,6 +918,16 @@ def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_pat
 
     hub_dir = repo / ".agent-hub"
     hub_dir.mkdir()
+    (hub_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "name": "ag_repo",
+                "tier": "small",
+                "session_start_mode": "auto_continue",
+            }
+        ),
+        encoding="utf-8",
+    )
     (hub_dir / "state.json").write_text(
         json.dumps(
             {

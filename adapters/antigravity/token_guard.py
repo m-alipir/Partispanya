@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 READ_MAX_BYTES = 16 * 1024
 DEFAULT_READ_CAP = 120
@@ -422,8 +423,19 @@ def _find_project_root(start_dir: str) -> Path | None:
         current = Path(start_dir).resolve()
     except OSError:
         current = Path(start_dir)
+    skip_roots: set[Path] = set()
+    try:
+        skip_roots.add(Path.home().resolve())
+    except OSError:
+        pass
+    raw_hub_home = os.environ.get("AGENT_HUB_HOME")
+    if raw_hub_home:
+        try:
+            skip_roots.add(Path(raw_hub_home).resolve().parent)
+        except OSError:
+            pass
     for _ in range(20):
-        if (current / ".agent-hub").is_dir():
+        if current not in skip_roots and (current / ".agent-hub" / "manifest.json").is_file():
             return current
         parent = current.parent
         if parent == current:
@@ -632,7 +644,27 @@ def _missing_manifest_fields(manifest: dict | None) -> list[str]:
     return missing
 
 
+_VALID_SESSION_START_MODES = frozenset({"passive_brief", "auto_continue"})
+
+
+def _resolve_session_start_mode(manifest: dict) -> str:
+    if isinstance(manifest, dict):
+        candidates = [manifest.get("session_start_mode")]
+        policy = manifest.get("policy")
+        if isinstance(policy, dict):
+            candidates.append(policy.get("session_start_mode"))
+        role_policies = manifest.get("role_policies")
+        if isinstance(role_policies, dict):
+            candidates.append(role_policies.get("session_start_mode"))
+        for candidate in candidates:
+            mode = str(candidate or "").strip().lower()
+            if mode in _VALID_SESSION_START_MODES:
+                return mode
+    return "passive_brief"
+
+
 def _handle_session_start(payload: dict, cwd: str) -> dict:
+    t0 = time.perf_counter()
     ts = datetime.now(timezone.utc).isoformat()
     project_root = _find_project_root(cwd)
     if project_root is None:
@@ -641,9 +673,12 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
             "agent": "antigravity",
             "hook": "SessionStart",
             "decision": "allow",
+            "project_root": None,
+            "session_start_mode": "none",
             "has_state_md": False,
             "has_arch_md": False,
             "context_chars": 0,
+            "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
         })
         return {}
 
@@ -653,7 +688,14 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
     state_json = _read_json_safe(hub_dir / "state.json")
     manifest_json = _read_json_safe(hub_dir / "manifest.json")
     missing_fields = _missing_manifest_fields(manifest_json)
-    directive = _build_auto_continue_directive(state_json)
+    session_start_mode = _resolve_session_start_mode(manifest_json)
+    if session_start_mode == "auto_continue":
+        directive = _build_auto_continue_directive(state_json)
+    else:
+        directive = (
+            "Passive Brief: Follow the user's current prompt first. "
+            "Only resume tasks from .agent-hub/STATE.md if the user asks."
+        )
 
     sections = []
     if state_md:
@@ -674,9 +716,12 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
         "agent": "antigravity",
         "hook": "SessionStart",
         "decision": "allow",
+        "project_root": str(project_root),
+        "session_start_mode": session_start_mode,
         "has_state_md": bool(state_md),
         "has_arch_md": bool(arch_head),
         "context_chars": len(additional_context),
+        "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
     })
 
     return {
