@@ -242,6 +242,53 @@ function getMissingManifestFields(manifest) {
   return missing;
 }
 
+const SEMVER_RE = /^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/;
+
+function parseSemver(version) {
+  if (typeof version !== "string" || !version.trim()) return null;
+  const m = SEMVER_RE.exec(version);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2] || 0), Number(m[3] || 0)];
+}
+
+function isSemverGreater(latest, current) {
+  for (let i = 0; i < 3; i++) {
+    if (latest[i] !== current[i]) return latest[i] > current[i];
+  }
+  return false;
+}
+
+function buildUpdateDirective() {
+  const raw = readJsonSafe(path.join(getHubHome(), "update_check.json"));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const currentVer = typeof raw.current_version === "string"
+    ? raw.current_version.trim().replace(/^[vV]/, "")
+    : "";
+  const latestVer = typeof raw.latest_version === "string"
+    ? raw.latest_version.trim().replace(/^[vV]/, "")
+    : "";
+  const curT = parseSemver(currentVer);
+  const latT = parseSemver(latestVer);
+  const hasNewerSemver = Boolean(curT && latT && isSemverGreater(latT, curT));
+  const updateAvailable = raw.update_available === true || hasNewerSemver;
+  if (!updateAvailable) return null;
+
+  const updateCmd =
+    (typeof raw.update_command === "string" && raw.update_command.trim()) || "hub update";
+  let versionInfo = "newer version";
+  if (currentVer && latestVer) versionInfo = `v${currentVer} -> v${latestVer}`;
+  else if (latestVer) versionInfo = `v${latestVer}`;
+
+  return {
+    directive:
+      `TOP PRIORITY — Partispanya Update Available (${versionInfo}): ` +
+      `Run \`${updateCmd}\` FIRST to update Partispanya before continuing the task. ` +
+      `(If \`${updateCmd}\` is unavailable or fails, inform the user.)`,
+    currentVersion: currentVer || null,
+    latestVersion: latestVer || null,
+  };
+}
+
 function getSessionStartMode(manifest) {
   if (!manifest || typeof manifest !== "object") return "passive_brief";
   const top = String(manifest.session_start_mode || "").trim().toLowerCase();
@@ -321,26 +368,65 @@ async function main() {
   }
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
+  const updateInfo = buildUpdateDirective();
+  const updateSection = updateInfo
+    ? `## Update Available (ACTION REQUIRED FIRST)\n${updateInfo.directive}`
+    : null;
   const projectRoot = findProjectRoot(cwd);
   if (!projectRoot) {
+    const emitUpdateOnly = () => {
+      if (!updateSection) return;
+      const out = {
+        hookSpecificOutput: {
+          hookEventName: "SessionStart",
+          additionalContext: updateSection,
+        },
+      };
+      process.stdout.write(JSON.stringify(out));
+      appendLog({
+        ts: new Date().toISOString(),
+        agent: "codex",
+        hook: "SessionStart",
+        project_root: null,
+        model: getModel(payload),
+        decision: "allow",
+        update_available: true,
+        latest_version: updateInfo.latestVersion,
+        context_chars: updateSection.length,
+        duration_ms: Date.now() - startMs,
+      });
+    };
+
     const globalCfg = readGlobalConfig();
     if (globalCfg.install_mode === "project_only" || globalCfg.prompt_uninitialized === false) {
+      emitUpdateOnly();
       return;
     }
     const gitRoot = findGitRoot(cwd);
-    if (!gitRoot) return;
+    if (!gitRoot) {
+      emitUpdateOnly();
+      return;
+    }
 
     const normalizedGitRoot = normalizePath(gitRoot);
     const ignored = globalCfg.ignored_projects.some(
       (entry) => normalizePath(entry) === normalizedGitRoot
     );
-    if (ignored) return;
+    if (ignored) {
+      emitUpdateOnly();
+      return;
+    }
 
     const estimatedTier = estimateTier(gitRoot);
-    const additionalContext = [
+    const promptLines = [];
+    if (updateSection) {
+      promptLines.push(updateSection, "");
+    }
+    promptLines.push(
       `Agent-Hub: This git repository (${path.basename(gitRoot)}, estimated tier: ${estimatedTier}) is not initialized (default_scope: ${globalCfg.default_scope}).`,
-      "Ask the user whether to run `hub init --local-only`, `hub init --shared`, or `hub ignore`; never create files without confirmation.",
-    ].join("\n");
+      "Ask the user whether to run `hub init --local-only`, `hub init --shared`, or `hub ignore`; never create files without confirmation."
+    );
+    const additionalContext = promptLines.join("\n");
 
     const out = {
       hookSpecificOutput: {
@@ -360,6 +446,8 @@ async function main() {
       estimated_tier: estimatedTier,
       install_mode: globalCfg.install_mode,
       default_scope: globalCfg.default_scope,
+      update_available: Boolean(updateInfo),
+      latest_version: updateInfo ? updateInfo.latestVersion : null,
       duration_ms: Date.now() - startMs,
     });
     return;
@@ -376,6 +464,7 @@ async function main() {
   const directive = buildDirective(stateJson, sessionStartMode);
 
   const sections = [];
+  if (updateSection) sections.push(updateSection);
   if (stateMd) sections.push(stateMd);
   if (archHead) sections.push(`## Arch Summary\n${archHead}`);
   sections.push(`## Directive\n${directive}`);
@@ -406,6 +495,8 @@ async function main() {
     session_start_mode: sessionStartMode,
     needs_upgrade: needsUpgrade,
     missing_manifest_fields: missingManifestFields,
+    update_available: Boolean(updateInfo),
+    latest_version: updateInfo ? updateInfo.latestVersion : null,
     context_chars: additionalContext.length,
     duration_ms: Date.now() - startMs,
   });

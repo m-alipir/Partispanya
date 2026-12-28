@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { HARD_QUOTA_LIMIT, QUOTA_THRESHOLDS, readCodexRolloutMeta } from "./guard-rules.mjs";
 
 const MAX_STATE_LINES = 44;
 const MAX_LIST_ITEMS = 10;
@@ -156,6 +157,178 @@ function readJson(filePath) {
   }
 }
 
+const PLACEHOLDER_VALUES = new Set(["", "(none)", "none", "(empty)", "empty", "(idle)", "idle", "-"]);
+const TASK_SM_RE = /^Task:\s*(?:`([^`]*)`\s*)?(.*?)(?:\s*\[([^\]]+)\])?(?:\s*\(retry=(\d+)\))?$/i;
+const TASK_ADAPTER_RE = /^(?:\[([^\]]+)\]\s*)?(.*?)(?:\s*\(retry=(\d+),\s*status=([^)]+)\))?$/i;
+const LIST_PREFIX_RE = /^(?:[-*+]|\d+\.)\s+/;
+
+function stripListPrefix(line) {
+  return String(line || "").trim().replace(LIST_PREFIX_RE, "").trim();
+}
+
+function isPlaceholder(val) {
+  return PLACEHOLDER_VALUES.has(String(val || "").trim().toLowerCase());
+}
+
+function isActiveTaskIdle(at) {
+  if (!at) return true;
+  if (typeof at === "string") return isPlaceholder(at);
+  if (typeof at === "object") {
+    return isPlaceholder(at.title);
+  }
+  return true;
+}
+
+function parseStateMdSections(mdText) {
+  const sections = {};
+  let current = null;
+  for (const rawLine of String(mdText || "").split(/\r?\n/)) {
+    const stripped = rawLine.trim();
+    if (stripped.startsWith("## ")) {
+      const heading = stripped.slice(3).trim().toLowerCase();
+      if (heading === "locked decisions" || heading === "active task" || heading === "next queue") {
+        current = heading;
+        if (!sections[current]) sections[current] = [];
+      } else {
+        current = null;
+      }
+      continue;
+    }
+    if (current && stripped) {
+      sections[current].push(stripped);
+    }
+  }
+
+  const parsed = {};
+
+  if (sections["locked decisions"]) {
+    const decisions = sections["locked decisions"]
+      .map(stripListPrefix)
+      .filter((item) => !isPlaceholder(item));
+    if (decisions.length > 0) {
+      parsed.locked_decisions = decisions.slice(0, 10);
+    }
+  }
+
+  if (sections["next queue"]) {
+    const queue = sections["next queue"]
+      .map(stripListPrefix)
+      .filter((item) => !isPlaceholder(item));
+    if (queue.length > 0) {
+      parsed.next_queue = queue;
+    }
+  }
+
+  if (sections["active task"]) {
+    let taskId = "";
+    let title = "";
+    let status = "";
+    let retryCount = 0;
+    let targetFiles = [];
+    let acceptanceCriteria = [];
+
+    for (const rawLn of sections["active task"]) {
+      const item = stripListPrefix(rawLn);
+      if (!item || isPlaceholder(item)) continue;
+      const low = item.toLowerCase();
+      if (low.startsWith("target:")) {
+        const rawTargets = item.slice(7).trim();
+        if (!isPlaceholder(rawTargets)) {
+          targetFiles = rawTargets.split(",").map((t) => t.trim()).filter((t) => t && !isPlaceholder(t));
+        }
+        continue;
+      }
+      if (low.startsWith("accept:")) {
+        const rawAccept = item.slice(7).trim();
+        if (!isPlaceholder(rawAccept)) {
+          acceptanceCriteria = rawAccept.split(";").map((a) => a.trim()).filter((a) => a && !isPlaceholder(a));
+        }
+        continue;
+      }
+      if (title) continue;
+      const mSm = item.match(TASK_SM_RE);
+      if (mSm && low.startsWith("task:")) {
+        const rawId = (mSm[1] || "").trim();
+        taskId = rawId === "-" ? "" : rawId;
+        title = (mSm[2] || "").trim();
+        status = (mSm[3] || "").trim();
+        retryCount = mSm[4] ? Number.parseInt(mSm[4], 10) : 0;
+        continue;
+      }
+      const mAd = item.match(TASK_ADAPTER_RE);
+      if (mAd && mAd[4]) {
+        taskId = (mAd[1] || "").trim();
+        title = (mAd[2] || "").trim();
+        retryCount = mAd[3] ? Number.parseInt(mAd[3], 10) : 0;
+        status = (mAd[4] || "").trim();
+        continue;
+      }
+      title = item;
+    }
+
+    if (!isPlaceholder(title)) {
+      const atObj = {
+        id: taskId,
+        title,
+        retry_count: Number.isFinite(retryCount) ? retryCount : 0,
+        status: status || "in_progress",
+      };
+      if (targetFiles.length > 0) atObj.target_files = targetFiles;
+      if (acceptanceCriteria.length > 0) atObj.acceptance_criteria = acceptanceCriteria;
+      parsed.active_task = atObj;
+    }
+  }
+
+  return parsed;
+}
+
+function mergeManualStateMd(state, stateJsonPath, stateMdPath) {
+  let mdText = "";
+  try {
+    if (!fs.existsSync(stateMdPath) || !fs.statSync(stateMdPath).isFile()) return false;
+    mdText = fs.readFileSync(stateMdPath, "utf8");
+  } catch {
+    return false;
+  }
+  if (!mdText.trim()) return false;
+  const parsed = parseStateMdSections(mdText);
+  if (Object.keys(parsed).length === 0) return false;
+
+  let mdIsNewer = false;
+  try {
+    const mdMtime = fs.statSync(stateMdPath).mtimeMs;
+    const jsonExists = fs.existsSync(stateJsonPath);
+    const jsonMtime = jsonExists ? fs.statSync(stateJsonPath).mtimeMs : -1;
+    mdIsNewer = !jsonExists || mdMtime > jsonMtime;
+  } catch {
+    mdIsNewer = false;
+  }
+
+  let updated = false;
+  if (parsed.locked_decisions) {
+    const hasExisting = Array.isArray(state.locked_decisions) && state.locked_decisions.length > 0;
+    if (mdIsNewer || !hasExisting) {
+      state.locked_decisions = parsed.locked_decisions;
+      updated = true;
+    }
+  }
+  if (parsed.next_queue) {
+    const hasExisting = Array.isArray(state.next_queue) && state.next_queue.length > 0;
+    if (mdIsNewer || !hasExisting) {
+      state.next_queue = parsed.next_queue;
+      updated = true;
+    }
+  }
+  if (parsed.active_task) {
+    if (mdIsNewer || isActiveTaskIdle(state.active_task)) {
+      const existingAt = state.active_task && typeof state.active_task === "object" ? state.active_task : {};
+      state.active_task = { ...existingAt, ...parsed.active_task };
+      updated = true;
+    }
+  }
+  return updated;
+}
+
 function renderStateMd(state) {
   const cp = state.auto_checkpoint || {};
   const locked = Array.isArray(state.locked_decisions) ? state.locked_decisions.slice(0, 6) : [];
@@ -175,6 +348,7 @@ function renderStateMd(state) {
   const activeTask = typeof at === "string"
     ? at
     : `${at.id ? `[${at.id}] ` : ""}${at.title || "(none)"} (retry=${at.retry_count ?? 0}, status=${at.status || "idle"})`;
+  const staleWarning = typeof cp.stale_ledger_warning === "string" ? cp.stale_ledger_warning.trim() : "";
 
   const lines = [
     "# STATE (auto-generated)",
@@ -190,6 +364,9 @@ function renderStateMd(state) {
     ...statusShort,
     ...diffShort,
   ];
+  if (staleWarning) {
+    lines.push(`- Warning: ${staleWarning}`);
+  }
   return `${lines.slice(0, MAX_STATE_LINES).join("\n")}\n`;
 }
 
@@ -301,8 +478,13 @@ async function main() {
   const nowIso = new Date().toISOString();
 
   const state = readJson(stateJsonPath);
+  mergeManualStateMd(state, stateJsonPath, stateMdPath);
   const existingCp = state.auto_checkpoint && typeof state.auto_checkpoint === "object" ? state.auto_checkpoint : {};
   let lastOutcomeSig = typeof existingCp.last_outcome_sig === "string" ? existingCp.last_outcome_sig : "";
+  const staleLedgerWarning =
+    isDirty && isActiveTaskIdle(state.active_task)
+      ? "Dirty working tree with empty/idle active_task: update .agent-hub/STATE.md (and handoff docs) before closing."
+      : "";
 
   // Single-bounce evidence gate
   const rawTaskId =
@@ -396,6 +578,28 @@ async function main() {
     // Outcome logging must never break the Stop hook.
   }
 
+  const sessionId =
+    (typeof payload.session_id === "string" && payload.session_id.trim()) ||
+    (typeof payload.sessionId === "string" && payload.sessionId.trim()) ||
+    process.env.CODEX_SESSION_ID ||
+    "";
+  const rolloutMeta = readCodexRolloutMeta({ cwd: projectRoot, sessionId });
+  const manifest = readJson(path.join(hubDir, "manifest.json"));
+  const tierRaw = String(manifest?.tier || "medium").toLowerCase();
+  const softLimit = QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium;
+  const hardLimit = Number(manifest?.quota?.hard_tokens || manifest?.hard_quota_tokens || HARD_QUOTA_LIMIT) || HARD_QUOTA_LIMIT;
+  const sessionTokens = rolloutMeta.sessionTokens;
+  if (typeof sessionTokens === "number" && sessionTokens >= hardLimit && !sessionWarning) {
+    sessionWarning = `marathon-quota-guard: session tokens (${sessionTokens}) >= hard limit (${hardLimit}). Write a 10-line handoff to .agent-hub/STATE.md and open a new chat.`;
+  } else if (typeof sessionTokens === "number" && sessionTokens >= softLimit && !sessionWarning) {
+    sessionWarning = `marathon-quota-guard warning: session tokens (${sessionTokens}) >= soft threshold (${softLimit}/${hardLimit}). Prepare to switch to a new chat.`;
+  }
+
+  if (bouncePayload && staleLedgerWarning) {
+    bouncePayload.reason = `${bouncePayload.reason} ${staleLedgerWarning}`;
+    sessionWarning = bouncePayload.reason;
+  }
+
   state.auto_checkpoint = {
     ts: nowIso,
     git_branch: gitBranch,
@@ -405,7 +609,9 @@ async function main() {
     is_dirty: isDirty,
     last_test_status: normalizedTestStatus,
     last_test_summary: lastTest.cmd || "",
+    session_tokens: sessionTokens,
     session_warning: sessionWarning,
+    stale_ledger_warning: staleLedgerWarning,
     last_outcome_sig: lastOutcomeSig,
     source: "codex-stop",
   };
@@ -426,6 +632,8 @@ async function main() {
 
   if (bouncePayload) {
     process.stdout.write(`${JSON.stringify(bouncePayload)}\n`);
+  } else if (staleLedgerWarning) {
+    process.stdout.write(`${JSON.stringify({ decision: "allow", systemMessage: staleLedgerWarning })}\n`);
   }
 
   appendLog({
@@ -438,6 +646,7 @@ async function main() {
     last_test_status: lastTest.status,
     stop_bounce_count: stopBounceCount,
     needs_human_review: needsHumanReview,
+    stale_ledger_warning: Boolean(staleLedgerWarning),
     state_md: fs.existsSync(stateMdPath),
     duration_ms: Date.now() - startMs,
   });

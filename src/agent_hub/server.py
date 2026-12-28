@@ -17,7 +17,7 @@ except ImportError:  # pragma: no cover - mcp v1 fallback
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
 from agent_hub.cache_read import hub_read_file
-from agent_hub.config import load_project_config
+from agent_hub.config import load_project_config, resolve_project_root
 from agent_hub.exec_filter import run_exec, run_search
 from agent_hub.project_graph import hub_project_action, touch_activity
 from agent_hub.raw_store import read_raw, search_raw_bm25
@@ -55,20 +55,18 @@ def hub_read(
 ) -> str:
     """Read a file with Windows path normalization, SHA-256 session cache, unified diff on change, and tier ceiling."""
     t0 = time.perf_counter()
+    resolved_root = resolve_project_root(path)
     result = hub_read_file(
         path=path,
         start_line=start_line,
         end_line=end_line,
         session_id=session_id,
         force_full=force_full,
+        project_root=resolved_root,
         agent_id=agent_id,
         context_generation=context_generation,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
-    try:
-        resolved_root = load_project_config(Path(path).expanduser().resolve().parent).root
-    except Exception:
-        resolved_root = Path(path).expanduser().parent
     log_telemetry(
         tool="hub_read",
         raw_chars=int(result.get("raw_chars", 0)),
@@ -92,7 +90,8 @@ def hub_exec(
 ) -> str:
     """Execute a shell command through rtk (if available) or deterministic output compression with raw_store safety valve."""
     t0 = time.perf_counter()
-    cfg = load_project_config(cwd)
+    resolved_root = resolve_project_root(cwd)
+    cfg = load_project_config(resolved_root)
     result = run_exec(
         command=command,
         cwd=cwd,
@@ -125,16 +124,14 @@ def hub_search(
 ) -> str:
     """Search code with rg (or stdlib fallback), grouped by file and bounded by project tier limits."""
     t0 = time.perf_counter()
+    resolved_root = resolve_project_root(path)
     result = run_search(
         pattern=pattern,
         path=path,
         max_matches=max_matches,
+        project_root=resolved_root,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
-    try:
-        resolved_root = load_project_config(path).root
-    except Exception:
-        resolved_root = Path(path).expanduser()
     log_telemetry(
         tool="hub_search",
         raw_chars=int(result.get("raw_chars", 0)),

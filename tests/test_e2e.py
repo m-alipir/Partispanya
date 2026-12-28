@@ -445,6 +445,7 @@ def test_e2e_7_isolated_sync_backup_rollback_and_applied_hook(tmp_path: Path) ->
         pre_matchers = {g["matcher"] for g in ag_hooks["token-guard"]["PreToolUse"]}
         assert "read_file" in pre_matchers
         assert "run_command" in pre_matchers
+        assert "send_message" in pre_matchers
         ss_list = ag_hooks["token-guard"]["SessionStart"]
         assert isinstance(ss_list, list) and ss_list
         assert "matcher" not in ss_list[0]
@@ -794,7 +795,9 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     allow_worker_pytest = _run_hook(
         {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": "pytest -q"}}
     )
-    assert allow_worker_pytest is None
+    if allow_worker_pytest is not None:
+        assert allow_worker_pytest["hookSpecificOutput"]["permissionDecision"] == "allow"
+        assert "hub_exec" in allow_worker_pytest["hookSpecificOutput"]["permissionDecisionReason"]
 
     deny_worker_rg = _run_hook(
         {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": "rg foo ."}}
@@ -802,8 +805,8 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     assert deny_worker_rg is not None
     assert deny_worker_rg["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    # 3) Marathon session quota guard (small tier = 45K)
-    deny_marathon = _run_hook(
+    # 3) Marathon session quota guard (small tier soft=45K, hard=100K)
+    warn_marathon = _run_hook(
         {
             "cwd": str(proj),
             "model": "gpt-6-luna",
@@ -812,9 +815,22 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
             "tool_input": {"command": "pytest -q"},
         }
     )
+    assert warn_marathon is not None
+    assert warn_marathon["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert "WARNING [marathon-quota-guard]" in warn_marathon["hookSpecificOutput"]["permissionDecisionReason"]
+
+    deny_marathon = _run_hook(
+        {
+            "cwd": str(proj),
+            "model": "gpt-6-luna",
+            "session_tokens": 105000,
+            "tool_name": "exec_command",
+            "tool_input": {"command": "pytest -q"},
+        }
+    )
     assert deny_marathon is not None
     assert deny_marathon["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "handoff" in deny_marathon["hookSpecificOutput"]["permissionDecisionReason"].lower()
+    assert "state.md" in deny_marathon["hookSpecificOutput"]["permissionDecisionReason"].lower()
 
 
 def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_path: Path) -> None:

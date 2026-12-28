@@ -52,8 +52,25 @@ VALUE_FLAGS = frozenset({
 })
 DEFAULT_ORCHESTRATOR_PATTERNS = ("carbon", "neon", "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra")
 DEFAULT_WORKER_PATTERNS = ("helium", "hydrogen", "flash", "gpt-6-luna")
+TRANSCRIPT_TAIL_BYTES = 64 * 1024
+QUOTA_THRESHOLDS = {
+    "small": 45000,
+    "medium": 60000,
+    "large": 80000,
+}
+DEFAULT_SOFT_QUOTA_TOKENS = 60000
+DEFAULT_HARD_QUOTA_TOKENS = 100000
+STATE_MD_PATH_RE = re.compile(r"(?:^|[\s\"'`=/\\])\.agent-hub[\\/]STATE\.md(?=$|[\s\"'`)|;&])", re.I)
+RECOVERY_CMD_RE = re.compile(
+    r"^(?:hub(?:\.exe)?\s+(?:handoff|state|doctor|pause)|git(?:\.exe)?\s+(?:status|diff))(?=\s|$)",
+    re.I,
+)
 HEAVY_TEST_CMD_RE = re.compile(
     r"\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test)\b",
+    re.I,
+)
+NOISY_TEST_NUDGE_RE = re.compile(
+    r"\b(?:cargo(?:\.exe)?\s+test|pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)|unittest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test)\b",
     re.I,
 )
 DIRECT_EDIT_CMD_RE = re.compile(
@@ -69,6 +86,12 @@ EDIT_TOOL_NAMES = frozenset({
     "multi_replace_file_content",
     "create_file",
 })
+
+
+SUBAGENT_REUSE_LIMIT = 2
+SUBAGENT_STATE_TTL_S = 2 * 60 * 60
+SUBAGENT_STATE_MAX_KEYS = 20
+SUBAGENT_STATE_MAX_RECIPIENTS = 50
 
 
 def _get_read_cap() -> int:
@@ -193,13 +216,205 @@ def _is_large_file(target: str | None, cwd: str) -> bool:
         return False
 
 
-def _detect_active_model(payload: dict) -> str:
+def _parse_positive_int(value) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        n = int(value)
+        return n if n > 0 else None
+    if isinstance(value, str) and value.strip():
+        try:
+            n = int(float(value.strip()))
+            return n if n > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _get_antigravity_brain_dir() -> Path:
+    override = os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".gemini" / "antigravity" / "brain"
+
+
+def _read_antigravity_transcript_meta(payload: dict) -> dict:
+    """Fast ~64KB tail reader for Antigravity transcript.jsonl.
+
+    Returns {"model": str, "context_tokens": int | None, "transcript_path": str | None}.
+    """
+    conv_id = ""
+    if isinstance(payload, dict):
+        for key in ("conversationId", "conversation_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                conv_id = val.strip()
+                break
+    if not conv_id:
+        conv_id = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if not conv_id:
+        return {"model": "", "context_tokens": None, "transcript_path": None}
+
+    transcript_path = (
+        _get_antigravity_brain_dir()
+        / conv_id
+        / ".system_generated"
+        / "logs"
+        / "transcript.jsonl"
+    )
+    try:
+        st = transcript_path.stat()
+        if not transcript_path.is_file() or st.st_size <= 0:
+            return {"model": "", "context_tokens": None, "transcript_path": str(transcript_path)}
+        read_size = min(st.st_size, TRANSCRIPT_TAIL_BYTES)
+        with transcript_path.open("rb") as fh:
+            if st.st_size > read_size:
+                fh.seek(st.st_size - read_size)
+            chunk = fh.read(read_size)
+    except OSError:
+        return {"model": "", "context_tokens": None, "transcript_path": str(transcript_path)}
+
+    lines = chunk.decode("utf-8", errors="replace").splitlines()
+    if st.st_size > read_size and lines:
+        lines = lines[1:]
+
+    latest_model = ""
+    latest_context_tokens: int | None = None
+    for raw_line in reversed(lines):
+        if not raw_line.strip():
+            continue
+        try:
+            rec = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        if not latest_model:
+            rec_model = rec.get("model") or rec.get("model_name")
+            if isinstance(rec_model, str) and rec_model.strip():
+                latest_model = rec_model.strip()
+        if latest_context_tokens is None:
+            has_in = "input_tokens" in rec
+            has_cache = "cache_read_tokens" in rec
+            if has_in or has_cache:
+                in_tok = int(rec.get("input_tokens") or 0) if isinstance(rec.get("input_tokens"), (int, float)) else 0
+                cache_tok = int(rec.get("cache_read_tokens") or 0) if isinstance(rec.get("cache_read_tokens"), (int, float)) else 0
+                total = in_tok + cache_tok
+                if total >= 0:
+                    latest_context_tokens = total
+        if latest_model and latest_context_tokens is not None:
+            break
+
+    return {
+        "model": latest_model,
+        "context_tokens": latest_context_tokens,
+        "transcript_path": str(transcript_path),
+    }
+
+
+def _detect_active_model(payload: dict, transcript_meta: dict | None = None) -> str:
     if isinstance(payload, dict):
         for key in ("model", "modelName", "model_name"):
             val = payload.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    return (os.environ.get("AGENT_HUB_ACTIVE_MODEL") or os.environ.get("CODEX_MODEL") or "").strip()
+    env_model = (os.environ.get("AGENT_HUB_ACTIVE_MODEL") or os.environ.get("CODEX_MODEL") or "").strip()
+    if env_model:
+        return env_model
+    if isinstance(transcript_meta, dict):
+        tr_model = str(transcript_meta.get("model") or "").strip()
+        if tr_model:
+            return tr_model
+    return ""
+
+
+def _resolve_quota_limits(manifest: dict | None) -> tuple[int, int]:
+    manifest_data = manifest if isinstance(manifest, dict) else {}
+    quota_cfg = manifest_data.get("quota") if isinstance(manifest_data.get("quota"), dict) else {}
+    tier_raw = str(manifest_data.get("tier") or "medium").strip().lower()
+    default_soft = QUOTA_THRESHOLDS.get(tier_raw, DEFAULT_SOFT_QUOTA_TOKENS)
+
+    soft = (
+        _parse_positive_int(os.environ.get("AGENT_HUB_SOFT_QUOTA_TOKENS"))
+        or _parse_positive_int(quota_cfg.get("soft_tokens"))
+        or _parse_positive_int(manifest_data.get("soft_quota_tokens"))
+        or default_soft
+    )
+    hard = (
+        _parse_positive_int(os.environ.get("AGENT_HUB_HARD_QUOTA_TOKENS"))
+        or _parse_positive_int(quota_cfg.get("hard_tokens"))
+        or _parse_positive_int(manifest_data.get("hard_quota_tokens"))
+        or DEFAULT_HARD_QUOTA_TOKENS
+    )
+    return (soft, hard)
+
+
+def _is_state_md_handoff(tool_name: str, target_path: str = "", command: str = "") -> bool:
+    if tool_name.lower() in EDIT_TOOL_NAMES and target_path:
+        norm = target_path.replace("/", "\\").lower()
+        if norm.endswith("\\.agent-hub\\state.md") or norm == ".agent-hub\\state.md":
+            return True
+    if command:
+        if RECOVERY_CMD_RE.match(command.strip()):
+            return True
+        if STATE_MD_PATH_RE.search(command):
+            return True
+    return False
+
+
+def _evaluate_marathon_quota(
+    payload: dict,
+    tool_name: str,
+    target_path: str,
+    command: str,
+    cwd: str,
+    transcript_meta: dict | None = None,
+) -> tuple[str, str | None, str | None, int | None]:
+    """Returns (decision, rule, reason, context_tokens)."""
+    raw_payload_tokens = payload.get("session_tokens") if isinstance(payload, dict) and "session_tokens" in payload else None
+    has_payload_tokens = isinstance(payload, dict) and "session_tokens" in payload
+    env_tokens_raw = os.environ.get("AGENT_HUB_SESSION_TOKENS", "")
+
+    if has_payload_tokens:
+        tokens = _parse_positive_int(raw_payload_tokens)
+    elif env_tokens_raw.strip():
+        tokens = _parse_positive_int(env_tokens_raw)
+    elif isinstance(transcript_meta, dict):
+        tokens = _parse_positive_int(transcript_meta.get("context_tokens"))
+    else:
+        tokens = None
+
+    if tokens is None or tokens <= 0:
+        return ("allow", None, None, tokens)
+
+    project_root = _find_project_root(cwd)
+    manifest = _read_json_safe(project_root / ".agent-hub" / "manifest.json") if project_root else {}
+    soft_limit, hard_limit = _resolve_quota_limits(manifest)
+
+    if tokens >= hard_limit:
+        if _is_state_md_handoff(tool_name, target_path=target_path, command=command):
+            return (
+                "allow",
+                "marathon-quota-guard-handoff",
+                f"Allowing STATE.md handoff/recovery while context is {tokens} tokens (limit {hard_limit}). Write a 10-line handoff and ask the user to open a new chat.",
+                tokens,
+            )
+        return (
+            "deny",
+            "marathon-quota-guard",
+            f"Blocked by marathon-quota-guard: context size ({tokens} tokens) reached hard limit ({hard_limit}). Write a 10-line handoff to .agent-hub/STATE.md and ask the user to open a new chat.",
+            tokens,
+        )
+
+    if tokens >= soft_limit:
+        return (
+            "allow",
+            "marathon-quota-guard-warn",
+            f"WARNING [marathon-quota-guard]: context size ({tokens} tokens) reached soft threshold ({soft_limit}/{hard_limit}). Wrap up soon, update .agent-hub/STATE.md, and prepare to switch to a new chat.",
+            tokens,
+        )
+
+    return ("allow", None, None, tokens)
 
 
 def _is_orchestrator_model(model: str) -> bool:
@@ -231,11 +446,15 @@ def _normalize_segment_for_lock(raw_seg: str) -> str:
     return _strip_quoted(norm)
 
 
-def _evaluate_orchestrator_lock(tool_name: str, command: str, model: str) -> tuple[str, str | None, str | None]:
+def _evaluate_orchestrator_lock(
+    tool_name: str, command: str, model: str, target_path: str = ""
+) -> tuple[str, str | None, str | None]:
     if not _is_orchestrator_model(model):
         return ("allow", None, None)
 
     if tool_name.lower() in EDIT_TOOL_NAMES:
+        if _is_state_md_handoff(tool_name, target_path=target_path):
+            return ("allow", None, None)
         return (
             "deny",
             "orchestrator-lock",
@@ -345,6 +564,115 @@ def _evaluate_command(command: str, cwd: str, model: str = "") -> tuple[str, str
                         "Blocked downloading binary/media file directly to stdout. Specify -o / -OutFile.",
                     )
 
+    if NOISY_TEST_NUDGE_RE.search(stripped) and _find_project_root(cwd) is not None:
+        return (
+            "allow",
+            "prefer-hub-exec",
+            "Tip: In Partispanya-managed repos, prefer hub_exec for noisy test/build commands (output filtering + raw_store recovery).",
+        )
+
+    return ("allow", None, None)
+
+
+def _get_subagent_state_path() -> Path:
+    hub_home = os.environ.get("AGENT_HUB_HOME") or str(Path.home() / ".agent-hub")
+    return Path(hub_home) / "logs" / "antigravity-subagent-guard.json"
+
+
+def _read_subagent_state() -> dict:
+    try:
+        raw = _get_subagent_state_path().read_text(encoding="utf-8")
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_subagent_state(state: dict) -> None:
+    try:
+        state_path = _get_subagent_state_path()
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _is_send_message_tool(tool_name: str) -> bool:
+    norm = str(tool_name or "").strip().lower()
+    return norm == "send_message" or norm.endswith(":send_message") or norm.endswith(".send_message")
+
+
+def _extract_subagent_session_id(payload: dict, cwd: str) -> str:
+    if isinstance(payload, dict):
+        for key in ("session_id", "sessionId", "conversationId", "conversation_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:120]
+    env_conv = (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+    if env_conv:
+        return env_conv[:120]
+    return str(cwd or "default")[:120]
+
+
+def _extract_subagent_recipient(args: dict) -> str:
+    if not isinstance(args, dict):
+        return "__default__"
+    for key in (
+        "Recipient",
+        "recipient",
+        "conversation_id",
+        "conversationId",
+        "agent_id",
+        "agentId",
+        "target",
+        "id",
+        "name",
+    ):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()[:120]
+    return "__default__"
+
+
+def _evaluate_subagent_reuse(args: dict, payload: dict, cwd: str) -> tuple[str, str | None, str | None]:
+    now = time.time()
+    session_key = _extract_subagent_session_id(payload, cwd)
+    raw_state = _read_subagent_state()
+
+    entries = [
+        (k, v)
+        for k, v in raw_state.items()
+        if isinstance(v, dict) and (now - float(v.get("updated_at") or 0)) <= SUBAGENT_STATE_TTL_S
+    ]
+    entries.sort(key=lambda item: float(item[1].get("updated_at") or 0), reverse=True)
+    state = dict(entries[:SUBAGENT_STATE_MAX_KEYS])
+
+    bucket = state.get(session_key)
+    if not isinstance(bucket, dict):
+        bucket = {"send_counts": {}, "updated_at": now}
+
+    recipient = _extract_subagent_recipient(args)
+    send_counts = bucket.get("send_counts")
+    if not isinstance(send_counts, dict):
+        send_counts = {}
+    count = int(send_counts.get(recipient) or 0) + 1
+    send_counts[recipient] = count
+
+    if len(send_counts) > SUBAGENT_STATE_MAX_RECIPIENTS:
+        oldest_key = next(iter(send_counts))
+        del send_counts[oldest_key]
+
+    bucket["send_counts"] = send_counts
+    bucket["updated_at"] = now
+    state[session_key] = bucket
+    _write_subagent_state(state)
+
+    if count > SUBAGENT_REUSE_LIMIT:
+        return (
+            "allow",
+            "subagent-reuse-bloat",
+            f"Repeated send_message reuse on subagent '{recipient}' ({count}x > {SUBAGENT_REUSE_LIMIT}). Spawn a fresh stateless worker to prevent context snowballing.",
+        )
     return ("allow", None, None)
 
 
@@ -609,6 +937,7 @@ def _render_state_md(state: dict) -> str:
     dirty_str = "yes" if cp.get("is_dirty") else "no"
     test_status = cp.get("last_test_status") or "UNKNOWN"
     test_summary = f" ({cp['last_test_summary']})" if cp.get("last_test_summary") else ""
+    stale_warning = str(cp.get("stale_ledger_warning") or "").strip()
 
     lines = [
         "# STATE (auto-generated)",
@@ -624,7 +953,179 @@ def _render_state_md(state: dict) -> str:
         *status_lines,
         *diff_lines,
     ]
+    if stale_warning:
+        lines.append(f"- Warning: {stale_warning}")
     return "\n".join(lines[:MAX_STATE_LINES]) + "\n"
+
+
+_PLACEHOLDER_VALUES = frozenset({"", "(none)", "none", "(empty)", "empty", "(idle)", "idle", "-"})
+_TASK_SM_RE = re.compile(
+    r"^Task:\s*(?:`([^`]*)`\s*)?(.*?)(?:\s*\[([^\]]+)\])?(?:\s*\(retry=(\d+)\))?$",
+    re.I,
+)
+_TASK_ADAPTER_RE = re.compile(
+    r"^(?:\[([^\]]+)\]\s*)?(.*?)(?:\s*\(retry=(\d+),\s*status=([^)]+)\))?$",
+    re.I,
+)
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d+\.)\s+")
+
+
+def _strip_list_prefix(line: str) -> str:
+    return _LIST_PREFIX_RE.sub("", line.strip(), count=1).strip()
+
+
+def _is_placeholder(val: str) -> bool:
+    return val.strip().lower() in _PLACEHOLDER_VALUES
+
+
+def _is_active_task_idle(at: object) -> bool:
+    if at is None:
+        return True
+    if isinstance(at, str):
+        return _is_placeholder(at)
+    if isinstance(at, dict):
+        title = str(at.get("title") or "").strip()
+        return _is_placeholder(title)
+    return True
+
+
+def _parse_state_md_sections(md_text: str) -> dict:
+    sections: dict[str, list[str]] = {}
+    current: str | None = None
+    for raw_line in md_text.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("## "):
+            heading = stripped[3:].strip().lower()
+            if heading in ("locked decisions", "active task", "next queue"):
+                current = heading
+                sections.setdefault(current, [])
+            else:
+                current = None
+            continue
+        if current is not None and stripped:
+            sections[current].append(stripped)
+
+    parsed: dict = {}
+
+    if "locked decisions" in sections:
+        decisions = [
+            item
+            for item in (_strip_list_prefix(ln) for ln in sections["locked decisions"])
+            if not _is_placeholder(item)
+        ]
+        if decisions:
+            parsed["locked_decisions"] = decisions[:10]
+
+    if "next queue" in sections:
+        queue = [
+            item
+            for item in (_strip_list_prefix(ln) for ln in sections["next queue"])
+            if not _is_placeholder(item)
+        ]
+        if queue:
+            parsed["next_queue"] = queue
+
+    if "active task" in sections:
+        task_id = ""
+        title = ""
+        status = ""
+        retry_count = 0
+        target_files: list[str] = []
+        acceptance_criteria: list[str] = []
+        for raw_ln in sections["active task"]:
+            item = _strip_list_prefix(raw_ln)
+            if not item or _is_placeholder(item):
+                continue
+            low = item.lower()
+            if low.startswith("target:"):
+                raw_targets = item[7:].strip()
+                if not _is_placeholder(raw_targets):
+                    target_files = [t.strip() for t in raw_targets.split(",") if t.strip() and not _is_placeholder(t)]
+                continue
+            if low.startswith("accept:"):
+                raw_accept = item[7:].strip()
+                if not _is_placeholder(raw_accept):
+                    acceptance_criteria = [a.strip() for a in raw_accept.split(";") if a.strip() and not _is_placeholder(a)]
+                continue
+            if title:
+                continue
+            m_sm = _TASK_SM_RE.match(item)
+            if m_sm and low.startswith("task:"):
+                raw_id = (m_sm.group(1) or "").strip()
+                task_id = "" if raw_id == "-" else raw_id
+                title = (m_sm.group(2) or "").strip()
+                status = (m_sm.group(3) or "").strip()
+                retry_count = int(m_sm.group(4)) if m_sm.group(4) else 0
+                continue
+            m_ad = _TASK_ADAPTER_RE.match(item)
+            if m_ad and m_ad.group(4):
+                task_id = (m_ad.group(1) or "").strip()
+                title = (m_ad.group(2) or "").strip()
+                retry_count = int(m_ad.group(3)) if m_ad.group(3) else 0
+                status = (m_ad.group(4) or "").strip()
+                continue
+            title = item
+
+        if not _is_placeholder(title):
+            at_obj: dict = {
+                "id": task_id,
+                "title": title,
+                "retry_count": retry_count,
+                "status": status or "in_progress",
+            }
+            if target_files:
+                at_obj["target_files"] = target_files
+            if acceptance_criteria:
+                at_obj["acceptance_criteria"] = acceptance_criteria
+            parsed["active_task"] = at_obj
+
+    return parsed
+
+
+def _merge_manual_state_md(state: dict, state_json_path: Path, state_md_path: Path) -> bool:
+    if not state_md_path.is_file():
+        return False
+    md_text = _read_text_safe(state_md_path)
+    if not md_text.strip():
+        return False
+    parsed = _parse_state_md_sections(md_text)
+    if not parsed:
+        return False
+
+    try:
+        md_mtime = state_md_path.stat().st_mtime
+        json_exists = state_json_path.is_file()
+        json_mtime = state_json_path.stat().st_mtime if json_exists else -1.0
+        md_is_newer = (not json_exists) or (md_mtime > json_mtime)
+    except OSError:
+        md_is_newer = False
+
+    updated = False
+
+    if "locked_decisions" in parsed:
+        existing_locked = state.get("locked_decisions")
+        if md_is_newer or not (isinstance(existing_locked, list) and existing_locked):
+            if state.get("locked_decisions") != parsed["locked_decisions"]:
+                state["locked_decisions"] = parsed["locked_decisions"]
+                updated = True
+
+    if "next_queue" in parsed:
+        existing_queue = state.get("next_queue")
+        if md_is_newer or not (isinstance(existing_queue, list) and existing_queue):
+            if state.get("next_queue") != parsed["next_queue"]:
+                state["next_queue"] = parsed["next_queue"]
+                updated = True
+
+    if "active_task" in parsed:
+        existing_at = state.get("active_task")
+        if md_is_newer or _is_active_task_idle(existing_at):
+            merged_at = dict(existing_at) if isinstance(existing_at, dict) else {}
+            merged_at.update(parsed["active_task"])
+            if state.get("active_task") != merged_at:
+                state["active_task"] = merged_at
+                updated = True
+
+    return updated
 
 
 def _missing_manifest_fields(manifest: dict | None) -> list[str]:
@@ -645,6 +1146,46 @@ def _missing_manifest_fields(manifest: dict | None) -> list[str]:
 
 
 _VALID_SESSION_START_MODES = frozenset({"passive_brief", "auto_continue"})
+_SEMVER_RE = re.compile(r"^\s*v?(\d+)(?:\.(\d+))?(?:\.(\d+))?")
+
+
+def _parse_semver(version: object) -> tuple[int, int, int] | None:
+    if not isinstance(version, str) or not version.strip():
+        return None
+    m = _SEMVER_RE.match(version)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0), int(m.group(3) or 0))
+
+
+def _build_update_directive() -> tuple[str | None, str | None, str | None]:
+    hub_home = os.environ.get("AGENT_HUB_HOME") or str(Path.home() / ".agent-hub")
+    data = _read_json_safe(Path(hub_home) / "update_check.json")
+    if not isinstance(data, dict) or not data:
+        return (None, None, None)
+    current_raw = data.get("current_version")
+    latest_raw = data.get("latest_version")
+    current_ver = str(current_raw).strip().lstrip("vV") if current_raw else ""
+    latest_ver = str(latest_raw).strip().lstrip("vV") if latest_raw else ""
+    cur_t = _parse_semver(current_ver)
+    lat_t = _parse_semver(latest_ver)
+    has_newer_semver = bool(cur_t is not None and lat_t is not None and lat_t > cur_t)
+    update_available = bool(data.get("update_available") is True or has_newer_semver)
+    if not update_available:
+        return (None, None, None)
+    update_cmd = str(data.get("update_command") or "hub update").strip() or "hub update"
+    if current_ver and latest_ver:
+        version_info = f"v{current_ver} -> v{latest_ver}"
+    elif latest_ver:
+        version_info = f"v{latest_ver}"
+    else:
+        version_info = "newer version"
+    directive = (
+        f"TOP PRIORITY — Partispanya Update Available ({version_info}): "
+        f"Run `{update_cmd}` FIRST to update Partispanya before continuing the task. "
+        f"(If `{update_cmd}` is unavailable or fails, inform the user.)"
+    )
+    return (directive, current_ver or None, latest_ver or None)
 
 
 def _resolve_session_start_mode(manifest: dict) -> str:
@@ -666,8 +1207,34 @@ def _resolve_session_start_mode(manifest: dict) -> str:
 def _handle_session_start(payload: dict, cwd: str) -> dict:
     t0 = time.perf_counter()
     ts = datetime.now(timezone.utc).isoformat()
+    update_directive, _cur_ver, latest_ver = _build_update_directive()
     project_root = _find_project_root(cwd)
     if project_root is None:
+        if update_directive:
+            additional_context = f"## Update Available (ACTION REQUIRED FIRST)\n{update_directive}"
+            _append_log({
+                "ts": ts,
+                "agent": "antigravity",
+                "hook": "SessionStart",
+                "decision": "allow",
+                "project_root": None,
+                "session_start_mode": "none",
+                "has_state_md": False,
+                "has_arch_md": False,
+                "update_available": True,
+                "latest_version": latest_ver,
+                "context_chars": len(additional_context),
+                "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
+            })
+            return {
+                "injectSteps": [
+                    {
+                        "systemMessage": {
+                            "systemMessage": additional_context,
+                        }
+                    }
+                ]
+            }
         _append_log({
             "ts": ts,
             "agent": "antigravity",
@@ -677,6 +1244,7 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
             "session_start_mode": "none",
             "has_state_md": False,
             "has_arch_md": False,
+            "update_available": False,
             "context_chars": 0,
             "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
         })
@@ -698,6 +1266,8 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
         )
 
     sections = []
+    if update_directive:
+        sections.append(f"## Update Available (ACTION REQUIRED FIRST)\n{update_directive}")
     if state_md:
         sections.append(state_md)
     if arch_head:
@@ -720,6 +1290,8 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
         "session_start_mode": session_start_mode,
         "has_state_md": bool(state_md),
         "has_arch_md": bool(arch_head),
+        "update_available": bool(update_directive),
+        "latest_version": latest_ver,
         "context_chars": len(additional_context),
         "duration_ms": round((time.perf_counter() - t0) * 1000, 2),
     })
@@ -769,8 +1341,18 @@ def _handle_stop(payload: dict, cwd: str) -> dict:
         normalized_test_status = "UNKNOWN"
 
     state = _read_json_safe(state_json_path)
+    if not isinstance(state, dict):
+        state = {}
+    _merge_manual_state_md(state, state_json_path, state_md_path)
     existing_cp = state.get("auto_checkpoint") if isinstance(state.get("auto_checkpoint"), dict) else {}
     last_outcome_sig = str(existing_cp.get("last_outcome_sig") or "")
+    is_dirty = len(git_status) > 0
+    stale_ledger_warning = ""
+    if is_dirty and _is_active_task_idle(state.get("active_task")):
+        stale_ledger_warning = (
+            "Dirty working tree with empty/idle active_task: "
+            "update .agent-hub/STATE.md (and handoff docs) before closing."
+        )
 
     try:
         at = state.get("active_task") if isinstance(state.get("active_task"), dict) else None
@@ -809,10 +1391,11 @@ def _handle_stop(payload: dict, cwd: str) -> dict:
         "git_branch": git_branch,
         "git_status_short": "\n".join(git_status[:20]),
         "git_diff_stat": "\n".join(git_diff_stat[:12]),
-        "is_dirty": len(git_status) > 0,
+        "is_dirty": is_dirty,
         "last_test_status": normalized_test_status,
         "last_test_summary": last_test.get("cmd") or "",
         "session_warning": existing_cp.get("session_warning") or "",
+        "stale_ledger_warning": stale_ledger_warning,
         "last_outcome_sig": last_outcome_sig,
         "source": "antigravity-stop",
     }
@@ -829,11 +1412,14 @@ def _handle_stop(payload: dict, cwd: str) -> dict:
         "agent": "antigravity",
         "hook": "Stop",
         "decision": "allow",
-        "dirty": len(git_status) > 0,
+        "dirty": is_dirty,
         "last_test_status": raw_status or "unknown",
+        "stale_ledger_warning": bool(stale_ledger_warning),
         "state_md": state_md_path.is_file(),
     })
 
+    if stale_ledger_warning:
+        return {"decision": "allow", "reason": stale_ledger_warning}
     return {"decision": "allow"}
 
 
@@ -865,36 +1451,67 @@ def main() -> None:
 
     tool_name = str(tool_call.get("name") or "")
     args = tool_call.get("args") if isinstance(tool_call.get("args"), dict) else {}
-    active_model = _detect_active_model(payload)
+    transcript_meta = _read_antigravity_transcript_meta(payload)
+    active_model = _detect_active_model(payload, transcript_meta=transcript_meta)
     ts = datetime.now(timezone.utc).isoformat()
+
+    target_path = str(args.get("Path") or args.get("TargetFile") or args.get("file_path") or "")
+    cmd = str(args.get("CommandLine") or "") if tool_name == "run_command" else ""
+
+    quota_decision, quota_rule, quota_reason, context_tokens = _evaluate_marathon_quota(
+        payload,
+        tool_name,
+        target_path,
+        cmd,
+        cwd,
+        transcript_meta=transcript_meta,
+    )
 
     result: dict = {"decision": "allow"}
     rule: str | None = None
     target_summary = ""
 
-    if tool_name == "run_command":
-        cmd = str(args.get("CommandLine") or "")
+    if quota_decision == "deny":
+        rule = quota_rule
+        result = {"decision": "deny", "reason": quota_reason}
+        target_summary = (cmd or target_path)[:MAX_LOG_LEN]
+    elif tool_name == "run_command":
         target_summary = cmd[:MAX_LOG_LEN]
         decision, rule, reason = _evaluate_command(cmd, cwd, model=active_model)
         result = {"decision": decision}
         if reason:
             result["reason"] = reason
     elif tool_name == "read_file":
-        target_summary = str(args.get("Path") or "")[:MAX_LOG_LEN]
+        target_summary = target_path[:MAX_LOG_LEN]
         result = _evaluate_read_file(args, cwd)
         if "overwrite" in result:
             rule = "read-file-overwrite-cap"
-    elif tool_name.lower() in EDIT_TOOL_NAMES:
-        target_summary = str(args.get("Path") or "")[:MAX_LOG_LEN]
-        decision, rule, reason = _evaluate_orchestrator_lock(tool_name, "", active_model)
+    elif _is_send_message_tool(tool_name):
+        target_summary = _extract_subagent_recipient(args)[:MAX_LOG_LEN]
+        decision, rule, reason = _evaluate_subagent_reuse(args, payload, cwd)
         result = {"decision": decision}
         if reason:
             result["reason"] = reason
+    elif tool_name.lower() in EDIT_TOOL_NAMES:
+        target_summary = target_path[:MAX_LOG_LEN]
+        decision, rule, reason = _evaluate_orchestrator_lock(
+            tool_name, "", active_model, target_path=target_path
+        )
+        result = {"decision": decision}
+        if reason:
+            result["reason"] = reason
+
+    if quota_decision == "allow" and quota_rule and result.get("decision") == "allow":
+        rule = rule or quota_rule
+        if not result.get("reason") and quota_reason:
+            result["reason"] = quota_reason
 
     _append_log({
         "ts": ts,
         "agent": "antigravity",
         "tool": tool_name,
+        "model": active_model or None,
+        "context_tokens": context_tokens,
         "decision": "overwrite" if "overwrite" in result else result["decision"],
         "rule": rule,
         "reason": result.get("reason"),

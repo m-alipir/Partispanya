@@ -267,6 +267,16 @@ def _build_antigravity_token_guard_block(guard_path: Path) -> dict[str, Any]:
                     }
                 ],
             },
+            {
+                "matcher": "send_message",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": _format_antigravity_guard_command(guard_path, "--pre-cmd"),
+                        "timeout": 5,
+                    }
+                ],
+            },
         ],
         "SessionStart": [
             {
@@ -648,6 +658,11 @@ def _update_antigravity_hooks_json(existing_path: Path, guard_path: Path) -> str
     pre_tool = _upsert_antigravity_pre_tool_group(
         pre_tool,
         "run_command",
+        _format_antigravity_guard_command(guard_path, "--pre-cmd"),
+    )
+    pre_tool = _upsert_antigravity_pre_tool_group(
+        pre_tool,
+        "send_message",
         _format_antigravity_guard_command(guard_path, "--pre-cmd"),
     )
     tg["PreToolUse"] = pre_tool

@@ -880,6 +880,44 @@ def detect_project_tier(root: str | Path) -> ProjectConfig:
     )
 
 
+def resolve_project_root(target: str | Path | None = None) -> Path:
+    """Walk up from a file or directory to the nearest `.agent-hub` or `.git` root.
+
+    Falls back to the current working directory if no project marker is found.
+    """
+    fallback = Path.cwd().resolve()
+    if target is None or str(target).strip() == "":
+        start = fallback
+    else:
+        try:
+            start = Path(target).expanduser().resolve()
+        except OSError:
+            start = Path(target).expanduser()
+        if start.is_file():
+            start = start.parent
+
+    skip_roots: set[Path] = set()
+    try:
+        skip_roots.add(Path.home().resolve())
+    except OSError:
+        pass
+
+    current = start
+    for _ in range(25):
+        if current not in skip_roots:
+            if (current / PROJECT_HUB_DIR / MANIFEST_FILENAME).is_file():
+                return current
+            if (current / PROJECT_HUB_DIR).is_dir():
+                return current
+            if (current / ".git").exists():
+                return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return fallback
+
+
 def load_project_config(root: str | Path | None = None) -> ProjectConfig:
     """Load .agent-hub/manifest.json if present; otherwise auto-detect tier."""
     root_path = Path(root).expanduser().resolve() if root else Path.cwd().resolve()

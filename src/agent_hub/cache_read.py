@@ -17,6 +17,7 @@ from agent_hub.config import (
     is_binary_file,
     load_project_config,
     normalize_path,
+    resolve_project_root,
 )
 from agent_hub.raw_store import read_raw, save_raw
 
@@ -312,7 +313,8 @@ def hub_read_file(
     context_generation: int = 0,
 ) -> dict[str, Any]:
     """Read a file with session dedup, unified diff on change, and tier-capped truncation."""
-    cfg = load_project_config(project_root)
+    effective_root = project_root if project_root is not None else resolve_project_root(path)
+    cfg = load_project_config(effective_root)
     tier = cfg.tier
     max_lines = cfg.limits.read_max_lines
     project_key = normalize_path(cfg.root)

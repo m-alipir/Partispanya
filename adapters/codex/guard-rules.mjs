@@ -19,7 +19,12 @@ export const QUOTA_THRESHOLDS = {
   medium: 60000,
   large: 80000,
 };
+export const HARD_QUOTA_LIMIT = 100000;
 export const MARATHON_TTL_MINUTES = 45;
+const ROLLOUT_HEAD_BYTES = 16 * 1024;
+const ROLLOUT_TAIL_BYTES = 64 * 1024;
+const ROLLOUT_MAX_SCAN_FILES = 40;
+const STATE_MD_PATH_RE = /(?:^|[\s"'`=/\\])\.agent-hub[\\/]STATE\.md(?=$|[\s"'`);,|&])/i;
 
 export const EDIT_TOOLS = new Set([
   "apply_patch",
@@ -32,6 +37,12 @@ export const EDIT_TOOLS = new Set([
 
 const HEAVY_TEST_CMD_RE =
   /\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test)\b/i;
+const NOISY_TEST_NUDGE_RE =
+  /\b(?:cargo(?:\.exe)?\s+test|pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)|unittest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test)\b/i;
+const SUBAGENT_REUSE_LIMIT = 2;
+const SUBAGENT_STATE_TTL_MS = 2 * 60 * 60 * 1000;
+const SUBAGENT_STATE_MAX_KEYS = 20;
+const SUBAGENT_STATE_MAX_RECIPIENTS = 50;
 const DIRECT_EDIT_CMD_RE =
   /^(?:set-content|add-content|out-file|clear-content|new-item|remove-item|move-item|copy-item|tee|touch|apply_patch)(?=\s|$)|\bsed\s+-i\b|\bperl\s+-i\b|\bgit\s+(?:commit|push|reset|checkout|merge|rebase|cherry-pick|stash)\b/i;
 const REDIRECT_WRITE_RE = /(?:^|[^>&12])>{1,2}\s*(?!&|\/dev\/null\b|\$null\b)\S+/i;
@@ -554,43 +565,285 @@ function isHeavyOrEditCommand(command) {
   return REDIRECT_WRITE_RE.test(stripped);
 }
 
+function normalizeFsPath(p) {
+  if (!p || typeof p !== "string") return "";
+  const resolved = path.resolve(p).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isStateMdHandoff(command, toolName = "", targetPath = "") {
+  const normalizedTool = String(toolName || "").trim().toLowerCase();
+  if (normalizedTool && EDIT_TOOLS.has(normalizedTool) && targetPath) {
+    const norm = String(targetPath).replace(/\//g, "\\").toLowerCase();
+    if (norm.endsWith("\\.agent-hub\\state.md") || norm === ".agent-hub\\state.md") {
+      return true;
+    }
+  }
+  if (command && STATE_MD_PATH_RE.test(command)) {
+    return true;
+  }
+  return false;
+}
+
+function listRecentRolloutFiles(sessionsDir, maxFiles = ROLLOUT_MAX_SCAN_FILES) {
+  const files = [];
+  const stack = [sessionsDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+        try {
+          const st = fs.statSync(full);
+          files.push({ file: full, name: entry.name, size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // Skip unreadable file.
+        }
+      }
+    }
+  }
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return files.slice(0, maxFiles);
+}
+
+function readRolloutHeadMeta(filePath, fileSize) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const readSize = Math.min(fileSize, ROLLOUT_HEAD_BYTES);
+    const buf = Buffer.alloc(readSize);
+    fs.readSync(fd, buf, 0, readSize, 0);
+    const text = buf.toString("utf8");
+    const lines = text.split(/\r?\n/);
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const rec = JSON.parse(line);
+        if (rec && rec.type === "session_meta" && rec.payload && typeof rec.payload === "object") {
+          return {
+            sessionId: rec.payload.session_id || rec.payload.id || null,
+            id: rec.payload.id || null,
+            cwd: rec.payload.cwd || "",
+          };
+        }
+      } catch {
+        // Skip truncated/invalid head line.
+      }
+    }
+  } catch {
+    // Ignore unreadable rollout file.
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return null;
+}
+
+function readRolloutTailUsage(filePath, fileSize) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const readSize = Math.min(fileSize, ROLLOUT_TAIL_BYTES);
+    const offset = Math.max(0, fileSize - readSize);
+    const buf = Buffer.alloc(readSize);
+    fs.readSync(fd, buf, 0, readSize, offset);
+    const lines = buf.toString("utf8").split(/\r?\n/);
+    if (offset > 0 && lines.length > 0) lines.shift();
+    let sessionTokens = null;
+    let model = "";
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.trim()) continue;
+      let rec;
+      try {
+        rec = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!rec || typeof rec !== "object") continue;
+      const p = rec.payload && typeof rec.payload === "object" ? rec.payload : null;
+      if (sessionTokens === null && p && p.type === "token_count") {
+        const inputTok = p.info && p.info.last_token_usage
+          ? parseFiniteNumber(p.info.last_token_usage.input_tokens)
+          : null;
+        if (inputTok !== null && inputTok > 0) {
+          sessionTokens = inputTok;
+        }
+      }
+      if (!model) {
+        const m = rec.model || (p && (p.model || p.model_name));
+        if (typeof m === "string" && m.trim()) {
+          model = m.trim();
+        }
+      }
+      if (sessionTokens !== null && model) break;
+    }
+    return { sessionTokens, model };
+  } catch {
+    return { sessionTokens: null, model: "" };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+/**
+ * Reads latest last_token_usage.input_tokens (and model if present) from the active
+ * Codex rollout JSONL under ~/.codex/sessions/ using a fast head+tail read.
+ */
+export function readCodexRolloutMeta({ cwd = "", sessionId = "" } = {}) {
+  const empty = { sessionTokens: null, model: "", sessionId: null, rolloutPath: null };
+  const sessionsDir = process.env.CODEX_SESSIONS_DIR
+    ? path.resolve(process.env.CODEX_SESSIONS_DIR)
+    : path.join(os.homedir(), ".codex", "sessions");
+  try {
+    if (!fs.existsSync(sessionsDir)) return empty;
+  } catch {
+    return empty;
+  }
+
+  const targetSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  const targetCwd = cwd ? normalizeFsPath(cwd) : "";
+  const candidates = listRecentRolloutFiles(sessionsDir, ROLLOUT_MAX_SCAN_FILES);
+
+  let matched = null;
+  let matchedMeta = null;
+  for (const item of candidates) {
+    if (item.size <= 0) continue;
+    const head = readRolloutHeadMeta(item.file, item.size);
+    if (targetSession) {
+      if (
+        (head && (head.sessionId === targetSession || head.id === targetSession)) ||
+        item.name.includes(targetSession)
+      ) {
+        matched = item;
+        matchedMeta = head;
+        break;
+      }
+      continue;
+    }
+    if (targetCwd && head && head.cwd && normalizeFsPath(head.cwd) === targetCwd) {
+      matched = item;
+      matchedMeta = head;
+      break;
+    }
+  }
+
+  if (!matched) return empty;
+  const usage = readRolloutTailUsage(matched.file, matched.size);
+  return {
+    sessionTokens: usage.sessionTokens,
+    model: usage.model,
+    sessionId: matchedMeta?.sessionId || matchedMeta?.id || targetSession || null,
+    rolloutPath: matched.file,
+  };
+}
+
 /**
  * Evaluates marathon quota guard limits against session tokens / TTL.
  */
 export function evaluateMarathonQuota(command, options = {}, manifestInfo = null) {
-  if (isRecoveryCommand(command)) {
-    return { blocked: false };
+  const tierRaw = String(options.tier || manifestInfo?.data?.tier || "medium").toLowerCase();
+  const softOverride = parseFiniteNumber(
+    options.softQuotaTokens ??
+      process.env.AGENT_HUB_SOFT_QUOTA_TOKENS ??
+      manifestInfo?.data?.quota?.soft_tokens ??
+      manifestInfo?.data?.soft_quota_tokens
+  );
+  const hardOverride = parseFiniteNumber(
+    options.hardQuotaTokens ??
+      process.env.AGENT_HUB_HARD_QUOTA_TOKENS ??
+      manifestInfo?.data?.quota?.hard_tokens ??
+      manifestInfo?.data?.hard_quota_tokens
+  );
+  const softThreshold =
+    softOverride !== null && softOverride > 0
+      ? softOverride
+      : (QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium);
+  const hardThreshold =
+    hardOverride !== null && hardOverride > 0 ? hardOverride : HARD_QUOTA_LIMIT;
+
+  const hasExplicitOption = Object.prototype.hasOwnProperty.call(options, "sessionTokens") && options.sessionTokens !== undefined;
+  const envTokensRaw = process.env.AGENT_HUB_SESSION_TOKENS;
+  const hasEnvTokens = typeof envTokensRaw === "string" && envTokensRaw.trim() !== "";
+
+  let tokens = null;
+  if (hasExplicitOption) {
+    tokens = parseFiniteNumber(options.sessionTokens);
+  } else if (hasEnvTokens) {
+    tokens = parseFiniteNumber(envTokensRaw);
+  } else {
+    const rollout = readCodexRolloutMeta({
+      cwd: options.cwd || manifestInfo?.projectRoot || "",
+      sessionId: options.sessionId || "",
+    });
+    tokens = rollout.sessionTokens;
   }
 
-  const tierRaw = String(options.tier || manifestInfo?.data?.tier || "medium").toLowerCase();
-  const threshold = QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium;
-  const tokens = parseFiniteNumber(options.sessionTokens ?? process.env.AGENT_HUB_SESSION_TOKENS);
   if (tokens === null || tokens <= 0) {
     return { blocked: false };
   }
 
+  const recoveryAllowed = isRecoveryCommand(command) || isStateMdHandoff(command, options.toolName, options.targetPath);
   const elapsedMinutes = getSessionElapsedMinutes(options, manifestInfo?.projectRoot);
 
-  if (tokens > threshold) {
+  if (tokens >= hardThreshold) {
+    if (recoveryAllowed) {
+      return {
+        blocked: false,
+        rule: "marathon-quota-guard-handoff",
+        tokens,
+        warning: `Allowing STATE.md handoff/recovery while session tokens (${tokens}) >= hard limit (${hardThreshold}). Write a 10-line handoff and ask the user to open a new chat.`,
+      };
+    }
     return {
       blocked: true,
       rule: "marathon-quota-guard",
-      reason: `Blocked by marathon-quota-guard: session tokens (${tokens}) exceeded tier '${tierRaw}' limit (${threshold}). Run \`hub handoff\` before continuing.`,
+      tokens,
+      reason: `Blocked by marathon-quota-guard: session tokens (${tokens}) reached hard limit (${hardThreshold}, tier '${tierRaw}' soft=${softThreshold}). Write a 10-line handoff to .agent-hub/STATE.md and ask the user to open a new chat.`,
     };
   }
 
   if (command && OMO_LOOP_RE.test(command)) {
     const overTtl = elapsedMinutes > MARATHON_TTL_MINUTES;
-    if (overTtl) {
+    if (overTtl && !recoveryAllowed) {
       return {
         blocked: true,
         rule: "marathon-quota-guard",
-        reason: `Blocked by marathon-quota-guard: omo infinite-loop command exceeded limit (tokens=${tokens}/${threshold}, ttl=${Math.round(elapsedMinutes)}m/${MARATHON_TTL_MINUTES}m). Run \`hub handoff\`.`,
+        tokens,
+        reason: `Blocked by marathon-quota-guard: omo infinite-loop command exceeded limit (tokens=${tokens}/${softThreshold}, ttl=${Math.round(elapsedMinutes)}m/${MARATHON_TTL_MINUTES}m). Run \`hub handoff\`.`,
       };
     }
   }
 
-  return { blocked: false };
+  if (tokens >= softThreshold) {
+    return {
+      blocked: false,
+      rule: "marathon-quota-guard-warn",
+      tokens,
+      warning: `WARNING [marathon-quota-guard]: session tokens (${tokens}) reached tier '${tierRaw}' soft threshold (${softThreshold}/${hardThreshold}). Wrap up soon, update .agent-hub/STATE.md, and prepare to switch to a new chat.`,
+    };
+  }
+
+  return { blocked: false, tokens };
 }
 
 /**
@@ -637,6 +890,109 @@ export function evaluateOrchestratorLock({ toolName = "", command = "", model = 
  * Full PreToolUse evaluator handling edit tools, orchestrator lock, marathon quota guard,
  * and existing shell token-guard rules.
  */
+function getSubagentStatePath() {
+  const hubHome = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+  return path.join(hubHome, "logs", "codex-subagent-guard.json");
+}
+
+function readSubagentState() {
+  try {
+    const raw = fs.readFileSync(getSubagentStatePath(), "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeSubagentState(state) {
+  try {
+    const statePath = getSubagentStatePath();
+    fs.mkdirSync(path.dirname(statePath), { recursive: true });
+    fs.writeFileSync(statePath, JSON.stringify(state), "utf8");
+  } catch {
+    // Best-effort tracking must never block hook execution.
+  }
+}
+
+function extractSubagentRecipient(toolInput) {
+  if (!toolInput || typeof toolInput !== "object") return "__default__";
+  for (const key of [
+    "recipient",
+    "Recipient",
+    "agent_id",
+    "agentId",
+    "conversation_id",
+    "conversationId",
+    "target",
+    "id",
+    "name",
+  ]) {
+    const val = toolInput[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim().slice(0, 120);
+    }
+  }
+  return "__default__";
+}
+
+function evaluateSubagentAntiBloat({ toolName = "", toolInput = null, sessionId = "", projectRoot = "" } = {}) {
+  const normTool = String(toolName || "").trim().toLowerCase();
+  const isWaitAgent = normTool === "wait_agent" || normTool.endsWith(":wait_agent") || normTool.endsWith(".wait_agent");
+  const isSendMessage = normTool === "send_message" || normTool.endsWith(":send_message") || normTool.endsWith(".send_message");
+  if (!isWaitAgent && !isSendMessage) return null;
+
+  const now = Date.now();
+  const key = sessionId || projectRoot || "default";
+  const rawState = readSubagentState();
+
+  // Prune stale sessions and cap map size.
+  const entries = Object.entries(rawState)
+    .filter(([, v]) => v && typeof v === "object" && now - Number(v.updated_at || 0) <= SUBAGENT_STATE_TTL_MS)
+    .sort((a, b) => Number(b[1].updated_at || 0) - Number(a[1].updated_at || 0))
+    .slice(0, SUBAGENT_STATE_MAX_KEYS);
+  const state = Object.fromEntries(entries);
+  const bucket = state[key] && typeof state[key] === "object"
+    ? state[key]
+    : { wait_count: 0, send_counts: {}, updated_at: now };
+
+  if (isWaitAgent) {
+    bucket.wait_count = Number(bucket.wait_count || 0) + 1;
+    bucket.updated_at = now;
+    state[key] = bucket;
+    writeSubagentState(state);
+    if (bucket.wait_count >= 2) {
+      return {
+        rule: "wait-agent-polling-spam",
+        warning: `Repeated wait_agent polling detected (${bucket.wait_count}x). Prefer reactive wakeup notifications to avoid context bloat.`,
+      };
+    }
+    return null;
+  }
+
+  const recipient = extractSubagentRecipient(toolInput);
+  const sendCounts = bucket.send_counts && typeof bucket.send_counts === "object" ? bucket.send_counts : {};
+  const count = Number(sendCounts[recipient] || 0) + 1;
+  sendCounts[recipient] = count;
+
+  const recipientKeys = Object.keys(sendCounts);
+  if (recipientKeys.length > SUBAGENT_STATE_MAX_RECIPIENTS) {
+    delete sendCounts[recipientKeys[0]];
+  }
+  bucket.send_counts = sendCounts;
+  bucket.updated_at = now;
+  state[key] = bucket;
+  writeSubagentState(state);
+
+  if (count > SUBAGENT_REUSE_LIMIT) {
+    return {
+      rule: "subagent-reuse-bloat",
+      warning: `Repeated send_message reuse on subagent '${recipient}' (${count}x > ${SUBAGENT_REUSE_LIMIT}). Spawn a fresh stateless worker to prevent 250k+ context snowballing.`,
+    };
+  }
+  return null;
+}
+
 export function evaluateToolCall({
   toolName = "",
   command = "",
@@ -646,6 +1002,9 @@ export function evaluateToolCall({
   sessionStartedAt,
   sessionTtlMinutes,
   tier,
+  targetPath = "",
+  sessionId = "",
+  toolInput = null,
 } = {}) {
   const effectiveCwd = cwd || process.cwd();
   const manifestInfo = findProjectManifest(effectiveCwd);
@@ -657,7 +1016,7 @@ export function evaluateToolCall({
 
   const quotaDecision = evaluateMarathonQuota(
     unwrappedCommand,
-    { sessionTokens, sessionStartedAt, sessionTtlMinutes, tier },
+    { cwd: effectiveCwd, toolName, targetPath, sessionId, sessionTokens, sessionStartedAt, sessionTtlMinutes, tier },
     manifestInfo
   );
   if (quotaDecision.blocked) return quotaDecision;
@@ -668,14 +1027,47 @@ export function evaluateToolCall({
   );
   if (lockDecision.blocked) return lockDecision;
 
+  const subagentWarning = evaluateSubagentAntiBloat({
+    toolName,
+    toolInput,
+    sessionId,
+    projectRoot: manifestInfo?.projectRoot || "",
+  });
+
   if (typeof command === "string" && command.trim()) {
-    return evaluateShellCommand(unwrappedCommand, {
+    const shellRes = evaluateShellCommand(unwrappedCommand, {
       cwd: effectiveCwd,
       skipPolicyChecks: true,
+      manifestInfo,
     });
+    if (!shellRes.blocked) {
+      if (quotaDecision.warning && shellRes.warning) {
+        return {
+          ...shellRes,
+          rule: quotaDecision.rule || shellRes.rule,
+          warning: `${quotaDecision.warning}\n${shellRes.warning}`,
+          tokens: quotaDecision.tokens,
+        };
+      }
+      if (quotaDecision.warning) {
+        return { ...shellRes, rule: shellRes.rule || quotaDecision.rule, warning: quotaDecision.warning, tokens: quotaDecision.tokens };
+      }
+      if (shellRes.warning) {
+        return { ...shellRes, tokens: quotaDecision.tokens };
+      }
+    }
+    return shellRes;
   }
 
-  return { blocked: false };
+  if (subagentWarning) {
+    return { blocked: false, rule: subagentWarning.rule, warning: subagentWarning.warning, tokens: quotaDecision.tokens };
+  }
+
+  if (quotaDecision.warning) {
+    return { blocked: false, rule: quotaDecision.rule, warning: quotaDecision.warning, tokens: quotaDecision.tokens };
+  }
+
+  return { blocked: false, tokens: quotaDecision.tokens };
 }
 
 /**
@@ -809,6 +1201,17 @@ export function evaluateShellCommand(command, options = {}) {
         }
       }
     }
+  }
+
+  const manifestInfo =
+    options.manifestInfo !== undefined ? options.manifestInfo : findProjectManifest(cwd);
+  if (manifestInfo && NOISY_TEST_NUDGE_RE.test(stripped)) {
+    return {
+      blocked: false,
+      rule: "prefer-hub-exec",
+      warning:
+        "Tip: In Partispanya-managed repos, prefer hub_exec for noisy test/build commands (output filtering + raw_store recovery).",
+    };
   }
 
   return { blocked: false };

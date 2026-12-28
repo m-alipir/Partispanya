@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { evaluateToolCall, findProjectManifest } from "./guard-rules.mjs";
+import { evaluateToolCall, findProjectManifest, readCodexRolloutMeta } from "./guard-rules.mjs";
 
 const MAX_LOG_CMD_LEN = 240;
 
@@ -55,6 +55,31 @@ function extractToolName(payload) {
   return "unknown";
 }
 
+function extractTargetPath(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  for (const container of [payload.tool_input, payload.input, payload.toolCall?.args, payload]) {
+    if (!container || typeof container !== "object") continue;
+    for (const key of ["file_path", "path", "Path", "TargetFile", "file"]) {
+      if (typeof container[key] === "string" && container[key].trim()) {
+        return container[key].trim();
+      }
+    }
+  }
+  return "";
+}
+
+function extractSessionId(payload) {
+  if (payload && typeof payload === "object") {
+    if (typeof payload.session_id === "string" && payload.session_id.trim()) {
+      return payload.session_id.trim();
+    }
+    if (typeof payload.sessionId === "string" && payload.sessionId.trim()) {
+      return payload.sessionId.trim();
+    }
+  }
+  return (process.env.CODEX_SESSION_ID || process.env.AGENT_HUB_SESSION_ID || "").trim();
+}
+
 function extractModel(payload) {
   if (payload && typeof payload === "object") {
     if (typeof payload.model === "string" && payload.model.trim()) return payload.model.trim();
@@ -96,9 +121,28 @@ async function main() {
   if (!manifestInfo) return;
   const projectRoot = manifestInfo.projectRoot;
 
-  const model = extractModel(payload);
-  const sessionTokens =
-    payload.session_tokens !== undefined ? payload.session_tokens : process.env.AGENT_HUB_SESSION_TOKENS;
+  const targetPath = extractTargetPath(payload);
+  const sessionId = extractSessionId(payload);
+  let model = extractModel(payload);
+  const hasPayloadTokens = Object.prototype.hasOwnProperty.call(payload, "session_tokens");
+  const envTokensRaw = process.env.AGENT_HUB_SESSION_TOKENS;
+  const hasEnvTokens = typeof envTokensRaw === "string" && envTokensRaw.trim() !== "";
+  let sessionTokens = hasPayloadTokens
+    ? payload.session_tokens
+    : hasEnvTokens
+      ? envTokensRaw
+      : undefined;
+
+  if (!hasPayloadTokens && !hasEnvTokens) {
+    const rolloutMeta = readCodexRolloutMeta({ cwd, sessionId });
+    if (rolloutMeta.sessionTokens !== null) {
+      sessionTokens = rolloutMeta.sessionTokens;
+    }
+    if (!model && rolloutMeta.model) {
+      model = rolloutMeta.model;
+    }
+  }
+
   const sessionStartedAt =
     payload.session_started_at !== undefined
       ? payload.session_started_at
@@ -117,6 +161,9 @@ async function main() {
     sessionStartedAt,
     sessionTtlMinutes,
     tier: typeof payload.tier === "string" ? payload.tier : undefined,
+    targetPath,
+    sessionId,
+    toolInput: payload.tool_input || payload.input || payload.toolCall?.args || null,
   });
 
   appendLog({
@@ -127,9 +174,10 @@ async function main() {
     cwd: cwd || process.cwd(),
     project_root: projectRoot,
     model: model || null,
+    session_tokens: decision.tokens ?? (typeof sessionTokens === "number" ? sessionTokens : null),
     decision: decision.blocked ? "deny" : "allow",
     rule: decision.rule || null,
-    reason: decision.reason || null,
+    reason: decision.reason || decision.warning || null,
     duration_ms: Date.now() - startMs,
     cmd: command.slice(0, MAX_LOG_CMD_LEN),
   });
@@ -140,6 +188,15 @@ async function main() {
         hookEventName: "PreToolUse",
         permissionDecision: "deny",
         permissionDecisionReason: decision.reason,
+      },
+    };
+    process.stdout.write(JSON.stringify(out));
+  } else if (decision.warning) {
+    const out = {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "allow",
+        permissionDecisionReason: decision.warning,
       },
     };
     process.stdout.write(JSON.stringify(out));
