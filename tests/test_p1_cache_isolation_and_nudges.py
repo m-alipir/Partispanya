@@ -389,3 +389,97 @@ def test_antigravity_send_message_reuse_soft_warning(tmp_path: Path) -> None:
     state = json.loads(state_file.read_text(encoding="utf-8"))
     assert state["conv-1"]["send_counts"] == {"worker-alpha": 3, "worker-beta": 1}
     assert state["conv-2"]["send_counts"] == {"worker-alpha": 1}
+
+
+def test_hub_read_ranged_cache_hit_isolation_and_truncation(tmp_path: Path, monkeypatch) -> None:
+    from agent_hub.raw_store import read_raw
+
+    hub_home = tmp_path / "hub-home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
+
+    proj = tmp_path / "ranged-proj"
+    _make_manifest(proj, tier="small")  # read_max_lines = 120
+    target = proj / "big.py"
+    target.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 201)), encoding="utf-8")
+
+    # 1. Same file + same (start_line, end_line) read 2x -> 2nd returns CACHE_HIT with valid ref_id
+    r1 = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r1["cache_hit"] is False
+    assert "line_1 = 1" in r1["text"]
+    assert "line_20 = 20" in r1["text"]
+    assert "line_21" not in r1["text"]
+
+    r2 = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r2["cache_hit"] is True
+    assert "[CACHE_HIT" in r2["text"]
+    assert r2["ref_id"] is not None
+    raw = read_raw(r2["ref_id"], start_line=1, end_line=30)
+    assert raw["found"] is True
+    assert "line_1 = 1" in raw["text"]
+
+    # 2. Different range (21..40) and full read do NOT collide with 1..20
+    r_other = cache_read.hub_read_file(
+        target, start_line=21, end_line=40, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r_other["cache_hit"] is False
+    assert "line_21 = 21" in r_other["text"]
+    assert "line_40 = 40" in r_other["text"]
+
+    r_other_hit = cache_read.hub_read_file(
+        target, start_line=21, end_line=40, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r_other_hit["cache_hit"] is True
+
+    # 3. agent_id and context_generation isolation on ranged reads
+    r_diff_agent = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", project_root=proj, agent_id="a2", context_generation=0
+    )
+    assert r_diff_agent["cache_hit"] is False
+
+    r_diff_gen = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=1
+    )
+    assert r_diff_gen["cache_hit"] is False
+
+    # 4. force_full=True bypasses CACHE_HIT even when unchanged
+    r_forced = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", force_full=True, project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r_forced["cache_hit"] is False
+    assert "line_1 = 1" in r_forced["text"]
+
+    # 5. Truncated ranged read (> max_lines) must NEVER return CACHE_HIT
+    t1 = cache_read.hub_read_file(
+        target, start_line=1, end_line=150, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert t1["cache_hit"] is False
+    assert "[TRUNCATED:" in t1["text"]
+
+    t2 = cache_read.hub_read_file(
+        target, start_line=1, end_line=150, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert t2["cache_hit"] is False
+    assert "[CACHE_HIT" not in t2["text"]
+    assert "[TRUNCATED:" in t2["text"]
+
+    # 6. File change invalidates ranged cache and returns fresh content
+    target.write_text(
+        "\n".join(f"updated_{i} = {i}" for i in range(1, 201)),
+        encoding="utf-8",
+    )
+    r_changed = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r_changed["cache_hit"] is False
+    assert "updated_1 = 1" in r_changed["text"]
+    assert "updated_20 = 20" in r_changed["text"]
+
+    r_changed_hit = cache_read.hub_read_file(
+        target, start_line=1, end_line=20, session_id="s-rng", project_root=proj, agent_id="a1", context_generation=0
+    )
+    assert r_changed_hit["cache_hit"] is True
+

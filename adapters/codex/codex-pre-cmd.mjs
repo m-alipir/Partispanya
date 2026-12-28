@@ -5,7 +5,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { evaluateToolCall, findProjectManifest, readCodexRolloutMeta } from "./guard-rules.mjs";
+import {
+  evaluateToolCall,
+  extractJsToolCalls,
+  findProjectManifest,
+  readCodexRolloutMeta,
+} from "./guard-rules.mjs";
 
 const MAX_LOG_CMD_LEN = 240;
 
@@ -24,26 +29,30 @@ function appendLog(entry) {
   }
 }
 
+const COMMAND_KEYS = [
+  "command",
+  "cmd",
+  "script",
+  "code",
+  "source",
+  "expression",
+  "js",
+  "input",
+  "chars",
+];
+
 function extractCommand(payload) {
   if (!payload || typeof payload !== "object") return "";
-  const ti = payload.tool_input;
-  if (ti && typeof ti === "object") {
-    if (typeof ti.command === "string") return ti.command;
-    if (typeof ti.cmd === "string") return ti.cmd;
-    if (typeof ti.script === "string") return ti.script;
-    if (typeof ti.input === "string") return ti.input;
-    // unified_exec write_stdin payload
-    if (typeof ti.chars === "string") return ti.chars;
+  if (typeof payload.tool_input === "string") return payload.tool_input;
+  if (typeof payload.input === "string") return payload.input;
+  for (const container of [payload.tool_input, payload.input, payload.toolCall?.args, payload]) {
+    if (!container || typeof container !== "object") continue;
+    for (const key of COMMAND_KEYS) {
+      if (typeof container[key] === "string" && container[key]) {
+        return container[key];
+      }
+    }
   }
-  const inp = payload.input;
-  if (inp && typeof inp === "object") {
-    if (typeof inp.command === "string") return inp.command;
-    if (typeof inp.cmd === "string") return inp.cmd;
-    if (typeof inp.chars === "string") return inp.chars;
-  }
-  if (typeof payload.command === "string") return payload.command;
-  if (typeof payload.cmd === "string") return payload.cmd;
-  if (typeof payload.chars === "string") return payload.chars;
   return "";
 }
 
@@ -152,7 +161,7 @@ async function main() {
       ? payload.session_ttl_minutes
       : process.env.AGENT_HUB_SESSION_TTL_MINUTES;
 
-  const decision = evaluateToolCall({
+  let decision = evaluateToolCall({
     toolName,
     command,
     model,
@@ -164,7 +173,43 @@ async function main() {
     targetPath,
     sessionId,
     toolInput: payload.tool_input || payload.input || payload.toolCall?.args || null,
+    _skipJsExtract: true,
   });
+
+  if (!decision.blocked && command) {
+    const jsCalls = extractJsToolCalls(command);
+    if (jsCalls.length > 0) {
+      const mergedWarnings = decision.warning ? [decision.warning] : [];
+      for (const inner of jsCalls) {
+        const innerDecision = evaluateToolCall({
+          toolName: inner.toolName,
+          command: inner.command,
+          targetPath: inner.targetPath || targetPath,
+          model,
+          cwd,
+          sessionTokens,
+          sessionStartedAt,
+          sessionTtlMinutes,
+          tier: typeof payload.tier === "string" ? payload.tier : undefined,
+          sessionId,
+          _skipJsExtract: true,
+        });
+        if (innerDecision.blocked) {
+          decision = innerDecision;
+          break;
+        }
+        if (innerDecision.warning) {
+          mergedWarnings.push(innerDecision.warning);
+        }
+      }
+      if (!decision.blocked && mergedWarnings.length > 0) {
+        decision = {
+          ...decision,
+          warning: [...new Set(mergedWarnings)].join("\n"),
+        };
+      }
+    }
+  }
 
   appendLog({
     ts: new Date().toISOString(),

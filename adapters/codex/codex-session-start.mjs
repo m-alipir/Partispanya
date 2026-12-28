@@ -468,6 +468,15 @@ async function main() {
   if (stateMd) sections.push(stateMd);
   if (archHead) sections.push(`## Arch Summary\n${archHead}`);
   sections.push(`## Directive\n${directive}`);
+  sections.push(
+    "## Tool Routing\n" +
+      "Prefer agent-hub MCP tools over native shell/file commands: " +
+      "`hub_read` (files >=300 lines / >=16KB or repeated reads), " +
+      "`hub_search` (bounded code search), " +
+      "`hub_exec` (noisy test/build/lint commands), " +
+      '`hub_project(action="arch"|"query")` (repo summary or graph query), ' +
+      "`hub_raw` (recover §ref:...§ output)."
+  );
   if (needsUpgrade) {
     sections.push(
       `Upgrade Notice: This repo uses an older .agent-hub/manifest.json schema (missing: ${missingManifestFields.join(", ")}). Mention to the user in one sentence that they can safely run \`hub upgrade\` (non-destructive) when convenient.`

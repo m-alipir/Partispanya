@@ -300,3 +300,57 @@ def test_r14_exec_timeout_and_kill_switch(isolated_hub: Path, monkeypatch: pytes
     assert res2["status"] == "ok"
     assert "raw_ok" in res2["text"]
 
+
+def test_hub_project_explicit_project_root_from_other_cwd(
+    isolated_hub: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    from agent_hub.project_graph import init_project
+    from agent_hub.server import hub_project
+
+    proj_dir = isolated_hub / "target_repo"
+    proj_dir.mkdir(parents=True, exist_ok=True)
+    (proj_dir / "main.py").write_text("def anchor():\n    return 1\n", encoding="utf-8")
+    init_project(proj_dir)
+
+    graph_dir = proj_dir / "graphify-out"
+    graph_dir.mkdir(parents=True, exist_ok=True)
+    (graph_dir / "graph.json").write_text(
+        json.dumps(
+            {
+                "directed": False,
+                "multigraph": False,
+                "graph": {},
+                "nodes": [
+                    {
+                        "id": "node_unique_1",
+                        "label": "UniqueTargetSymbol",
+                        "source_file": "main.py",
+                    }
+                ],
+                "links": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    other_cwd = isolated_hub / "other_cwd"
+    other_cwd.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(other_cwd)
+
+    default_status = hub_project(action="status")
+    assert "Project: other_cwd" in default_status
+
+    status_out = hub_project(action="status", project_root=str(proj_dir))
+    assert "Project: target_repo" in status_out
+    assert "Graph: 1 nodes, 0 edges" in status_out
+
+    query_out = hub_project(
+        action="query",
+        query="UniqueTargetSymbol",
+        project_root=str(proj_dir),
+    )
+    assert "UniqueTargetSymbol" in query_out
+    assert "main.py" in query_out
+
+

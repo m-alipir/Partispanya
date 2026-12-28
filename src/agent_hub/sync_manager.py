@@ -48,7 +48,8 @@ _CODEX_HEAVY_MODEL_RE = re.compile(
     r'(?m)^(model\s*=\s*")([^"]*(?:terra|sol|astra|opus)[^"]*)(")'
 )
 _CODEX_HOOK_MATCHER = (
-    "Bash|shell|exec_command|powershell|shell_command|write_stdin"
+    "Bash|shell|exec|exec_command|powershell|shell_command|write_stdin"
+    "|js_repl|node_repl|mcp__node_repl|spawn_agent"
     "|apply_patch|write_file|edit_file"
 )
 CODEX_HOOK_FILES: tuple[str, ...] = (
@@ -67,7 +68,7 @@ _CODEX_OPT_BLOCK_RE = re.compile(
 )
 
 _DEFAULT_AGENTS_MD_SNIPPET = """## Partispanya (agent-hub) Kuralları
-- Büyük dosya okumalarında (`>=300` satır) tam okuma yerine `hub_read_file` veya satır aralıklı okuma kullan.
+- Büyük dosya okumalarında (`>=300` satır) tam okuma yerine `hub_read` veya satır aralıklı okuma kullan.
 - Uzun derleme/test çıktılarında `hub_exec` / `hub_search` kullan; eksik satır gerekirse `hub_raw` ile al.
 - Global `AGENTS.md` değişikliklerini kullanıcı onayı olmadan uygulama.
 """

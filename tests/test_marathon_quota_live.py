@@ -189,11 +189,11 @@ def test_antigravity_marathon_quota_soft_warn_and_hard_block_with_handoff(tmp_pa
     proj = _make_managed_project(tmp_path / "proj", tier="medium")
     brain_dir = fake_home / ".gemini" / "antigravity" / "brain"
 
-    # 65k tokens -> soft warning (allow + WARNING)
+    # 65k tokens -> heavy (gemini-4-neon-medium) soft warning (allow + WARNING)
     _write_ag_transcript(
         brain_dir,
         "conv-soft",
-        [{"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium", "input_tokens": 5000, "cache_read_tokens": 60000}],
+        [{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-medium", "input_tokens": 5000, "cache_read_tokens": 60000}],
     )
     soft_res = _run_ag_hook(
         {"cwd": str(proj), "toolCall": {"name": "run_command", "args": {"CommandLine": "git status"}}},
@@ -203,11 +203,11 @@ def test_antigravity_marathon_quota_soft_warn_and_hard_block_with_handoff(tmp_pa
     assert soft_res["decision"] == "allow"
     assert "WARNING [marathon-quota-guard]" in soft_res.get("reason", "")
 
-    # 112k tokens (>100k hard limit) -> blocks normal command & non-STATE edits, allows STATE.md & recovery
+    # 125k tokens (>120k heavy hard limit) -> blocks normal command & non-STATE edits, allows STATE.md & recovery
     _write_ag_transcript(
         brain_dir,
         "conv-hard",
-        [{"type": "PLANNER_RESPONSE", "model": "gemini-4-hydrogen-medium", "input_tokens": 12000, "cache_read_tokens": 100000}],
+        [{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon-medium", "input_tokens": 25000, "cache_read_tokens": 100000}],
         pad_bytes=80_000,
     )
     hard_cmd = _run_ag_hook(

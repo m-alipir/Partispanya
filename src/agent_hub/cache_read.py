@@ -302,6 +302,34 @@ def _apply_line_cap(
     return text, ref_id
 
 
+def _build_cache_hit_result(
+    cache: ReadCache,
+    cache_key: str,
+    entry_key: str,
+    existing: CacheEntry,
+    raw_content: str,
+    raw_chars: int,
+    tier: str,
+) -> dict[str, Any]:
+    """Return a CACHE_HIT payload while ensuring ``raw_ref`` resolves in ``raw_store``."""
+    valid_ref = existing.raw_ref
+    if not valid_ref or not read_raw(valid_ref, start_line=1, end_line=1).get("found", False):
+        valid_ref = save_raw(raw_content, prefix="read")
+        cache.update_raw_ref(cache_key, entry_key, valid_ref)
+    tag = (
+        f"[CACHE_HIT §ref:{valid_ref}§ — "
+        f"unchanged since step {existing.step_num}]"
+    )
+    return {
+        "text": tag,
+        "raw_chars": raw_chars,
+        "returned_chars": len(tag),
+        "cache_hit": True,
+        "ref_id": valid_ref,
+        "tier": tier,
+    }
+
+
 def hub_read_file(
     path: str | Path,
     start_line: int | None = None,
@@ -351,20 +379,44 @@ def hub_read_file(
     total_lines = len(lines)
     sha256 = hashlib.sha256(content.encode("utf-8", errors="replace")).hexdigest()
 
-    # Ranged read: bypass full-file dedup, enforce tier line cap unless force_full.
+    # Ranged read: range-aware dedup cache (never CACHE_HIT on truncated reads).
     if start_line is not None or end_line is not None:
-        s = max(1, int(start_line) if start_line is not None else 1)
-        e = int(end_line) if end_line is not None else total_lines
-        e = max(s, e)
-        requested_count = min(e, total_lines) - s + 1 if s <= total_lines else 0
+        eff_start = max(1, int(start_line) if start_line is not None else 1)
+        eff_end = int(end_line) if end_line is not None else total_lines
+        eff_end = max(eff_start, eff_end)
+        requested_count = min(eff_end, total_lines) - eff_start + 1 if eff_start <= total_lines else 0
+        is_truncated = not force_full and requested_count > max_lines
+        range_key = f"{norm_path}#L{eff_start}-{eff_end}"
+        range_text = "\n".join(lines[eff_start - 1 : eff_end]) if eff_start <= total_lines else ""
 
-        if not force_full and requested_count > max_lines:
-            text, ref_id = _apply_line_cap(
-                content, lines, max_lines=max_lines, prefix="read", start_line=s
-            )
-        else:
-            ref_id = None
-            text = "\n".join(lines[s - 1 : e]) if s <= total_lines else ""
+        with ReadCache() as cache:
+            existing = None if force_full else cache.get_entry(cache_key, range_key)
+            if existing is not None and existing.sha256 == sha256 and existing.full_seen == 1:
+                return _build_cache_hit_result(
+                    cache,
+                    cache_key,
+                    range_key,
+                    existing,
+                    raw_content=range_text,
+                    raw_chars=raw_chars,
+                    tier=tier,
+                )
+
+            step = cache.next_step(cache_key)
+            if is_truncated:
+                text, ref_id = _apply_line_cap(
+                    content, lines, max_lines=max_lines, prefix="read", start_line=eff_start
+                )
+                cache.upsert_entry(
+                    cache_key, range_key, sha256, text, step,
+                    full_seen=0, raw_ref=ref_id,
+                )
+            else:
+                text, ref_id = range_text, None
+                cache.upsert_entry(
+                    cache_key, range_key, sha256, range_text, step,
+                    full_seen=1, raw_ref=None,
+                )
 
         return {
             "text": text,
@@ -382,22 +434,15 @@ def hub_read_file(
 
         if existing is not None:
             if existing.sha256 == sha256 and existing.full_seen == 1:
-                valid_ref = existing.raw_ref
-                if not valid_ref or not read_raw(valid_ref, start_line=1, end_line=1).get("found", False):
-                    valid_ref = save_raw(content, prefix="read")
-                    cache.update_raw_ref(cache_key, norm_path, valid_ref)
-                tag = (
-                    f"[CACHE_HIT §ref:{valid_ref}§ — "
-                    f"unchanged since step {existing.step_num}]"
+                return _build_cache_hit_result(
+                    cache,
+                    cache_key,
+                    norm_path,
+                    existing,
+                    raw_content=content,
+                    raw_chars=raw_chars,
+                    tier=tier,
                 )
-                return {
-                    "text": tag,
-                    "raw_chars": raw_chars,
-                    "returned_chars": len(tag),
-                    "cache_hit": True,
-                    "ref_id": valid_ref,
-                    "tier": tier,
-                }
 
             if existing.sha256 != sha256:
                 old_lines = existing.content.splitlines()

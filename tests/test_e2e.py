@@ -805,11 +805,12 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     assert deny_worker_rg is not None
     assert deny_worker_rg["hookSpecificOutput"]["permissionDecision"] == "deny"
 
-    # 3) Marathon session quota guard (small tier soft=45K, hard=100K)
+    # 3) Marathon session quota guard:
+    #    - Unspecified/unknown model falls back to small tier (soft=45K, hard=100K)
+    #    - Worker model (gpt-6-luna) has soft=250K and no hard block
     warn_marathon = _run_hook(
         {
             "cwd": str(proj),
-            "model": "gpt-6-luna",
             "session_tokens": 90000,
             "tool_name": "exec_command",
             "tool_input": {"command": "pytest -q"},
@@ -822,7 +823,6 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     deny_marathon = _run_hook(
         {
             "cwd": str(proj),
-            "model": "gpt-6-luna",
             "session_tokens": 105000,
             "tool_name": "exec_command",
             "tool_input": {"command": "pytest -q"},
@@ -831,6 +831,19 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     assert deny_marathon is not None
     assert deny_marathon["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "state.md" in deny_marathon["hookSpecificOutput"]["permissionDecisionReason"].lower()
+
+    worker_high_tokens = _run_hook(
+        {
+            "cwd": str(proj),
+            "model": "gpt-6-luna",
+            "session_tokens": 260000,
+            "tool_name": "exec_command",
+            "tool_input": {"command": "pytest -q"},
+        }
+    )
+    assert worker_high_tokens is not None
+    assert worker_high_tokens["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert "WARNING [marathon-quota-guard]" in worker_high_tokens["hookSpecificOutput"]["permissionDecisionReason"]
 
 
 def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_path: Path) -> None:

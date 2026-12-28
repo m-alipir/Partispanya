@@ -60,7 +60,43 @@ QUOTA_THRESHOLDS = {
 }
 DEFAULT_SOFT_QUOTA_TOKENS = 60000
 DEFAULT_HARD_QUOTA_TOKENS = 100000
-STATE_MD_PATH_RE = re.compile(r"(?:^|[\s\"'`=/\\])\.agent-hub[\\/]STATE\.md(?=$|[\s\"'`)|;&])", re.I)
+LONG_CONTEXT_MIN_HARD_TOKENS = 350000
+COMPACTION_NUDGE = (
+    "Task boundary / context budget: update .agent-hub/STATE.md & docs, "
+    "then run /compact or start a new chat before the next task."
+)
+MODEL_TOKEN_TIERS = {
+    "local": {
+        "keywords": ("llama", "ollama", "local", "opencoder"),
+        "warn": 250000,
+        "critical": None,
+        "hard_block": False,
+    },
+    "worker": {
+        "keywords": ("luna", "hydrogen", "flash", "haiku", "mini", "qwen3.8-flash"),
+        "warn": 250000,
+        "critical": None,
+        "hard_block": False,
+    },
+    "heavy": {
+        "keywords": ("astra", "carbon", "neon", "opus", "qwen4-max", "qwen-max", "pro"),
+        "warn": 65000,
+        "critical": 120000,
+        "hard_block": True,
+    },
+    "medium": {
+        "keywords": ("sol", "helium", "sonnet", "qwen-coder", "qwen-plus"),
+        "warn": 120000,
+        "critical": 220000,
+        "hard_block": True,
+    },
+}
+CATCH22_MCP_TOOLS = frozenset({"hub_raw", "hub_project"})
+READ_ONLY_TOOL_NAMES = frozenset({"read_file", "view_file", "view_file_outline", "view_code_item"})
+STATE_MD_PATH_RE = re.compile(
+    r"(?:^|[\s\"'`=/\\])(?:\.agent-hub[\\/]STATE\.md|(?:\.agent-hub[\\/])?HANDOFF\.md)(?=$|[\s\"'`)|;&])",
+    re.I,
+)
 RECOVERY_CMD_RE = re.compile(
     r"^(?:hub(?:\.exe)?\s+(?:handoff|state|doctor|pause)|git(?:\.exe)?\s+(?:status|diff))(?=\s|$)",
     re.I,
@@ -328,31 +364,82 @@ def _detect_active_model(payload: dict, transcript_meta: dict | None = None) -> 
     return ""
 
 
-def _resolve_quota_limits(manifest: dict | None) -> tuple[int, int]:
+def _classify_model_tier(model: str | None) -> str:
+    low = str(model or "").strip().lower()
+    if not low:
+        return ""
+    for tier_key in ("local", "worker", "heavy", "medium"):
+        spec = MODEL_TOKEN_TIERS[tier_key]
+        if any(re.search(r"(?<![a-z])" + re.escape(kw) + r"(?![a-z])", low) for kw in spec["keywords"]):
+            return tier_key
+    return ""
+
+
+def _resolve_quota_limits(manifest: dict | None, active_model: str = "") -> tuple[int, int | None]:
     manifest_data = manifest if isinstance(manifest, dict) else {}
     quota_cfg = manifest_data.get("quota") if isinstance(manifest_data.get("quota"), dict) else {}
     tier_raw = str(manifest_data.get("tier") or "medium").strip().lower()
-    default_soft = QUOTA_THRESHOLDS.get(tier_raw, DEFAULT_SOFT_QUOTA_TOKENS)
+    tier_soft = QUOTA_THRESHOLDS.get(tier_raw, DEFAULT_SOFT_QUOTA_TOKENS)
 
-    soft = (
-        _parse_positive_int(os.environ.get("AGENT_HUB_SOFT_QUOTA_TOKENS"))
-        or _parse_positive_int(quota_cfg.get("soft_tokens"))
+    model_tier = _classify_model_tier(active_model)
+    if model_tier in MODEL_TOKEN_TIERS:
+        spec = MODEL_TOKEN_TIERS[model_tier]
+        soft = int(spec["warn"])
+        hard: int | None = int(spec["critical"]) if spec["critical"] is not None else None
+        hard_block = bool(spec["hard_block"])
+    else:
+        soft = tier_soft
+        hard = DEFAULT_HARD_QUOTA_TOKENS
+        hard_block = True
+
+    explicit_manifest_soft = (
+        _parse_positive_int(quota_cfg.get("soft_tokens"))
         or _parse_positive_int(manifest_data.get("soft_quota_tokens"))
-        or default_soft
+        or _parse_positive_int(manifest_data.get("quota_soft_limit"))
     )
-    hard = (
-        _parse_positive_int(os.environ.get("AGENT_HUB_HARD_QUOTA_TOKENS"))
+    session_threshold = _parse_positive_int(manifest_data.get("session_token_threshold"))
+    if explicit_manifest_soft:
+        soft = explicit_manifest_soft
+    elif session_threshold and (not model_tier or session_threshold != tier_soft):
+        soft = session_threshold
+
+    manifest_hard = (
+        _parse_positive_int(manifest_data.get("quota_hard_limit"))
         or _parse_positive_int(quota_cfg.get("hard_tokens"))
         or _parse_positive_int(manifest_data.get("hard_quota_tokens"))
-        or DEFAULT_HARD_QUOTA_TOKENS
     )
+    if hard_block and manifest_hard:
+        hard = manifest_hard
+
+    preset = str(manifest_data.get("preset") or "").strip().lower()
+    if preset == "long_context":
+        if hard_block and hard is not None:
+            hard = manifest_hard if manifest_hard else max(hard, LONG_CONTEXT_MIN_HARD_TOKENS)
+    elif preset == "economy":
+        if not explicit_manifest_soft:
+            soft = max(1, int(round(soft * 0.75)))
+        if hard_block and hard is not None and not manifest_hard:
+            hard = max(1, int(round(hard * 0.75)))
+
+    env_soft = _parse_positive_int(os.environ.get("AGENT_HUB_SOFT_QUOTA_TOKENS"))
+    if env_soft:
+        soft = env_soft
+    env_hard = _parse_positive_int(os.environ.get("AGENT_HUB_HARD_QUOTA_TOKENS"))
+    if env_hard:
+        hard = env_hard
+
     return (soft, hard)
 
 
 def _is_state_md_handoff(tool_name: str, target_path: str = "", command: str = "") -> bool:
     if tool_name.lower() in EDIT_TOOL_NAMES and target_path:
         norm = target_path.replace("/", "\\").lower()
-        if norm.endswith("\\.agent-hub\\state.md") or norm == ".agent-hub\\state.md":
+        if (
+            norm.endswith("\\.agent-hub\\state.md")
+            or norm == ".agent-hub\\state.md"
+            or norm.endswith("\\handoff.md")
+            or norm == "handoff.md"
+        ):
             return True
     if command:
         if RECOVERY_CMD_RE.match(command.strip()):
@@ -362,6 +449,49 @@ def _is_state_md_handoff(tool_name: str, target_path: str = "", command: str = "
     return False
 
 
+def _is_catch22_recovery_allowed(
+    tool_name: str, args: dict | None = None, target_path: str = "", command: str = ""
+) -> bool:
+    norm = str(tool_name or "").strip().lower()
+    if _is_send_message_tool(norm):
+        return True
+    if norm in READ_ONLY_TOOL_NAMES:
+        return True
+    if any(
+        norm == t or norm.endswith(f"__{t}") or norm.endswith(f":{t}") or norm.endswith(f".{t}")
+        for t in CATCH22_MCP_TOOLS
+    ):
+        return True
+    if norm == "call_mcp_tool" and isinstance(args, dict):
+        mcp_tool = str(args.get("ToolName") or args.get("tool_name") or "").strip().lower()
+        if mcp_tool in CATCH22_MCP_TOOLS:
+            return True
+    return _is_state_md_handoff(tool_name, target_path=target_path, command=command)
+
+
+def _extract_session_tokens(payload: dict, transcript_meta: dict | None = None) -> int | None:
+    raw_payload_tokens = payload.get("session_tokens") if isinstance(payload, dict) and "session_tokens" in payload else None
+    has_payload_tokens = isinstance(payload, dict) and "session_tokens" in payload
+    env_tokens_raw = os.environ.get("AGENT_HUB_SESSION_TOKENS", "")
+
+    if has_payload_tokens:
+        return _parse_positive_int(raw_payload_tokens)
+    if env_tokens_raw.strip():
+        return _parse_positive_int(env_tokens_raw)
+    if isinstance(transcript_meta, dict):
+        return _parse_positive_int(transcript_meta.get("context_tokens"))
+    return None
+
+
+def _has_completed_task(state: dict | None) -> bool:
+    if not isinstance(state, dict):
+        return False
+    at = state.get("active_task")
+    if not isinstance(at, dict):
+        return False
+    return str(at.get("status") or "").strip().lower() in ("done", "completed")
+
+
 def _evaluate_marathon_quota(
     payload: dict,
     tool_name: str,
@@ -369,34 +499,28 @@ def _evaluate_marathon_quota(
     command: str,
     cwd: str,
     transcript_meta: dict | None = None,
+    active_model: str = "",
 ) -> tuple[str, str | None, str | None, int | None]:
     """Returns (decision, rule, reason, context_tokens)."""
-    raw_payload_tokens = payload.get("session_tokens") if isinstance(payload, dict) and "session_tokens" in payload else None
-    has_payload_tokens = isinstance(payload, dict) and "session_tokens" in payload
-    env_tokens_raw = os.environ.get("AGENT_HUB_SESSION_TOKENS", "")
-
-    if has_payload_tokens:
-        tokens = _parse_positive_int(raw_payload_tokens)
-    elif env_tokens_raw.strip():
-        tokens = _parse_positive_int(env_tokens_raw)
-    elif isinstance(transcript_meta, dict):
-        tokens = _parse_positive_int(transcript_meta.get("context_tokens"))
-    else:
-        tokens = None
+    tokens = _extract_session_tokens(payload, transcript_meta=transcript_meta)
 
     if tokens is None or tokens <= 0:
         return ("allow", None, None, tokens)
 
     project_root = _find_project_root(cwd)
     manifest = _read_json_safe(project_root / ".agent-hub" / "manifest.json") if project_root else {}
-    soft_limit, hard_limit = _resolve_quota_limits(manifest)
+    resolved_model = active_model or _detect_active_model(payload, transcript_meta=transcript_meta)
+    soft_limit, hard_limit = _resolve_quota_limits(manifest, active_model=resolved_model)
 
-    if tokens >= hard_limit:
-        if _is_state_md_handoff(tool_name, target_path=target_path, command=command):
+    tool_call = payload.get("toolCall") if isinstance(payload, dict) else None
+    args = tool_call.get("args") if isinstance(tool_call, dict) and isinstance(tool_call.get("args"), dict) else {}
+
+    if hard_limit is not None and tokens >= hard_limit:
+        if _is_catch22_recovery_allowed(tool_name, args=args, target_path=target_path, command=command):
             return (
                 "allow",
                 "marathon-quota-guard-handoff",
-                f"Allowing STATE.md handoff/recovery while context is {tokens} tokens (limit {hard_limit}). Write a 10-line handoff and ask the user to open a new chat.",
+                f"WARNING [marathon-quota-guard]: Allowing recovery/handoff tool '{tool_name}' while context is {tokens} tokens (limit {hard_limit}). {COMPACTION_NUDGE}",
                 tokens,
             )
         return (
@@ -407,10 +531,11 @@ def _evaluate_marathon_quota(
         )
 
     if tokens >= soft_limit:
+        budget_str = f"{soft_limit}/{hard_limit}" if hard_limit is not None else f"{soft_limit} (no hard block)"
         return (
             "allow",
             "marathon-quota-guard-warn",
-            f"WARNING [marathon-quota-guard]: context size ({tokens} tokens) reached soft threshold ({soft_limit}/{hard_limit}). Wrap up soon, update .agent-hub/STATE.md, and prepare to switch to a new chat.",
+            f"WARNING [marathon-quota-guard]: context size ({tokens} tokens) reached soft threshold ({budget_str}). {COMPACTION_NUDGE}",
             tokens,
         )
 
@@ -1407,6 +1532,15 @@ def _handle_stop(payload: dict, cwd: str) -> dict:
     except OSError:
         pass
 
+    transcript_meta = _read_antigravity_transcript_meta(payload)
+    active_model = _detect_active_model(payload, transcript_meta=transcript_meta)
+    manifest = _read_json_safe(hub_dir / "manifest.json")
+    soft_limit, _ = _resolve_quota_limits(manifest, active_model=active_model)
+    stop_tokens = _extract_session_tokens(payload, transcript_meta=transcript_meta)
+    task_done = _has_completed_task(state)
+    soft_exceeded = stop_tokens is not None and stop_tokens >= soft_limit
+    compaction_nudge = COMPACTION_NUDGE if (task_done or soft_exceeded) else ""
+
     _append_log({
         "ts": now_iso,
         "agent": "antigravity",
@@ -1415,11 +1549,13 @@ def _handle_stop(payload: dict, cwd: str) -> dict:
         "dirty": is_dirty,
         "last_test_status": raw_status or "unknown",
         "stale_ledger_warning": bool(stale_ledger_warning),
+        "compaction_nudge": bool(compaction_nudge),
         "state_md": state_md_path.is_file(),
     })
 
-    if stale_ledger_warning:
-        return {"decision": "allow", "reason": stale_ledger_warning}
+    reasons = [msg for msg in (stale_ledger_warning, compaction_nudge) if msg]
+    if reasons:
+        return {"decision": "allow", "reason": " ".join(reasons)}
     return {"decision": "allow"}
 
 
@@ -1465,6 +1601,7 @@ def main() -> None:
         cmd,
         cwd,
         transcript_meta=transcript_meta,
+        active_model=active_model,
     )
 
     result: dict = {"decision": "allow"}
@@ -1505,6 +1642,16 @@ def main() -> None:
         rule = rule or quota_rule
         if not result.get("reason") and quota_reason:
             result["reason"] = quota_reason
+
+    if result.get("decision") == "allow" and _classify_model_tier(active_model) in ("heavy", "medium"):
+        project_root = _find_project_root(cwd)
+        if project_root is not None:
+            state_data = _read_json_safe(project_root / ".agent-hub" / "state.json")
+            if _has_completed_task(state_data):
+                rule = rule or "task-boundary-compaction-nudge"
+                existing_reason = str(result.get("reason") or "").strip()
+                if COMPACTION_NUDGE not in existing_reason:
+                    result["reason"] = f"{existing_reason} {COMPACTION_NUDGE}".strip() if existing_reason else COMPACTION_NUDGE
 
     _append_log({
         "ts": ts,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,26 +66,26 @@ SESSION_TOKEN_THRESHOLDS: dict[TierName, int] = {
 
 MODEL_TOKEN_THRESHOLDS: dict[str, dict[str, Any]] = {
     "heavy": {
-        "keywords": ("astra", "carbon", "neon", "opus", "qwen-max", "pro"),
-        "warn": 150_000,
-        "critical": 200_000,
+        "keywords": ("astra", "carbon", "neon", "opus", "qwen4-max", "qwen-max", "pro"),
+        "warn": 65_000,
+        "critical": 120_000,
         "hard_block": True,
     },
     "medium": {
         "keywords": ("sol", "helium", "sonnet", "qwen-coder", "qwen-plus"),
-        "warn": 325_000,
-        "critical": 400_000,
+        "warn": 120_000,
+        "critical": 220_000,
         "hard_block": True,
     },
     "worker": {
-        "keywords": ("luna", "hydrogen", "flash", "haiku", "qwen3.8-flash"),
+        "keywords": ("luna", "hydrogen", "flash", "haiku", "mini", "qwen3.8-flash"),
         "warn": 250_000,
         "critical": None,
         "hard_block": False,
     },
     "local": {
         "keywords": ("llama", "ollama", "local", "opencoder"),
-        "warn": 180_000,
+        "warn": 250_000,
         "critical": None,
         "hard_block": False,
     },
@@ -349,7 +350,7 @@ def get_model_token_thresholds(model_name: str | None) -> dict[str, Any]:
     low = str(model_name or "").strip().lower()
     for tier_key in ("local", "worker", "heavy", "medium"):
         spec = MODEL_TOKEN_THRESHOLDS[tier_key]
-        if any(kw in low for kw in spec["keywords"]):
+        if any(re.search(r"(?<![a-z])" + re.escape(kw) + r"(?![a-z])", low) for kw in spec["keywords"]):
             return {
                 "tier": tier_key,
                 "warn": spec["warn"],

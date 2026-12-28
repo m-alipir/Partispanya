@@ -5,7 +5,10 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { HARD_QUOTA_LIMIT, QUOTA_THRESHOLDS, readCodexRolloutMeta } from "./guard-rules.mjs";
+import {
+  readCodexRolloutMeta,
+  resolveQuotaLimits,
+} from "./guard-rules.mjs";
 
 const MAX_STATE_LINES = 44;
 const MAX_LIST_ITEMS = 10;
@@ -585,14 +588,38 @@ async function main() {
     "";
   const rolloutMeta = readCodexRolloutMeta({ cwd: projectRoot, sessionId });
   const manifest = readJson(path.join(hubDir, "manifest.json"));
+  const activeModel = (
+    (typeof payload.model === "string" && payload.model.trim()) ||
+    (typeof payload.model_name === "string" && payload.model_name.trim()) ||
+    process.env.AGENT_HUB_ACTIVE_MODEL ||
+    process.env.CODEX_MODEL ||
+    rolloutMeta.model ||
+    ""
+  ).trim();
   const tierRaw = String(manifest?.tier || "medium").toLowerCase();
-  const softLimit = QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium;
-  const hardLimit = Number(manifest?.quota?.hard_tokens || manifest?.hard_quota_tokens || HARD_QUOTA_LIMIT) || HARD_QUOTA_LIMIT;
+  const { modelTier, softThreshold: softLimit, hardThreshold: hardLimit } = resolveQuotaLimits(
+    { model: activeModel, tier: tierRaw },
+    { projectRoot, data: manifest }
+  );
   const sessionTokens = rolloutMeta.sessionTokens;
-  if (typeof sessionTokens === "number" && sessionTokens >= hardLimit && !sessionWarning) {
+  if (typeof sessionTokens === "number" && hardLimit !== null && sessionTokens >= hardLimit && !sessionWarning) {
     sessionWarning = `marathon-quota-guard: session tokens (${sessionTokens}) >= hard limit (${hardLimit}). Write a 10-line handoff to .agent-hub/STATE.md and open a new chat.`;
   } else if (typeof sessionTokens === "number" && sessionTokens >= softLimit && !sessionWarning) {
-    sessionWarning = `marathon-quota-guard warning: session tokens (${sessionTokens}) >= soft threshold (${softLimit}/${hardLimit}). Prepare to switch to a new chat.`;
+    const hardLabel = hardLimit !== null ? String(hardLimit) : "unlimited";
+    sessionWarning = `marathon-quota-guard warning: session tokens (${sessionTokens}) >= soft threshold (${softLimit}/${hardLabel}). Prepare to switch to a new chat.`;
+  }
+
+  const atForCompaction = state.active_task && typeof state.active_task === "object" ? state.active_task : null;
+  const taskStatus = atForCompaction ? String(atForCompaction.status || "").trim().toLowerCase() : "";
+  const isTaskCompleted = taskStatus === "done" || taskStatus === "completed";
+  let compactionSuggestion = "";
+  if (modelTier === "heavy" && isTaskCompleted && !bouncePayload) {
+    compactionSuggestion =
+      `Task-boundary compaction suggested (heavy model '${activeModel}'): ` +
+      "update .agent-hub/STATE.md and run `/compact` or open a new chat before the next task.";
+    if (!sessionWarning) {
+      sessionWarning = compactionSuggestion;
+    }
   }
 
   if (bouncePayload && staleLedgerWarning) {
@@ -630,10 +657,13 @@ async function main() {
     // Do not crash stop hook if project directory is read-only.
   }
 
+  const allowMessages = [staleLedgerWarning, compactionSuggestion].filter(Boolean);
   if (bouncePayload) {
     process.stdout.write(`${JSON.stringify(bouncePayload)}\n`);
-  } else if (staleLedgerWarning) {
-    process.stdout.write(`${JSON.stringify({ decision: "allow", systemMessage: staleLedgerWarning })}\n`);
+  } else if (allowMessages.length > 0) {
+    process.stdout.write(
+      `${JSON.stringify({ decision: "allow", systemMessage: allowMessages.join(" ") })}\n`
+    );
   }
 
   appendLog({

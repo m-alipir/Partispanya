@@ -27,7 +27,13 @@ mcp = _MCPServer(
     name="agent-hub",
     instructions=(
         "Partispanya (agent-hub) local MCP server: deterministic read/diff caching, "
-        "filtered command execution, grouped search, project/graph context, and raw recovery."
+        "filtered command execution, grouped search, project/graph context, and raw recovery.\n"
+        "Tool Selection Policy (prefer agent-hub MCP tools over native shell/file tools):\n"
+        "- File reads >= 300 lines or >= 16 KB, or repeated reads in a session: use `hub_read` instead of native file reads / Get-Content / cat (saves tokens via SHA-256 cache hits & unified diffs).\n"
+        "- Code search: use `hub_search` instead of unbounded native `rg` / `grep` (bounded by project tier limits and grouped by file).\n"
+        "- Noisy commands (tests, builds, linters like pytest/npm test/cargo test): use `hub_exec` instead of native shell (compresses output and preserves full logs in raw_store).\n"
+        "- Repo architecture, module relationships, or project status/state: use `hub_project(action='arch'|'query'|'status'|'state')` instead of broad directory/file scans.\n"
+        "- Truncated output recovery (`§ref:...§`): use `hub_raw` instead of re-running commands or re-reading entire files."
     ),
 )
 
@@ -36,9 +42,9 @@ def _model_hint() -> str:
     return os.environ.get("AGENT_HUB_MODEL_HINT", "unknown")
 
 
-def _safe_touch_activity() -> None:
+def _safe_touch_activity(project_root: str | Path = ".") -> None:
     try:
-        touch_activity()
+        touch_activity(project_root)
     except Exception:
         pass
 
@@ -53,7 +59,10 @@ def hub_read(
     agent_id: str = "default",
     context_generation: int = 0,
 ) -> str:
-    """Read a file with Windows path normalization, SHA-256 session cache, unified diff on change, and tier ceiling."""
+    """Read a file with Windows path normalization, SHA-256 session cache, unified diff on change, and tier ceiling.
+
+    Prefer over native file reads / Get-Content / cat for files >= 300 lines (>= 16 KB) or repeated reads in a session.
+    """
     t0 = time.perf_counter()
     resolved_root = resolve_project_root(path)
     result = hub_read_file(
@@ -88,7 +97,10 @@ def hub_exec(
     bypass_filter: bool = False,
     timeout_sec: int = 120,
 ) -> str:
-    """Execute a shell command through rtk (if available) or deterministic output compression with raw_store safety valve."""
+    """Execute a shell command through rtk (if available) or deterministic output compression with raw_store safety valve.
+
+    Prefer over native shell tools for noisy test, build, and lint commands (e.g. pytest, npm test, cargo test).
+    """
     t0 = time.perf_counter()
     resolved_root = resolve_project_root(cwd)
     cfg = load_project_config(resolved_root)
@@ -122,7 +134,10 @@ def hub_search(
     path: str = ".",
     max_matches: int = 60,
 ) -> str:
-    """Search code with rg (or stdlib fallback), grouped by file and bounded by project tier limits."""
+    """Search code with rg (or stdlib fallback), grouped by file and bounded by project tier limits.
+
+    Prefer over native rg/grep/shell search to keep results bounded and grouped by file.
+    """
     t0 = time.perf_counter()
     resolved_root = resolve_project_root(path)
     result = run_search(
@@ -151,19 +166,26 @@ def hub_project(
     action: Literal["status", "arch", "query", "tasks", "skills", "state"],
     query: str | None = None,
     task_update: str | None = None,
+    project_root: str | None = None,
 ) -> str:
-    """Inspect/update project context (status, TTL, arch/GRAPH_REPORT, graphify query, tasks, lazy skills, or hybrid STATE.md ledger)."""
+    """Inspect/update project context (status, TTL, arch/GRAPH_REPORT, graphify query, tasks, lazy skills, or hybrid STATE.md ledger).
+
+    Pass `project_root` in multi-workspace or Antigravity sessions where the MCP server cwd differs from the target repository.
+    Prefer `hub_project(action='arch'|'query')` over broad multi-file exploration when onboarding or tracing module relationships.
+    """
     t0 = time.perf_counter()
+    resolved_root = resolve_project_root(project_root)
     result = hub_project_action(
         action=action,
         query=query,
         task_update=task_update,
+        project_root=resolved_root,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
     try:
-        resolved_root = load_project_config().root
+        telemetry_root = load_project_config(resolved_root).root
     except Exception:
-        resolved_root = Path(".").resolve()
+        telemetry_root = resolved_root
     log_telemetry(
         tool="hub_project",
         raw_chars=int(result.get("raw_chars", 0)),
@@ -171,10 +193,10 @@ def hub_project(
         project_tier=str(result.get("tier", "small")),
         model_hint=_model_hint(),
         cache_hit=False,
-        project_root=str(resolved_root),
+        project_root=str(telemetry_root),
         duration_ms=duration_ms,
     )
-    _safe_touch_activity()
+    _safe_touch_activity(resolved_root)
     return str(result["text"])
 
 
@@ -186,7 +208,10 @@ def hub_raw(
     query: str | None = None,
     context_lines: int = 3,
 ) -> str:
-    """Retrieve exact line ranges or query-filtered matches from a truncated output stored in raw_store by ref_id (or ref_id='*'/'' with query for BM25 search)."""
+    """Retrieve exact line ranges or query-filtered matches from a truncated output stored in raw_store by ref_id (or ref_id='*'/'' with query for BM25 search).
+
+    Prefer over re-running commands or re-reading whole files whenever a `§ref:...§` handle is present.
+    """
     t0 = time.perf_counter()
     cfg = load_project_config()
     if ref_id in ("", "*") and query and query.strip():

@@ -24,7 +24,22 @@ export const MARATHON_TTL_MINUTES = 45;
 const ROLLOUT_HEAD_BYTES = 16 * 1024;
 const ROLLOUT_TAIL_BYTES = 64 * 1024;
 const ROLLOUT_MAX_SCAN_FILES = 40;
-const STATE_MD_PATH_RE = /(?:^|[\s"'`=/\\])\.agent-hub[\\/]STATE\.md(?=$|[\s"'`);,|&])/i;
+const STATE_MD_PATH_RE =
+  /(?:^|[\s"'`=/\\])(?:\.agent-hub[\\/]STATE\.md|(?:\.agent-hub[\\/])?HANDOFF\.md)(?=$|[\s"'`);,|&])/i;
+const QUOTA_RECOVERY_TOOL_RE =
+  /^(?:.*[:._/])?(?:send_message|read_file|hub_raw|hub_project)$/i;
+
+export const MODEL_TIER_QUOTAS = {
+  heavy: { soft: 65000, hard: 120000 },
+  medium: { soft: 120000, hard: 220000 },
+  worker: { soft: 150000, hard: null },
+};
+const WORKER_TIER_MODEL_RE =
+  /(?:^|[-_/.:\s])(?:luna|flash|helium|hydrogen|haiku|nano|spark|mini|low|worker)(?:$|[-_/.:\s0-9])/i;
+const HEAVY_TIER_MODEL_RE =
+  /(?:^|[-_/.:\s])(?:astra|sol|terra|opus|heavy|xhigh|high|max|carbon|neon)(?:$|[-_/.:\s0-9])/i;
+const MEDIUM_TIER_MODEL_RE =
+  /(?:^|[-_/.:\s])(?:medium|sonnet)(?:$|[-_/.:\s0-9])/i;
 
 export const EDIT_TOOLS = new Set([
   "apply_patch",
@@ -575,7 +590,12 @@ function isStateMdHandoff(command, toolName = "", targetPath = "") {
   const normalizedTool = String(toolName || "").trim().toLowerCase();
   if (normalizedTool && EDIT_TOOLS.has(normalizedTool) && targetPath) {
     const norm = String(targetPath).replace(/\//g, "\\").toLowerCase();
-    if (norm.endsWith("\\.agent-hub\\state.md") || norm === ".agent-hub\\state.md") {
+    if (
+      norm.endsWith("\\.agent-hub\\state.md") ||
+      norm === ".agent-hub\\state.md" ||
+      norm.endsWith("\\handoff.md") ||
+      norm === "handoff.md"
+    ) {
       return true;
     }
   }
@@ -583,6 +603,95 @@ function isStateMdHandoff(command, toolName = "", targetPath = "") {
     return true;
   }
   return false;
+}
+
+export function classifyModelTier(model = "", manifestInfo = null) {
+  const trimmed = String(model || "").trim();
+  if (!trimmed) return "unknown";
+  const { orchestrators, workers } = resolveCodexRoles(manifestInfo?.data);
+  if (WORKER_TIER_MODEL_RE.test(trimmed) || modelMatchesAny(trimmed, workers)) {
+    return "worker";
+  }
+  if (HEAVY_TIER_MODEL_RE.test(trimmed) || modelMatchesAny(trimmed, orchestrators)) {
+    return "heavy";
+  }
+  if (MEDIUM_TIER_MODEL_RE.test(trimmed)) {
+    return "medium";
+  }
+  return "unknown";
+}
+
+export function resolveQuotaLimits(options = {}, manifestInfo = null) {
+  const tierRaw = String(options.tier || manifestInfo?.data?.tier || "medium").toLowerCase();
+  const activeModel = String(
+    options.model ||
+      process.env.AGENT_HUB_ACTIVE_MODEL ||
+      process.env.CODEX_MODEL ||
+      ""
+  ).trim();
+  const modelTier = classifyModelTier(activeModel, manifestInfo);
+  const presetRaw = String(manifestInfo?.data?.preset || "").trim().toLowerCase();
+  const isLongContext = presetRaw === "long_context";
+
+  let baseSoft;
+  let baseHard;
+  if (modelTier === "heavy") {
+    baseSoft = MODEL_TIER_QUOTAS.heavy.soft;
+    baseHard = MODEL_TIER_QUOTAS.heavy.hard;
+  } else if (modelTier === "medium") {
+    baseSoft = MODEL_TIER_QUOTAS.medium.soft;
+    baseHard = MODEL_TIER_QUOTAS.medium.hard;
+  } else if (modelTier === "worker") {
+    baseSoft = MODEL_TIER_QUOTAS.worker.soft;
+    baseHard = null;
+  } else {
+    baseSoft = QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium;
+    baseHard = HARD_QUOTA_LIMIT;
+  }
+
+  if (isLongContext) {
+    baseSoft = Math.round(baseSoft * 2);
+    if (baseHard !== null) {
+      baseHard = Math.round(baseHard * 2);
+    }
+  }
+
+  const softOverride = parseFiniteNumber(
+    options.softQuotaTokens ??
+      process.env.AGENT_HUB_SOFT_QUOTA_TOKENS ??
+      manifestInfo?.data?.quota_soft_limit ??
+      manifestInfo?.data?.quota?.soft_tokens ??
+      manifestInfo?.data?.soft_quota_tokens
+  );
+  const envHardOverride = parseFiniteNumber(
+    options.hardQuotaTokens ?? process.env.AGENT_HUB_HARD_QUOTA_TOKENS
+  );
+  const manifestHardOverride = parseFiniteNumber(
+    manifestInfo?.data?.quota_hard_limit ??
+      manifestInfo?.data?.quota?.hard_tokens ??
+      manifestInfo?.data?.hard_quota_tokens
+  );
+
+  const softThreshold =
+    softOverride !== null && softOverride > 0 ? softOverride : baseSoft;
+
+  let hardThreshold = baseHard;
+  if (envHardOverride !== null && envHardOverride > 0) {
+    hardThreshold = envHardOverride;
+  } else if (modelTier === "worker") {
+    hardThreshold = null;
+  } else if (manifestHardOverride !== null && manifestHardOverride > 0) {
+    hardThreshold = manifestHardOverride;
+  }
+
+  return {
+    tierRaw,
+    modelTier,
+    activeModel,
+    isLongContext,
+    softThreshold,
+    hardThreshold,
+  };
 }
 
 function listRecentRolloutFiles(sessionsDir, maxFiles = ROLLOUT_MAX_SCAN_FILES) {
@@ -761,31 +870,14 @@ export function readCodexRolloutMeta({ cwd = "", sessionId = "" } = {}) {
  * Evaluates marathon quota guard limits against session tokens / TTL.
  */
 export function evaluateMarathonQuota(command, options = {}, manifestInfo = null) {
-  const tierRaw = String(options.tier || manifestInfo?.data?.tier || "medium").toLowerCase();
-  const softOverride = parseFiniteNumber(
-    options.softQuotaTokens ??
-      process.env.AGENT_HUB_SOFT_QUOTA_TOKENS ??
-      manifestInfo?.data?.quota?.soft_tokens ??
-      manifestInfo?.data?.soft_quota_tokens
-  );
-  const hardOverride = parseFiniteNumber(
-    options.hardQuotaTokens ??
-      process.env.AGENT_HUB_HARD_QUOTA_TOKENS ??
-      manifestInfo?.data?.quota?.hard_tokens ??
-      manifestInfo?.data?.hard_quota_tokens
-  );
-  const softThreshold =
-    softOverride !== null && softOverride > 0
-      ? softOverride
-      : (QUOTA_THRESHOLDS[tierRaw] ?? QUOTA_THRESHOLDS.medium);
-  const hardThreshold =
-    hardOverride !== null && hardOverride > 0 ? hardOverride : HARD_QUOTA_LIMIT;
-
-  const hasExplicitOption = Object.prototype.hasOwnProperty.call(options, "sessionTokens") && options.sessionTokens !== undefined;
+  const hasExplicitOption =
+    Object.prototype.hasOwnProperty.call(options, "sessionTokens") &&
+    options.sessionTokens !== undefined;
   const envTokensRaw = process.env.AGENT_HUB_SESSION_TOKENS;
   const hasEnvTokens = typeof envTokensRaw === "string" && envTokensRaw.trim() !== "";
 
   let tokens = null;
+  let rolloutModel = "";
   if (hasExplicitOption) {
     tokens = parseFiniteNumber(options.sessionTokens);
   } else if (hasEnvTokens) {
@@ -796,29 +888,40 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
       sessionId: options.sessionId || "",
     });
     tokens = rollout.sessionTokens;
+    rolloutModel = rollout.model || "";
   }
 
   if (tokens === null || tokens <= 0) {
     return { blocked: false };
   }
 
-  const recoveryAllowed = isRecoveryCommand(command) || isStateMdHandoff(command, options.toolName, options.targetPath);
+  const effectiveModel = options.model || rolloutModel;
+  const { tierRaw, modelTier, softThreshold, hardThreshold } = resolveQuotaLimits(
+    { ...options, model: effectiveModel },
+    manifestInfo
+  );
+
+  const normTool = String(options.toolName || "").trim();
+  const recoveryAllowed =
+    isRecoveryCommand(command) ||
+    isStateMdHandoff(command, normTool, options.targetPath) ||
+    QUOTA_RECOVERY_TOOL_RE.test(normTool);
   const elapsedMinutes = getSessionElapsedMinutes(options, manifestInfo?.projectRoot);
 
-  if (tokens >= hardThreshold) {
+  if (hardThreshold !== null && tokens >= hardThreshold) {
     if (recoveryAllowed) {
       return {
         blocked: false,
         rule: "marathon-quota-guard-handoff",
         tokens,
-        warning: `Allowing STATE.md handoff/recovery while session tokens (${tokens}) >= hard limit (${hardThreshold}). Write a 10-line handoff and ask the user to open a new chat.`,
+        warning: `Allowing STATE.md/HANDOFF.md/recovery while session tokens (${tokens}) >= hard limit (${hardThreshold}). Write a 10-line handoff and ask the user to open a new chat.`,
       };
     }
     return {
       blocked: true,
       rule: "marathon-quota-guard",
       tokens,
-      reason: `Blocked by marathon-quota-guard: session tokens (${tokens}) reached hard limit (${hardThreshold}, tier '${tierRaw}' soft=${softThreshold}). Write a 10-line handoff to .agent-hub/STATE.md and ask the user to open a new chat.`,
+      reason: `Blocked by marathon-quota-guard: session tokens (${tokens}) reached hard limit (${hardThreshold}, tier '${tierRaw}'/${modelTier} soft=${softThreshold}). Write a 10-line handoff to .agent-hub/STATE.md and ask the user to open a new chat.`,
     };
   }
 
@@ -835,11 +938,12 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
   }
 
   if (tokens >= softThreshold) {
+    const hardLabel = hardThreshold !== null ? String(hardThreshold) : "unlimited";
     return {
       blocked: false,
       rule: "marathon-quota-guard-warn",
       tokens,
-      warning: `WARNING [marathon-quota-guard]: session tokens (${tokens}) reached tier '${tierRaw}' soft threshold (${softThreshold}/${hardThreshold}). Wrap up soon, update .agent-hub/STATE.md, and prepare to switch to a new chat.`,
+      warning: `WARNING [marathon-quota-guard]: session tokens (${tokens}) reached tier '${tierRaw}'/${modelTier} soft threshold (${softThreshold}/${hardLabel}). Wrap up soon, update .agent-hub/STATE.md, and prepare to switch to a new chat.`,
     };
   }
 
@@ -993,6 +1097,234 @@ function evaluateSubagentAntiBloat({ toolName = "", toolInput = null, sessionId 
   return null;
 }
 
+function readJsStringLiteral(src, startIdx) {
+  const quote = src[startIdx];
+  if (quote !== "'" && quote !== '"' && quote !== "`") return null;
+  let out = "";
+  for (let i = startIdx + 1; i < src.length; i++) {
+    const ch = src[i];
+    if (ch === "\\") {
+      const next = i + 1 < src.length ? src[i + 1] : "";
+      if (next === "n") out += "\n";
+      else if (next === "r") out += "\r";
+      else if (next === "t") out += "\t";
+      else if (next) out += next;
+      i += 1;
+      continue;
+    }
+    if (ch === quote) {
+      return { value: out, endIdx: i + 1 };
+    }
+    out += ch;
+  }
+  return null;
+}
+
+function findMatchingParenEnd(src, openParenIdx) {
+  let depth = 1;
+  let quote = null;
+  for (let i = openParenIdx + 1; i < src.length; i++) {
+    const ch = src[i];
+    const next = i + 1 < src.length ? src[i + 1] : "";
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      const nl = src.indexOf("\n", i + 2);
+      if (nl === -1) return src.length;
+      i = nl;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = src.indexOf("*/", i + 2);
+      if (end === -1) return src.length;
+      i = end + 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return src.length;
+}
+
+function extractJsObjectStringProps(objStr) {
+  const props = {};
+  let braceDepth = 0;
+  let i = 0;
+  while (i < objStr.length) {
+    const ch = objStr[i];
+    const next = i + 1 < objStr.length ? objStr[i + 1] : "";
+    if (ch === "/" && next === "/") {
+      const nl = objStr.indexOf("\n", i + 2);
+      i = nl === -1 ? objStr.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      const end = objStr.indexOf("*/", i + 2);
+      i = end === -1 ? objStr.length : end + 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      if (braceDepth === 1) {
+        const keyLit = readJsStringLiteral(objStr, i);
+        if (keyLit) {
+          let j = keyLit.endIdx;
+          while (j < objStr.length && /\s/.test(objStr[j])) j += 1;
+          if (objStr[j] === ":") {
+            j += 1;
+            while (j < objStr.length && /\s/.test(objStr[j])) j += 1;
+            const valLit = readJsStringLiteral(objStr, j);
+            if (valLit) {
+              props[keyLit.value] = valLit.value;
+              i = valLit.endIdx;
+              continue;
+            }
+          }
+          i = keyLit.endIdx;
+          continue;
+        }
+      }
+      const skipped = readJsStringLiteral(objStr, i);
+      i = skipped ? skipped.endIdx : i + 1;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (braceDepth === 1 && /[a-zA-Z_$]/.test(ch)) {
+      const rest = objStr.slice(i);
+      const km = /^([a-zA-Z_$][\w$]*)\s*:\s*/.exec(rest);
+      if (km) {
+        const valStart = i + km[0].length;
+        const valLit = readJsStringLiteral(objStr, valStart);
+        if (valLit) {
+          props[km[1]] = valLit.value;
+          i = valLit.endIdx;
+          continue;
+        }
+      }
+      const idm = /^[a-zA-Z_$][\w$]*/.exec(rest);
+      i += idm ? idm[0].length : 1;
+      continue;
+    }
+    i += 1;
+  }
+  return props;
+}
+
+function extractPatchTargetPath(patchText) {
+  if (!patchText) return "";
+  const m = /^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*([^\r\n]+)/m.exec(patchText);
+  return m ? m[1].trim() : "";
+}
+
+/**
+ * Extracts inner tool calls (e.g. tools.exec_command(...), tools.apply_patch(...))
+ * from JS wrapper bodies so guard rules and orchestrator-lock cannot be bypassed.
+ */
+export function extractJsToolCalls(jsSource) {
+  if (typeof jsSource !== "string" || !jsSource.trim()) return [];
+  const calls = [];
+  const callRe =
+    /\btools\s*(?:(?:\?\.\s*|\.\s*)(exec_command|apply_patch|shell_command|shell|exec)|\[\s*(['"])(exec_command|apply_patch|shell_command|shell|exec)\2\s*\])\s*\(/g;
+  let match;
+  while ((match = callRe.exec(jsSource)) !== null) {
+    const innerTool = (match[1] || match[3] || "").toLowerCase();
+    const openIdx = match.index + match[0].length - 1;
+    const closeIdx = findMatchingParenEnd(jsSource, openIdx);
+    const argSlice = jsSource.slice(openIdx + 1, closeIdx).trim();
+
+    let command = "";
+    let targetPath = "";
+    if (argSlice.startsWith("'") || argSlice.startsWith('"') || argSlice.startsWith("`")) {
+      const lit = readJsStringLiteral(argSlice, 0);
+      command = lit ? lit.value : argSlice;
+    } else if (argSlice.startsWith("{")) {
+      const props = extractJsObjectStringProps(argSlice);
+      for (const k of ["cmd", "command", "script", "code", "input", "patch", "chars"]) {
+        if (typeof props[k] === "string" && props[k].trim()) {
+          command = props[k];
+          break;
+        }
+      }
+      for (const k of ["file_path", "path", "Path", "TargetFile", "file"]) {
+        if (typeof props[k] === "string" && props[k].trim()) {
+          targetPath = props[k].trim();
+          break;
+        }
+      }
+      if (!command) command = argSlice;
+    } else {
+      command = argSlice;
+    }
+
+    if (innerTool === "apply_patch" && !targetPath) {
+      targetPath = extractPatchTargetPath(command);
+    }
+
+    calls.push({ toolName: innerTool, command, targetPath });
+    callRe.lastIndex = Math.min(jsSource.length, closeIdx + 1);
+  }
+  return calls;
+}
+
+export function evaluateSpawnAgentGuard({ toolName = "", toolInput = null } = {}) {
+  const normTool = String(toolName || "").trim().toLowerCase();
+  const isSpawn =
+    normTool === "spawn_agent" ||
+    normTool.endsWith(":spawn_agent") ||
+    normTool.endsWith(".spawn_agent");
+  if (!isSpawn || !toolInput || typeof toolInput !== "object") {
+    return null;
+  }
+
+  const agentType = String(
+    toolInput.agent_type ?? toolInput.agentType ?? toolInput.type ?? ""
+  )
+    .trim()
+    .toLowerCase();
+  const subModel = String(
+    toolInput.model ?? toolInput.model_name ?? toolInput.modelName ?? ""
+  ).trim();
+
+  if (agentType === "worker" && !subModel) {
+    return {
+      rule: "spawn-agent-worker-model",
+      warning:
+        'WARNING [spawn-agent-guard]: spawn_agent with agent_type="worker" has empty/null model and risks inheriting an expensive orchestrator model. Use agent_type="lazycodex-worker-medium" or set model="gpt-6-luna" with fork_turns="none" (fork_context: false).',
+    };
+  }
+
+  if (agentType === "worker" && subModel && classifyModelTier(subModel) === "heavy") {
+    return {
+      rule: "spawn-agent-worker-model",
+      warning:
+        `WARNING [spawn-agent-guard]: spawn_agent with agent_type="worker" specifies heavy model '${subModel}'. Prefer agent_type="lazycodex-worker-medium" or model="gpt-6-luna" with fork_turns="none" (fork_context: false).`,
+    };
+  }
+
+  return null;
+}
+
 export function evaluateToolCall({
   toolName = "",
   command = "",
@@ -1005,6 +1337,7 @@ export function evaluateToolCall({
   targetPath = "",
   sessionId = "",
   toolInput = null,
+  _skipJsExtract = false,
 } = {}) {
   const effectiveCwd = cwd || process.cwd();
   const manifestInfo = findProjectManifest(effectiveCwd);
@@ -1016,7 +1349,17 @@ export function evaluateToolCall({
 
   const quotaDecision = evaluateMarathonQuota(
     unwrappedCommand,
-    { cwd: effectiveCwd, toolName, targetPath, sessionId, sessionTokens, sessionStartedAt, sessionTtlMinutes, tier },
+    {
+      cwd: effectiveCwd,
+      toolName,
+      targetPath,
+      sessionId,
+      sessionTokens,
+      sessionStartedAt,
+      sessionTtlMinutes,
+      tier,
+      model,
+    },
     manifestInfo
   );
   if (quotaDecision.blocked) return quotaDecision;
@@ -1027,12 +1370,44 @@ export function evaluateToolCall({
   );
   if (lockDecision.blocked) return lockDecision;
 
+  const warnings = [];
+  if (quotaDecision.warning) warnings.push(quotaDecision.warning);
+
+  const spawnWarning = evaluateSpawnAgentGuard({ toolName, toolInput });
+  if (spawnWarning) warnings.push(spawnWarning.warning);
+
   const subagentWarning = evaluateSubagentAntiBloat({
     toolName,
     toolInput,
     sessionId,
     projectRoot: manifestInfo?.projectRoot || "",
   });
+  if (subagentWarning) warnings.push(subagentWarning.warning);
+
+  if (!_skipJsExtract && typeof command === "string" && command.trim()) {
+    const jsCalls = extractJsToolCalls(command);
+    for (const inner of jsCalls) {
+      const innerDecision = evaluateToolCall({
+        toolName: inner.toolName,
+        command: inner.command,
+        targetPath: inner.targetPath || targetPath,
+        model,
+        cwd: effectiveCwd,
+        sessionTokens,
+        sessionStartedAt,
+        sessionTtlMinutes,
+        tier,
+        sessionId,
+        _skipJsExtract: true,
+      });
+      if (innerDecision.blocked) {
+        return innerDecision;
+      }
+      if (innerDecision.warning) {
+        warnings.push(innerDecision.warning);
+      }
+    }
+  }
 
   if (typeof command === "string" && command.trim()) {
     const shellRes = evaluateShellCommand(unwrappedCommand, {
@@ -1040,34 +1415,26 @@ export function evaluateToolCall({
       skipPolicyChecks: true,
       manifestInfo,
     });
-    if (!shellRes.blocked) {
-      if (quotaDecision.warning && shellRes.warning) {
-        return {
-          ...shellRes,
-          rule: quotaDecision.rule || shellRes.rule,
-          warning: `${quotaDecision.warning}\n${shellRes.warning}`,
-          tokens: quotaDecision.tokens,
-        };
-      }
-      if (quotaDecision.warning) {
-        return { ...shellRes, rule: shellRes.rule || quotaDecision.rule, warning: quotaDecision.warning, tokens: quotaDecision.tokens };
-      }
-      if (shellRes.warning) {
-        return { ...shellRes, tokens: quotaDecision.tokens };
-      }
+    if (shellRes.blocked) {
+      return shellRes;
     }
-    return shellRes;
+    if (shellRes.warning) warnings.push(shellRes.warning);
+    const mergedWarning = warnings.length > 0 ? warnings.join("\n") : undefined;
+    return {
+      ...shellRes,
+      rule: quotaDecision.rule || spawnWarning?.rule || subagentWarning?.rule || shellRes.rule,
+      warning: mergedWarning,
+      tokens: quotaDecision.tokens,
+    };
   }
 
-  if (subagentWarning) {
-    return { blocked: false, rule: subagentWarning.rule, warning: subagentWarning.warning, tokens: quotaDecision.tokens };
-  }
-
-  if (quotaDecision.warning) {
-    return { blocked: false, rule: quotaDecision.rule, warning: quotaDecision.warning, tokens: quotaDecision.tokens };
-  }
-
-  return { blocked: false, tokens: quotaDecision.tokens };
+  const mergedWarning = warnings.length > 0 ? warnings.join("\n") : undefined;
+  return {
+    blocked: false,
+    rule: spawnWarning?.rule || subagentWarning?.rule || quotaDecision.rule,
+    warning: mergedWarning,
+    tokens: quotaDecision.tokens,
+  };
 }
 
 /**
@@ -1134,7 +1501,7 @@ export function evaluateShellCommand(command, options = {}) {
           blocked: true,
           rule: "multi-file-read",
           reason:
-            "Blocked multi-file Get-Content/gc command. Read a single targeted line range or filter with rg/Select-String.",
+            "Blocked multi-file Get-Content/gc command. Prefer MCP `hub_read` (line ranges) or `hub_search` instead of shell file reads.",
         };
       }
     }
@@ -1144,7 +1511,7 @@ export function evaluateShellCommand(command, options = {}) {
       blocked: true,
       rule: "chained-file-read",
       reason:
-        `Blocked chained/multiple file read commands (${readCount}x Get-Content/gc/type/cat). Use rg/Select-String or a single bounded read.`,
+        `Blocked chained/multiple file read commands (${readCount}x Get-Content/gc/type/cat). Prefer MCP \`hub_read\` or \`hub_search\` (or \`hub_exec\`) instead of chained shell reads.`,
     };
   }
 
@@ -1168,7 +1535,7 @@ export function evaluateShellCommand(command, options = {}) {
               blocked: true,
               rule: "unbounded-file-read",
               reason:
-                `Blocked unbounded read of large file (>16KB): ${target}. Add -TotalCount/-Tail or pipe to Select-Object -First / head / tail.`,
+                `Blocked unbounded read of large file (>16KB): ${target}. Prefer MCP \`hub_read\` (start_line/end_line) or add -TotalCount/-Tail or pipe to Select-Object -First / head / tail.`,
             };
           }
         }
@@ -1183,7 +1550,7 @@ export function evaluateShellCommand(command, options = {}) {
             blocked: true,
             rule: "unbounded-rg",
             reason:
-              "Blocked unbounded rg command. Add -m/--max-count or pipe to Select-Object -First.",
+              "Blocked unbounded rg command. Prefer MCP `hub_search` (or `hub_exec`), or add -m/--max-count / pipe to Select-Object -First.",
           };
         }
       }
