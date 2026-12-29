@@ -13,10 +13,104 @@ import {
 } from "./guard-rules.mjs";
 
 const MAX_LOG_CMD_LEN = 240;
+const DEFAULT_WARN_COOLDOWN_SEC = 300;
+const WARN_TOKEN_JUMP = 15000;
+const MAX_WARN_STATE_ENTRIES = 64;
+
+function getHubHome() {
+  return process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+}
 
 function getLogPath() {
-  const hubHome = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
-  return path.join(hubHome, "logs", "hooks.jsonl");
+  return path.join(getHubHome(), "logs", "hooks.jsonl");
+}
+
+function getWarnCooldownSec() {
+  const raw = process.env.AGENT_HUB_WARN_COOLDOWN_SEC;
+  if (raw === undefined || raw === null || String(raw).trim() === "") {
+    return DEFAULT_WARN_COOLDOWN_SEC;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_WARN_COOLDOWN_SEC;
+  }
+  return parsed;
+}
+
+function getWarnStateCandidates() {
+  return [
+    path.join(getHubHome(), "logs", "codex-warn-state.json"),
+    path.join(os.tmpdir(), "codex-warn-state.json"),
+  ];
+}
+
+function readWarnState() {
+  for (const filePath of getWarnStateCandidates()) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // Ignore unreadable or corrupted state file.
+    }
+  }
+  return {};
+}
+
+function writeWarnState(state) {
+  for (const filePath of getWarnStateCandidates()) {
+    try {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, `${JSON.stringify(state)}\n`, "utf8");
+      return;
+    } catch {
+      // Fall back to next candidate (e.g. os.tmpdir()).
+    }
+  }
+}
+
+function makeWarnKey(projectRoot, sessionId, rule) {
+  const normRoot = path.resolve(projectRoot || "").toLowerCase();
+  const sess = (sessionId || "").trim() || "default";
+  return `${normRoot}::${sess}::${rule}`;
+}
+
+function shouldEmitQuotaWarning({ projectRoot, sessionId, rule, tokens, nowMs }) {
+  const cooldownSec = getWarnCooldownSec();
+  if (cooldownSec <= 0) return true;
+
+  const key = makeWarnKey(projectRoot, sessionId, rule);
+  const state = readWarnState();
+  const prev = state[key];
+  const currentTokens = typeof tokens === "number" && Number.isFinite(tokens) ? tokens : null;
+
+  if (prev && typeof prev === "object") {
+    const elapsedMs = nowMs - Number(prev.ts || 0);
+    const cooldownMs = cooldownSec * 1000;
+    const prevTokens =
+      typeof prev.tokens === "number" && Number.isFinite(prev.tokens) ? prev.tokens : null;
+    const tokenJump =
+      currentTokens !== null && prevTokens !== null ? currentTokens - prevTokens : 0;
+
+    if (elapsedMs >= 0 && elapsedMs < cooldownMs && tokenJump < WARN_TOKEN_JUMP) {
+      return false;
+    }
+  }
+
+  state[key] = { ts: nowMs, tokens: currentTokens };
+  const keys = Object.keys(state);
+  if (keys.length > MAX_WARN_STATE_ENTRIES) {
+    keys
+      .sort((a, b) => Number(state[a]?.ts || 0) - Number(state[b]?.ts || 0))
+      .slice(0, keys.length - MAX_WARN_STATE_ENTRIES)
+      .forEach((k) => {
+        delete state[k];
+      });
+  }
+  writeWarnState(state);
+  return true;
 }
 
 function appendLog(entry) {
@@ -211,6 +305,34 @@ async function main() {
     }
   }
 
+  const effectiveTokens =
+    typeof decision.tokens === "number" && Number.isFinite(decision.tokens)
+      ? decision.tokens
+      : typeof sessionTokens === "number" && Number.isFinite(sessionTokens)
+        ? sessionTokens
+        : sessionTokens !== undefined && sessionTokens !== null && Number.isFinite(Number(sessionTokens))
+          ? Number(sessionTokens)
+          : null;
+
+  let warningToEmit = !decision.blocked && decision.warning ? decision.warning : "";
+  let warningSuppressed = false;
+  if (warningToEmit && decision.rule === "marathon-quota-guard-warn") {
+    const emitQuota = shouldEmitQuotaWarning({
+      projectRoot,
+      sessionId,
+      rule: decision.rule,
+      tokens: effectiveTokens,
+      nowMs: Date.now(),
+    });
+    if (!emitQuota) {
+      const remainingLines = warningToEmit
+        .split(/\r?\n/)
+        .filter((line) => !line.includes("WARNING [marathon-quota-guard]"));
+      warningToEmit = remainingLines.join("\n").trim();
+      warningSuppressed = true;
+    }
+  }
+
   appendLog({
     ts: new Date().toISOString(),
     agent: "codex",
@@ -219,10 +341,11 @@ async function main() {
     cwd: cwd || process.cwd(),
     project_root: projectRoot,
     model: model || null,
-    session_tokens: decision.tokens ?? (typeof sessionTokens === "number" ? sessionTokens : null),
+    session_tokens: effectiveTokens,
     decision: decision.blocked ? "deny" : "allow",
     rule: decision.rule || null,
     reason: decision.reason || decision.warning || null,
+    warning_suppressed: warningSuppressed || undefined,
     duration_ms: Date.now() - startMs,
     cmd: command.slice(0, MAX_LOG_CMD_LEN),
   });
@@ -236,13 +359,9 @@ async function main() {
       },
     };
     process.stdout.write(JSON.stringify(out));
-  } else if (decision.warning) {
+  } else if (warningToEmit) {
     const out = {
-      hookSpecificOutput: {
-        hookEventName: "PreToolUse",
-        permissionDecision: "allow",
-        permissionDecisionReason: decision.warning,
-      },
+      systemMessage: warningToEmit,
     };
     process.stdout.write(JSON.stringify(out));
   }

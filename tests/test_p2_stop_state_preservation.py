@@ -310,6 +310,6 @@ def test_codex_stop_warns_on_dirty_repo_and_idle_task(tmp_path: Path) -> None:
     p2 = _run_codex_stop(repo, fake_home)
     assert p2.returncode == 0
     out2 = json.loads(p2.stdout.strip())
-    assert out2["decision"] == "allow"
+    assert "decision" not in out2
     assert "STATE.md" in out2["systemMessage"]
     assert "STATE.md" in (repo / ".agent-hub" / "STATE.md").read_text(encoding="utf-8")

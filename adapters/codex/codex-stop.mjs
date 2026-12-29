@@ -662,7 +662,7 @@ async function main() {
     process.stdout.write(`${JSON.stringify(bouncePayload)}\n`);
   } else if (allowMessages.length > 0) {
     process.stdout.write(
-      `${JSON.stringify({ decision: "allow", systemMessage: allowMessages.join(" ") })}\n`
+      `${JSON.stringify({ systemMessage: allowMessages.join(" ") })}\n`
     );
   }
 

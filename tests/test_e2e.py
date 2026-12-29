@@ -800,8 +800,8 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
         {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": "pytest -q"}}
     )
     if allow_worker_pytest is not None:
-        assert allow_worker_pytest["hookSpecificOutput"]["permissionDecision"] == "allow"
-        assert "hub_exec" in allow_worker_pytest["hookSpecificOutput"]["permissionDecisionReason"]
+        assert "hookSpecificOutput" not in allow_worker_pytest
+        assert "hub_exec" in allow_worker_pytest["systemMessage"]
 
     deny_worker_rg = _run_hook(
         {"cwd": str(proj), "model": "gpt-6-luna", "tool_name": "exec_command", "tool_input": {"command": "rg foo ."}}
@@ -821,8 +821,8 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
         }
     )
     assert warn_marathon is not None
-    assert warn_marathon["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert "WARNING [marathon-quota-guard]" in warn_marathon["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "hookSpecificOutput" not in warn_marathon
+    assert "WARNING [marathon-quota-guard]" in warn_marathon["systemMessage"]
 
     deny_marathon = _run_hook(
         {
@@ -846,8 +846,8 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
         }
     )
     assert worker_high_tokens is not None
-    assert worker_high_tokens["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert "WARNING [marathon-quota-guard]" in worker_high_tokens["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "hookSpecificOutput" not in worker_high_tokens
+    assert "WARNING [marathon-quota-guard]" in worker_high_tokens["systemMessage"]
 
 
 def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_path: Path) -> None:

@@ -245,9 +245,8 @@ def test_codex_prefer_hub_exec_and_subagent_anti_bloat_nudges(tmp_path: Path) ->
             },
             env,
         )
-        hso = res["hookSpecificOutput"]
-        assert hso["permissionDecision"] == "allow"
-        assert "hub_exec" in hso["permissionDecisionReason"]
+        assert "hookSpecificOutput" not in res
+        assert "hub_exec" in res["systemMessage"]
 
     # 2. wait_agent polling spam: 1st call silent, 2nd call soft warning
     w1 = _run_codex_hook(
@@ -270,8 +269,8 @@ def test_codex_prefer_hub_exec_and_subagent_anti_bloat_nudges(tmp_path: Path) ->
         },
         env,
     )
-    assert w2["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert "wait_agent" in w2["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "hookSpecificOutput" not in w2
+    assert "wait_agent" in w2["systemMessage"]
 
     # 3. send_message reuse >2x on same subagent -> soft warning on 3rd call
     for _ in range(2):
@@ -295,10 +294,10 @@ def test_codex_prefer_hub_exec_and_subagent_anti_bloat_nudges(tmp_path: Path) ->
         },
         env,
     )
-    assert sm3["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert "worker-alpha" in sm3["hookSpecificOutput"]["permissionDecisionReason"]
-    assert "3x > 2" in sm3["hookSpecificOutput"]["permissionDecisionReason"]
-    assert "stateless worker" in sm3["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "hookSpecificOutput" not in sm3
+    assert "worker-alpha" in sm3["systemMessage"]
+    assert "3x > 2" in sm3["systemMessage"]
+    assert "stateless worker" in sm3["systemMessage"]
 
     # Different recipient in same session does NOT trigger warning
     sm_other = _run_codex_hook(

@@ -265,8 +265,8 @@ def test_codex_rollout_soft_warning_by_tier(tmp_path: Path, tier: str, tokens: i
     )
     assert proc.returncode == 0
     out = json.loads(proc.stdout.strip())
-    assert out["hookSpecificOutput"]["permissionDecision"] == "allow"
-    assert "WARNING [marathon-quota-guard]" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert "hookSpecificOutput" not in out
+    assert "WARNING [marathon-quota-guard]" in out["systemMessage"]
 
 
 def test_codex_rollout_hard_block_and_state_md_handoff_and_stop(tmp_path: Path) -> None:
@@ -309,7 +309,8 @@ def test_codex_rollout_hard_block_and_state_md_handoff_and_stop(tmp_path: Path) 
     )
     assert handoff.returncode == 0
     out_h = json.loads(handoff.stdout.strip())
-    assert out_h["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert "hookSpecificOutput" not in out_h
+    assert "STATE.md" in out_h["systemMessage"]
 
     # codex-stop records session_tokens and session_warning in state.json
     stop_proc = _run_codex_hook(

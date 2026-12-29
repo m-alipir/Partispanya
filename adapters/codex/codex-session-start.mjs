@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 const ARCH_HEAD_LINES = 18;
-const PARTISPANYA_VERSION = "0.3.1";
+const PARTISPANYA_VERSION = "0.3.2";
 const DRIFT_CHECK_TTL_SECONDS = 24 * 60 * 60;
 const SOURCE_EXTENSIONS = new Set([
   ".py",

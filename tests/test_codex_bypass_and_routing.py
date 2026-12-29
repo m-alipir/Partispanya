@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -44,6 +45,7 @@ def _run_hook(
     env.pop("AGENT_HUB_HARD_QUOTA_TOKENS", None)
     env.pop("AGENT_HUB_ACTIVE_MODEL", None)
     env.pop("CODEX_MODEL", None)
+    env.pop("AGENT_HUB_WARN_COOLDOWN_SEC", None)
     env["HOME"] = str(fake_home)
     env["USERPROFILE"] = str(fake_home)
     env["AGENT_HUB_HOME"] = str(fake_home / ".agent-hub")
@@ -65,8 +67,10 @@ def _parse_pre_decision(proc: subprocess.CompletedProcess[str]) -> tuple[str, st
     if not proc.stdout.strip():
         return "allow", ""
     data = json.loads(proc.stdout)
-    hso = data.get("hookSpecificOutput", {})
-    return str(hso.get("permissionDecision", "allow")), str(hso.get("permissionDecisionReason", ""))
+    if "hookSpecificOutput" in data:
+        hso = data["hookSpecificOutput"]
+        return str(hso.get("permissionDecision", "allow")), str(hso.get("permissionDecisionReason", ""))
+    return "allow", str(data.get("systemMessage", ""))
 
 
 # ---------------------------------------------------------------------------
@@ -465,7 +469,7 @@ def test_codex_stop_heavy_model_compaction_suggestion(tmp_path: Path) -> None:
     )
     assert p_heavy.returncode == 0, p_heavy.stderr
     out = json.loads(p_heavy.stdout.strip())
-    assert out["decision"] == "allow"
+    assert "decision" not in out
     assert "STATE.md" in out["systemMessage"]
     assert "/compact" in out["systemMessage"]
 
@@ -507,3 +511,81 @@ def test_mcp_instructions_docstrings_sync_snippet_and_session_start(tmp_path: Pa
     assert "hub_search" in ctx
     assert "hub_exec" in ctx
     assert 'hub_project(action="arch"|"query")' in ctx
+
+
+def test_codex_pre_cmd_warning_schema_and_marathon_cooldown(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    proj = _make_project(tmp_path / "proj", tier="medium")
+    base_payload = {
+        "tool_name": "shell",
+        "tool_input": {"command": "echo ok"},
+        "cwd": str(proj),
+        "model": "gpt-6.3-astra",
+        "session_id": "sess-cooldown-1",
+    }
+
+    # 1st warning emits top-level {"systemMessage": ...} without hookSpecificOutput
+    p1 = _run_hook(
+        PRE_CMD_HOOK,
+        {**base_payload, "session_tokens": 70000},
+        fake_home=fake_home,
+    )
+    assert p1.returncode == 0, p1.stderr
+    d1 = json.loads(p1.stdout.strip())
+    assert "hookSpecificOutput" not in d1
+    assert "WARNING [marathon-quota-guard]" in d1["systemMessage"]
+    assert (fake_home / ".agent-hub" / "logs" / "codex-warn-state.json").exists()
+
+    # 2nd warning within cooldown and < +15,000 token jump is suppressed (empty stdout, allow)
+    p2 = _run_hook(
+        PRE_CMD_HOOK,
+        {**base_payload, "session_tokens": 75000},
+        fake_home=fake_home,
+    )
+    assert p2.returncode == 0, p2.stderr
+    assert p2.stdout.strip() == ""
+
+    # 3rd warning with >= +15,000 token jump re-emits
+    p3 = _run_hook(
+        PRE_CMD_HOOK,
+        {**base_payload, "session_tokens": 85000},
+        fake_home=fake_home,
+    )
+    assert p3.returncode == 0, p3.stderr
+    d3 = json.loads(p3.stdout.strip())
+    assert "hookSpecificOutput" not in d3
+    assert "WARNING [marathon-quota-guard]" in d3["systemMessage"]
+
+    # 4th warning immediately after re-emission is suppressed again
+    p4 = _run_hook(
+        PRE_CMD_HOOK,
+        {**base_payload, "session_tokens": 86000},
+        fake_home=fake_home,
+    )
+    assert p4.returncode == 0, p4.stderr
+    assert p4.stdout.strip() == ""
+
+    # Cooldown expiry (AGENT_HUB_WARN_COOLDOWN_SEC=1) re-emits after 1s
+    time.sleep(1.1)
+    p5 = _run_hook(
+        PRE_CMD_HOOK,
+        {**base_payload, "session_tokens": 86000},
+        fake_home=fake_home,
+        env_extra={"AGENT_HUB_WARN_COOLDOWN_SEC": "1"},
+    )
+    assert p5.returncode == 0, p5.stderr
+    d5 = json.loads(p5.stdout.strip())
+    assert "hookSpecificOutput" not in d5
+    assert "WARNING [marathon-quota-guard]" in d5["systemMessage"]
+
+    # AGENT_HUB_WARN_COOLDOWN_SEC=0 disables cooldown completely
+    p6 = _run_hook(
+        PRE_CMD_HOOK,
+        {**base_payload, "session_tokens": 86000},
+        fake_home=fake_home,
+        env_extra={"AGENT_HUB_WARN_COOLDOWN_SEC": "0"},
+    )
+    assert p6.returncode == 0, p6.stderr
+    d6 = json.loads(p6.stdout.strip())
+    assert "hookSpecificOutput" not in d6
+    assert "WARNING [marathon-quota-guard]" in d6["systemMessage"]
