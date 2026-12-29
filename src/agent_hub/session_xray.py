@@ -713,10 +713,9 @@ def build_project_report(project_root: str | Path = ".") -> dict[str, Any]:
 
     from agent_hub.config import MANIFEST_FILENAME, PROJECT_HUB_DIR, get_hooks_log_path
     from agent_hub.project_graph import check_graphify_health
-    from agent_hub.telemetry import compute_net_roi
+    from agent_hub.telemetry import compute_net_roi, entry_matches_project
 
     root_path = Path(project_root).expanduser().resolve()
-    root_norm = _normalize_path_str(root_path)
     root_name = root_path.name.lower()
 
     manifest: dict[str, Any] = {}
@@ -731,7 +730,7 @@ def build_project_report(project_root: str | Path = ".") -> dict[str, Any]:
     role_policies = manifest.get("role_policies") if isinstance(manifest.get("role_policies"), dict) else {}
     researcher_pol = role_policies.get("researcher") if isinstance(role_policies.get("researcher"), dict) else {}
 
-    # Telemetry sources: project-local first (if present), plus global telemetry log.
+    # Telemetry sources: project-local first (if present), plus global telemetry log filtered to this project.
     project_tel = root_path / ".agent-hub" / "telemetry.jsonl"
     global_tel = get_telemetry_log_path()
     telemetry_sources: list[str] = []
@@ -741,16 +740,24 @@ def build_project_report(project_root: str | Path = ".") -> dict[str, Any]:
         tel_entries.extend(_read_jsonl_records(project_tel))
     if global_tel.is_file() and global_tel.resolve() != project_tel.resolve():
         telemetry_sources.append(str(global_tel))
-        tel_entries.extend(_read_jsonl_records(global_tel))
+        tel_entries.extend(
+            entry
+            for entry in _read_jsonl_records(global_tel)
+            if entry_matches_project(entry, str(root_path))
+        )
 
     roi_path = project_tel if project_tel.is_file() else global_tel
-    net_roi = compute_net_roi(roi_path) if roi_path.is_file() else {
-        "gross_saved_chars": 0,
-        "refetch_chars": 0,
-        "net_saved_chars": 0,
-        "refetch_ratio": 0.0,
-        "status": "no_data",
-    }
+    net_roi = (
+        compute_net_roi(project_root=root_path, log_path=roi_path)
+        if roi_path.is_file()
+        else {
+            "gross_saved_chars": 0,
+            "refetch_chars": 0,
+            "net_saved_chars": 0,
+            "refetch_ratio": 0.0,
+            "status": "no_data",
+        }
+    )
 
     tool_counts: Counter[str] = Counter()
     cache_hits = 0
@@ -761,8 +768,17 @@ def build_project_report(project_root: str | Path = ".") -> dict[str, Any]:
             tool_counts[tool_name] += 1
         if entry.get("cache_hit") is True:
             cache_hits += 1
-        tok_out = entry.get("est_tokens_out") or entry.get("out_tokens") or entry.get("saved_chars")
-        if isinstance(tok_out, (int, float)) and not isinstance(tok_out, bool) and tok_out >= 0:
+        tok_out: int | float | None = None
+        for tok_key in ("est_tokens_out", "out_tokens"):
+            val = entry.get(tok_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+                tok_out = val
+                break
+        if tok_out is None:
+            ret_chars = entry.get("returned_chars")
+            if isinstance(ret_chars, (int, float)) and not isinstance(ret_chars, bool) and ret_chars >= 0:
+                tok_out = int(ret_chars) // 4
+        if tok_out is not None:
             step_tokens.append(float(tok_out))
 
     total_calls = len(tel_entries)
@@ -773,14 +789,14 @@ def build_project_report(project_root: str | Path = ".") -> dict[str, Any]:
         "burn_rate": evaluate_burn_rate(step_tokens),
     }
 
-    # Hooks summary (match normalized project_root or fallback to folder basename for legacy entries)
+    # Hooks summary (match via entry_matches_project with worktree rollup, or legacy basename fallback)
     hooks_path = get_hooks_log_path()
     hook_records = _read_jsonl_records(hooks_path)
     matched_hooks: list[dict[str, Any]] = []
     for rec in hook_records:
-        rec_root = rec.get("project_root") or rec.get("cwd") or ""
+        rec_root = rec.get("project_root") or rec.get("cwd") or rec.get("project") or rec.get("root") or ""
         if isinstance(rec_root, str) and rec_root.strip():
-            if _normalize_path_str(rec_root) == root_norm:
+            if entry_matches_project(rec, str(root_path)):
                 matched_hooks.append(rec)
             continue
         cmd_text = str(rec.get("cmd") or rec.get("command") or "").lower()

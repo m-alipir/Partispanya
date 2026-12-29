@@ -16,8 +16,9 @@ import tempfile
 import time
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
+from agent_hub import __version__
 from agent_hub.config import (
     CACHE_TTL_SECONDS,
     IGNORED_DIRS,
@@ -165,6 +166,15 @@ LOCAL_GIT_EXCLUDE_ENTRIES: tuple[str, ...] = (
 )
 
 MANIFEST_SCHEMA_VERSION = 2
+DRIFT_CHECK_FILENAME = "drift_check.json"
+DRIFT_CHECK_TTL_SECONDS = 24 * 60 * 60
+REQUIRED_MANIFEST_FIELDS: tuple[str, ...] = (
+    "schema_version",
+    "partispanya_version",
+    "preset",
+    "session_start_mode",
+    "role_policies",
+)
 
 
 def _resolve_git_common_dir(root_path: Path) -> Path | None:
@@ -242,6 +252,10 @@ def _apply_additive_manifest_defaults(manifest_data: dict[str, Any]) -> list[str
     if "schema_version" not in manifest_data:
         manifest_data["schema_version"] = MANIFEST_SCHEMA_VERSION
         added_fields.append("schema_version")
+
+    if "partispanya_version" not in manifest_data or not manifest_data.get("partispanya_version"):
+        manifest_data["partispanya_version"] = __version__
+        added_fields.append("partispanya_version")
 
     if "preset" not in manifest_data or not manifest_data.get("preset"):
         manifest_data["preset"] = DEFAULT_PRESET
@@ -353,6 +367,13 @@ def init_project(
             _apply_additive_manifest_defaults(manifest_data)
             created.append(f"{PROJECT_HUB_DIR}/{MANIFEST_FILENAME}")
 
+    if manifest_data.get("partispanya_version") != __version__:
+        manifest_data["partispanya_version"] = __version__
+        if existing is not None:
+            if "partispanya_version" not in added_fields:
+                added_fields.append("partispanya_version")
+            upgraded = True
+
     if manifest_data.get("last_activity_ts") is None:
         manifest_data["last_activity_ts"] = time.time()
 
@@ -453,6 +474,7 @@ def init_project(
         "root": str(root_path),
         "hub_dir": str(hub_dir),
         "tier": resolved_tier,
+        "partispanya_version": str(manifest_data.get("partispanya_version") or __version__),
         "max_parallel_workers_cap": effective_cap,
         "source_file_count": int(manifest_data.get("source_file_count", detected.source_file_count if detected else 0)),
         "is_game_project": bool(manifest_data.get("is_game_project", detected.is_game_project if detected else False)),
@@ -549,6 +571,252 @@ def list_registered_projects() -> list[dict[str, Any]]:
         reverse=True,
     )
     return entries
+
+
+def upgrade_all_projects(local_only: bool | None = None) -> dict[str, Any]:
+    """Upgrade all existing projects in `~/.agent-hub/projects.json` and prune missing/temp paths."""
+    raw_entries = _load_registry_entries()
+    hub_in_temp = _is_temp_or_pytest_path(get_hub_home())
+
+    kept_entries: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    pruned: list[str] = []
+
+    for item in raw_entries:
+        raw_root = item.get("root")
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            pruned.append(str(raw_root))
+            continue
+        p = Path(raw_root).expanduser()
+        if not p.is_dir():
+            pruned.append(raw_root)
+            continue
+        if _is_temp_or_pytest_path(p) and not hub_in_temp:
+            pruned.append(raw_root)
+            continue
+        key = normalize_path(p)
+        if key in seen_keys:
+            pruned.append(raw_root)
+            continue
+        seen_keys.add(key)
+        kept_entries.append(item)
+
+    if pruned:
+        _save_registry_entries(kept_entries)
+
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    upgraded_count = 0
+
+    for item in kept_entries:
+        proj_root = str(item["root"])
+        try:
+            res = init_project(root=proj_root, local_only=local_only, upgrade=True)
+            was_upgraded = bool(res.get("upgraded"))
+            if was_upgraded:
+                upgraded_count += 1
+            results.append(
+                {
+                    "root": res["root"],
+                    "ok": True,
+                    "upgraded": was_upgraded,
+                    "added_fields": list(res.get("added_fields") or []),
+                    "partispanya_version": res.get("partispanya_version", __version__),
+                    "tier": res.get("tier"),
+                }
+            )
+        except Exception as exc:
+            all_ok = False
+            results.append(
+                {
+                    "root": proj_root,
+                    "ok": False,
+                    "upgraded": False,
+                    "added_fields": [],
+                    "error": str(exc),
+                }
+            )
+
+    return {
+        "ok": all_ok,
+        "partispanya_version": __version__,
+        "total_checked": len(results),
+        "total_upgraded": upgraded_count,
+        "pruned_count": len(pruned),
+        "pruned": pruned,
+        "projects": results,
+    }
+
+
+def _get_drift_check_path() -> Path:
+    return get_hub_home() / DRIFT_CHECK_FILENAME
+
+
+def _missing_drift_manifest_fields(manifest: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    sv = manifest.get("schema_version")
+    if isinstance(sv, bool) or not isinstance(sv, (int, float)) or sv < MANIFEST_SCHEMA_VERSION:
+        missing.append("schema_version")
+    pv = manifest.get("partispanya_version")
+    if not isinstance(pv, str) or not pv.strip():
+        missing.append("partispanya_version")
+    preset = manifest.get("preset")
+    if not isinstance(preset, str) or not preset.strip():
+        missing.append("preset")
+    ssm = manifest.get("session_start_mode")
+    if not isinstance(ssm, str) or not ssm.strip():
+        missing.append("session_start_mode")
+    rp = manifest.get("role_policies")
+    if not isinstance(rp, dict) or not rp:
+        missing.append("role_policies")
+    return missing
+
+
+def _check_codex_hooks_js_matcher(
+    codex_hooks_paths: Sequence[str | Path] | None = None,
+) -> list[str]:
+    if codex_hooks_paths is None:
+        from agent_hub.sync_manager import discover_codex_profiles
+
+        paths = [p / "hooks.json" for p in discover_codex_profiles() if (p / "hooks.json").is_file()]
+    else:
+        paths = [Path(p) for p in codex_hooks_paths if Path(p).is_file()]
+
+    for hooks_path in paths:
+        data = _safe_read_json(hooks_path, None)
+        if not isinstance(data, dict):
+            return ["codex hooks.json missing js matcher"]
+        hooks_obj = data.get("hooks")
+        pre_tool = hooks_obj.get("PreToolUse") if isinstance(hooks_obj, dict) else None
+        has_js = False
+        if isinstance(pre_tool, list):
+            for entry in pre_tool:
+                if not isinstance(entry, dict):
+                    continue
+                matcher = entry.get("matcher")
+                if isinstance(matcher, str) and re.search(r"\bjs\b", matcher):
+                    has_js = True
+                    break
+        if not has_js:
+            return ["codex hooks.json missing js matcher"]
+    return []
+
+
+def check_project_drift(
+    root: str | Path = ".",
+    *,
+    force: bool = False,
+    now: float | None = None,
+    codex_hooks_paths: Sequence[str | Path] | None = None,
+) -> dict[str, Any]:
+    """Lightweight drift check with <5ms fast path using `~/.agent-hub/drift_check.json`.
+
+    Skips full inspection when `manifest.partispanya_version == __version__` AND
+    the last check for this project was <24h ago (unless `force=True`).
+    Never writes inside the project directory.
+    """
+    root_path = Path(root).expanduser().resolve()
+    now_ts = time.time() if now is None else float(now)
+
+    manifest_file = _manifest_path(root_path)
+    manifest = _safe_read_json(manifest_file, None) if manifest_file.is_file() else None
+    manifest_version = (
+        str(manifest.get("partispanya_version") or "").strip()
+        if isinstance(manifest, dict)
+        else ""
+    )
+
+    drift_file = _get_drift_check_path()
+    drift_store = _safe_read_json(drift_file, None) if drift_file.is_file() else None
+    projects_map: dict[str, Any] = (
+        dict(drift_store["projects"])
+        if isinstance(drift_store, dict) and isinstance(drift_store.get("projects"), dict)
+        else {}
+    )
+
+    project_key = normalize_path(root_path)
+    prev_entry = projects_map.get(project_key)
+    last_checked_ts: float | None = None
+    if isinstance(prev_entry, dict) and prev_entry.get("last_checked_ts") is not None:
+        try:
+            last_checked_ts = float(prev_entry["last_checked_ts"])
+        except (TypeError, ValueError):
+            last_checked_ts = None
+
+    version_matches = bool(manifest_version and manifest_version == __version__)
+    within_ttl = (
+        last_checked_ts is not None
+        and 0.0 <= (now_ts - last_checked_ts) < DRIFT_CHECK_TTL_SECONDS
+    )
+
+    if not force and version_matches and within_ttl:
+        return {
+            "checked": False,
+            "skipped": True,
+            "reason": "ttl_valid",
+            "root": str(root_path),
+            "partispanya_version": __version__,
+            "manifest_version": manifest_version,
+            "issues": [],
+            "nudge": "",
+        }
+
+    issues: list[str] = []
+
+    # (a) Manifest fields & version
+    if not isinstance(manifest, dict):
+        issues.append("manifest.json missing")
+    else:
+        missing = _missing_drift_manifest_fields(manifest)
+        if missing:
+            issues.append(f"manifest missing {', '.join(missing)}")
+        if manifest_version and manifest_version != __version__:
+            issues.append(f"manifest version {manifest_version} != {__version__}")
+
+    # (b) graphify-out/graph.json missing or stale
+    gh = check_graphify_health(root_path)
+    if not gh.get("has_graph"):
+        issues.append("graphify missing")
+    elif gh.get("stale"):
+        issues.append("graphify stale")
+
+    # (c) STATE.md missing
+    if not (root_path / PROJECT_HUB_DIR / STATE_MD_FILENAME).is_file():
+        issues.append("STATE.md missing")
+
+    # (d) Codex hooks.json missing js matcher
+    issues.extend(_check_codex_hooks_js_matcher(codex_hooks_paths))
+
+    projects_map[project_key] = {
+        "last_checked_ts": now_ts,
+        "partispanya_version": __version__,
+        "manifest_version": manifest_version or None,
+        "issues": issues,
+    }
+    try:
+        _atomic_write_text(
+            drift_file,
+            json.dumps({"version": 1, "projects": projects_map}, indent=2, ensure_ascii=False) + "\n",
+        )
+    except OSError:
+        pass
+
+    nudge = (
+        f"⚠️ Partispanya drift: {', '.join(issues)} — run 'hub upgrade --all'"
+        if issues
+        else ""
+    )
+    reason = "force" if force else ("version_mismatch" if not version_matches else "ttl_expired")
+    return {
+        "checked": True,
+        "skipped": False,
+        "reason": reason,
+        "root": str(root_path),
+        "partispanya_version": __version__,
+        "manifest_version": manifest_version or None,
+        "issues": issues,
+        "nudge": nudge,
+    }
 
 
 def _build_graphify_summary_block(

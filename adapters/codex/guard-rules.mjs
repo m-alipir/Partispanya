@@ -428,8 +428,49 @@ function isRecoveryCommand(command) {
   return segments.every((seg) => RECOVERY_CMD_RE.test(seg));
 }
 
+function resolveMainRepoFromGitFile(dir) {
+  const dotGit = path.join(dir, ".git");
+  try {
+    if (!fs.existsSync(dotGit) || !fs.statSync(dotGit).isFile()) return null;
+    const raw = fs.readFileSync(dotGit, "utf8");
+    const match = raw.match(/^\s*gitdir:\s*(.+?)\s*$/im);
+    if (!match) return null;
+    const gitdirRaw = match[1].trim();
+    if (!gitdirRaw) return null;
+    const gitdir = path.isAbsolute(gitdirRaw)
+      ? path.resolve(gitdirRaw)
+      : path.resolve(dir, gitdirRaw);
+    const normalized = gitdir.replace(/\\/g, "/").replace(/\/+$/, "");
+    const wtIdx = normalized.lastIndexOf("/worktrees/");
+    if (wtIdx > 0) {
+      const commonGitDir = normalized.slice(0, wtIdx);
+      const mainRoot = path.dirname(commonGitDir);
+      if (mainRoot && mainRoot !== commonGitDir) {
+        return path.resolve(mainRoot);
+      }
+    }
+    const commondirFile = path.join(gitdir, "commondir");
+    if (fs.existsSync(commondirFile) && fs.statSync(commondirFile).isFile()) {
+      const rel = fs.readFileSync(commondirFile, "utf8").trim();
+      if (rel) {
+        const commonGitDir = path.isAbsolute(rel)
+          ? path.resolve(rel)
+          : path.resolve(gitdir, rel);
+        const mainRoot = path.dirname(commonGitDir);
+        if (mainRoot && mainRoot !== commonGitDir) {
+          return path.resolve(mainRoot);
+        }
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * Walks up from cwd looking for `.agent-hub/manifest.json`, skipping os.homedir().
+ * If a directory has a `.git` file pointing to a worktree gitdir, falls back to the main repo manifest.
  */
 export function findProjectManifest(cwd) {
   if (process.env.PARTISPANYA_DISABLED === "1") return null;
@@ -444,6 +485,19 @@ export function findProjectManifest(cwd) {
         }
       } catch {
         return { projectRoot: dir, manifestPath, data: null };
+      }
+
+      const mainRepoRoot = resolveMainRepoFromGitFile(dir);
+      if (mainRepoRoot && !isHomeDir(mainRepoRoot)) {
+        const mainManifestPath = path.join(mainRepoRoot, ".agent-hub", "manifest.json");
+        try {
+          if (fs.existsSync(mainManifestPath) && fs.statSync(mainManifestPath).isFile()) {
+            const data = JSON.parse(fs.readFileSync(mainManifestPath, "utf8"));
+            return { projectRoot: mainRepoRoot, manifestPath: mainManifestPath, data };
+          }
+        } catch {
+          return { projectRoot: mainRepoRoot, manifestPath: mainManifestPath, data: null };
+        }
       }
     }
     const parent = path.dirname(dir);

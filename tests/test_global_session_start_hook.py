@@ -240,6 +240,8 @@ def test_legacy_manifest_emits_upgrade_notice_and_writes_zero_files(tmp_path: Pa
 
 
 def test_v2_manifest_does_not_emit_upgrade_notice(tmp_path: Path) -> None:
+    from agent_hub import __version__
+
     fake_home = tmp_path / "home"
     _write_global_config(fake_home, {"install_mode": "project_only"})
 
@@ -251,6 +253,7 @@ def test_v2_manifest_does_not_emit_upgrade_notice(tmp_path: Path) -> None:
         json.dumps(
             {
                 "schema_version": 2,
+                "partispanya_version": __version__,
                 "name": "modern-repo",
                 "tier": "small",
                 "preset": "solo",
@@ -261,6 +264,9 @@ def test_v2_manifest_does_not_emit_upgrade_notice(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     (hub / "STATE.md").write_text("# STATE\n- Ready\n", encoding="utf-8")
+    graph_dir = repo / "graphify-out"
+    graph_dir.mkdir(parents=True)
+    (graph_dir / "graph.json").write_text(json.dumps({"nodes": [], "links": []}), encoding="utf-8")
     before_tree = _snapshot_tree(repo)
 
     proc = _run_session_start({"cwd": str(repo)}, fake_home)

@@ -115,8 +115,8 @@ def compute_net_roi(
     path = Path(log_path) if log_path is not None else get_telemetry_log_path()
     entries = _iter_jsonl(path)
     if project_root is not None and str(project_root).strip():
-        target_norm = _norm_project_root(project_root)
-        entries = [e for e in entries if _matches_project_root(e, target_norm, require_present=True)]
+        target_str = str(project_root).strip()
+        entries = [e for e in entries if entry_matches_project(e, target_str)]
 
     gross_saved_chars = 0
     refetch_chars = 0

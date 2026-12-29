@@ -612,6 +612,15 @@ def build_session_start_briefing(root: str | Path | None = None) -> str:
     if arch_snippet:
         sections.append("## Architecture Digest (arch.md, first 18 lines)\n" + arch_snippet)
     sections.append("\n".join(directive_parts))
+    try:
+        from agent_hub.project_graph import check_project_drift
+
+        drift = check_project_drift(root_path)
+        nudge = str(drift.get("nudge") or "").strip()
+        if nudge:
+            sections.append(nudge)
+    except Exception:
+        pass
     return "\n\n".join(s for s in sections if s.strip()) + "\n"
 
 

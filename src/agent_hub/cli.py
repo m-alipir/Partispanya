@@ -38,7 +38,7 @@ from agent_hub.config import (
     validate_max_workers,
 )
 from agent_hub.doctor import run_doctor
-from agent_hub.project_graph import init_project
+from agent_hub.project_graph import init_project, upgrade_all_projects
 from agent_hub.state_manager import (
     load_state,
     prepare_handoff,
@@ -374,6 +374,27 @@ def _cmd_mode(args: argparse.Namespace) -> int:
 
 def _cmd_upgrade(args: argparse.Namespace) -> int:
     local_only_opt: bool | None = True if args.local_only else None
+    if getattr(args, "all", False):
+        summary = upgrade_all_projects(local_only=local_only_opt)
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0 if summary.get("ok", True) else 1
+        print(
+            f"Upgraded {summary['total_checked']} project(s) "
+            f"({summary['total_upgraded']} updated, {summary['pruned_count']} pruned)"
+        )
+        for item in summary.get("projects") or []:
+            if not item.get("ok", True):
+                print(f"  - {item['root']}: ERROR ({item.get('error', 'unknown')})")
+            elif item.get("upgraded"):
+                added = ", ".join(item.get("added_fields") or []) or "version"
+                print(f"  - {item['root']}: upgraded (added: {added})")
+            else:
+                print(f"  - {item['root']}: up to date")
+        if summary.get("pruned"):
+            print(f"  Pruned {summary['pruned_count']} missing/temp path(s).")
+        return 0 if summary.get("ok", True) else 1
+
     result = init_project(root=args.project, local_only=local_only_opt, upgrade=True)
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
@@ -1172,6 +1193,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_upgrade = sub.add_parser("upgrade", help="Non-destructively upgrade legacy .agent-hub/manifest.json files.")
     p_upgrade.add_argument("project", nargs="?", default=".", help="Project root directory (default: current directory).")
+    p_upgrade.add_argument(
+        "--all",
+        action="store_true",
+        help="Upgrade all existing projects in ~/.agent-hub/projects.json and prune deleted/temp paths.",
+    )
     p_upgrade.add_argument(
         "--local-only",
         action="store_true",

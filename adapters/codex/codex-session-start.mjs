@@ -6,6 +6,29 @@ import os from "node:os";
 import path from "node:path";
 
 const ARCH_HEAD_LINES = 18;
+const PARTISPANYA_VERSION = "0.3.1";
+const DRIFT_CHECK_TTL_SECONDS = 24 * 60 * 60;
+const SOURCE_EXTENSIONS = new Set([
+  ".py",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".cs",
+  ".cpp",
+  ".c",
+  ".h",
+  ".hpp",
+  ".go",
+  ".rs",
+  ".java",
+  ".kt",
+  ".gd",
+  ".shader",
+  ".hlsl",
+]);
 const RESUMABLE_STATUSES = new Set(["in_progress", "pending", "ready"]);
 const TERMINAL_OR_PAUSED_STATUSES = new Set([
   "done",
@@ -347,6 +370,13 @@ function buildDirective(state, sessionStartMode) {
   return "Smart Auto-Continue: Working tree is clean and no resumable active task is recorded.";
 }
 
+function serializeJsonAscii(obj) {
+  return JSON.stringify(obj).replace(
+    /[\u0080-\uffff]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`
+  );
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) {
@@ -372,6 +402,186 @@ function hasRiskyApprovalConfig(projectRoot) {
   } catch {
     return false;
   }
+}
+
+function isGraphifyStale(projectRoot, graphMtimeMs) {
+  const candidates = ["src", "Assets", "app", "lib", "packages", "Scripts", "Source"]
+    .map((name) => path.join(projectRoot, name))
+    .filter((dir) => {
+      try {
+        return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    });
+  const roots = candidates.length > 0 ? candidates : [projectRoot];
+  const filterByExt = candidates.length === 0;
+  let visited = 0;
+
+  for (const startDir of roots) {
+    const stack = [{ dir: startDir, depth: 0 }];
+    const useExtFilter = filterByExt || path.basename(startDir) !== "src";
+    while (stack.length > 0 && visited < 400) {
+      const { dir, depth } = stack.pop();
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          if (
+            depth < 4 &&
+            !TIER_IGNORE_DIRS.has(entry.name) &&
+            entry.name !== "graphify-out" &&
+            entry.name !== ".agent-hub"
+          ) {
+            stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+          }
+        } else if (entry.isFile()) {
+          if (useExtFilter && !SOURCE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+            continue;
+          }
+          visited += 1;
+          try {
+            const st = fs.statSync(path.join(dir, entry.name));
+            if (st.mtimeMs > graphMtimeMs) return true;
+          } catch {
+            // ignore stat error
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasCodexJsMatcherIssue() {
+  const codexHome = (process.env.CODEX_HOME || "").trim() || path.join(os.homedir(), ".codex");
+  const hooksPath = path.join(codexHome, "hooks.json");
+  try {
+    if (!fs.existsSync(hooksPath) || !fs.statSync(hooksPath).isFile()) return false;
+  } catch {
+    return false;
+  }
+  const data = readJsonSafe(hooksPath);
+  const preTool = data && data.hooks && Array.isArray(data.hooks.PreToolUse) ? data.hooks.PreToolUse : [];
+  const hasJs = preTool.some(
+    (entry) => entry && typeof entry.matcher === "string" && /\bjs\b/.test(entry.matcher)
+  );
+  return !hasJs;
+}
+
+function checkProjectDrift(projectRoot, manifestJson, hasStateMd) {
+  const nowSec = Date.now() / 1000;
+  const manifestVer =
+    manifestJson && typeof manifestJson.partispanya_version === "string"
+      ? manifestJson.partispanya_version.trim()
+      : "";
+  const driftPath = path.join(getHubHome(), "drift_check.json");
+  const store = readJsonSafe(driftPath);
+  const projectsMap =
+    store && typeof store === "object" && store.projects && typeof store.projects === "object"
+      ? { ...store.projects }
+      : {};
+  const projectKey = normalizePath(projectRoot);
+  const prev = projectsMap[projectKey];
+  const lastChecked =
+    prev && typeof prev.last_checked_ts === "number" && Number.isFinite(prev.last_checked_ts)
+      ? prev.last_checked_ts
+      : null;
+
+  const versionMatches = Boolean(manifestVer && manifestVer === PARTISPANYA_VERSION);
+  const withinTtl = lastChecked !== null && nowSec - lastChecked >= 0 && nowSec - lastChecked < DRIFT_CHECK_TTL_SECONDS;
+  if (versionMatches && withinTtl) {
+    return { checked: false, issues: [], nudge: "" };
+  }
+
+  const issues = [];
+  const missing = [];
+  if (
+    !manifestJson ||
+    typeof manifestJson.schema_version !== "number" ||
+    !Number.isFinite(manifestJson.schema_version) ||
+    manifestJson.schema_version < 2
+  ) {
+    missing.push("schema_version");
+  }
+  if (!manifestVer) missing.push("partispanya_version");
+  if (!manifestJson || typeof manifestJson.preset !== "string" || !manifestJson.preset.trim()) {
+    missing.push("preset");
+  }
+  if (
+    !manifestJson ||
+    typeof manifestJson.session_start_mode !== "string" ||
+    !manifestJson.session_start_mode.trim()
+  ) {
+    missing.push("session_start_mode");
+  }
+  if (
+    !manifestJson ||
+    !manifestJson.role_policies ||
+    typeof manifestJson.role_policies !== "object" ||
+    Array.isArray(manifestJson.role_policies) ||
+    Object.keys(manifestJson.role_policies).length === 0
+  ) {
+    missing.push("role_policies");
+  }
+  if (missing.length > 0) {
+    issues.push(`manifest missing ${missing.join(", ")}`);
+  }
+  if (manifestVer && manifestVer !== PARTISPANYA_VERSION) {
+    issues.push(`manifest version ${manifestVer} != ${PARTISPANYA_VERSION}`);
+  }
+
+  const graphOutOverride = (process.env.GRAPHIFY_OUT || "").trim();
+  const graphDir = graphOutOverride
+    ? path.isAbsolute(graphOutOverride)
+      ? graphOutOverride
+      : path.join(projectRoot, graphOutOverride)
+    : path.join(projectRoot, "graphify-out");
+  const graphPath = path.join(graphDir, "graph.json");
+  try {
+    if (!fs.existsSync(graphPath) || !fs.statSync(graphPath).isFile()) {
+      issues.push("graphify missing");
+    } else if (isGraphifyStale(projectRoot, fs.statSync(graphPath).mtimeMs)) {
+      issues.push("graphify stale");
+    }
+  } catch {
+    issues.push("graphify missing");
+  }
+
+  if (!hasStateMd) {
+    issues.push("STATE.md missing");
+  }
+
+  if (hasCodexJsMatcherIssue()) {
+    issues.push("codex hooks.json missing js matcher");
+  }
+
+  projectsMap[projectKey] = {
+    last_checked_ts: nowSec,
+    partispanya_version: PARTISPANYA_VERSION,
+    manifest_version: manifestVer || null,
+    issues,
+  };
+  try {
+    fs.mkdirSync(path.dirname(driftPath), { recursive: true });
+    fs.writeFileSync(
+      driftPath,
+      `${JSON.stringify({ version: 1, projects: projectsMap }, null, 2)}\n`,
+      "utf8"
+    );
+  } catch {
+    // Drift cache persistence must never break session start.
+  }
+
+  const nudge =
+    issues.length > 0
+      ? `\u26a0\ufe0f Partispanya drift: ${issues.join(", ")} \u2014 run 'hub upgrade --all'`
+      : "";
+  return { checked: true, issues, nudge };
 }
 
 async function main() {
@@ -481,6 +691,7 @@ async function main() {
   const needsUpgrade = missingManifestFields.length > 0;
   const sessionStartMode = getSessionStartMode(manifestJson);
   const directive = buildDirective(stateJson, sessionStartMode);
+  const drift = checkProjectDrift(projectRoot, manifestJson, fs.existsSync(path.join(hubDir, "STATE.md")));
 
   const sections = [];
   if (updateSection) sections.push(updateSection);
@@ -514,6 +725,9 @@ async function main() {
       `Upgrade Notice: This repo uses an older .agent-hub/manifest.json schema (missing: ${missingManifestFields.join(", ")}). Mention to the user in one sentence that they can safely run \`hub upgrade\` (non-destructive) when convenient.`
     );
   }
+  if (drift.nudge) {
+    sections.push(drift.nudge);
+  }
   const additionalContext = sections.join("\n\n");
 
   const out = {
@@ -522,7 +736,7 @@ async function main() {
       additionalContext,
     },
   };
-  process.stdout.write(JSON.stringify(out));
+  process.stdout.write(serializeJsonAscii(out));
 
   appendLog({
     ts: new Date().toISOString(),
