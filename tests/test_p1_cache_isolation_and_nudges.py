@@ -466,6 +466,23 @@ def test_hub_read_ranged_cache_hit_isolation_and_truncation(tmp_path: Path, monk
     assert "[CACHE_HIT" not in t2["text"]
     assert "[TRUNCATED:" in t2["text"]
 
+    # A forced full range read must not turn the next capped read into a CACHE_HIT.
+    forced_long = cache_read.hub_read_file(
+        target, start_line=1, end_line=150, session_id="s-force-long", force_full=True,
+        project_root=proj, agent_id="a1", context_generation=0,
+    )
+    assert forced_long["cache_hit"] is False
+    assert "line_150 = 150" in forced_long["text"]
+
+    capped_after_force = cache_read.hub_read_file(
+        target, start_line=1, end_line=150, session_id="s-force-long",
+        project_root=proj, agent_id="a1", context_generation=0,
+    )
+    assert capped_after_force["cache_hit"] is False
+    assert capped_after_force["text"].count("\n") == 120
+    assert "[CACHE_HIT" not in capped_after_force["text"]
+    assert "[TRUNCATED:" in capped_after_force["text"]
+
     # 6. File change invalidates ranged cache and returns fresh content
     target.write_text(
         "\n".join(f"updated_{i} = {i}" for i in range(1, 201)),

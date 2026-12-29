@@ -391,7 +391,12 @@ def hub_read_file(
 
         with ReadCache() as cache:
             existing = None if force_full else cache.get_entry(cache_key, range_key)
-            if existing is not None and existing.sha256 == sha256 and existing.full_seen == 1:
+            if (
+                not is_truncated
+                and existing is not None
+                and existing.sha256 == sha256
+                and existing.full_seen == 1
+            ):
                 return _build_cache_hit_result(
                     cache,
                     cache_key,
