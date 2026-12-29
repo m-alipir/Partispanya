@@ -355,6 +355,25 @@ async function readStdin() {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+function hasRiskyApprovalConfig(projectRoot) {
+  try {
+    const cfgPath = path.join(projectRoot, ".codex", "config.toml");
+    if (!fs.existsSync(cfgPath) || !fs.statSync(cfgPath).isFile()) return false;
+    const raw = fs.readFileSync(cfgPath, "utf8");
+    const activeLines = raw
+      .split(/\r?\n/)
+      .map((ln) => ln.replace(/#(?=(?:[^"']*["'][^"']*["'])*[^"']*$).*$/, "").trim())
+      .filter(Boolean);
+    const joined = activeLines.join("\n");
+    const hasOnRequest = /(?:^|\n)\s*approval_policy\s*=\s*["']on-request["']\s*(?=$|\n)/i.test(joined);
+    if (!hasOnRequest) return false;
+    const hasUserReviewer = /(?:^|\n)\s*approvals_reviewer\s*=\s*["']user["']\s*(?=$|\n)/i.test(joined);
+    return !hasUserReviewer;
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   const startMs = Date.now();
   if (process.env.PARTISPANYA_DISABLED === "1") return;
@@ -477,6 +496,19 @@ async function main() {
       '`hub_project(action="arch"|"query")` (repo summary or graph query), ' +
       "`hub_raw` (recover §ref:...§ output)."
   );
+  if (manifestJson?.is_game_project === true) {
+    sections.push(
+      "## Unity Guardrails\n" +
+        "- Run Unity `-batchmode` synchronously via `hub_exec` (never poll Unity processes/logs in sleep loops).\n" +
+        "- Never copy `Library/DataStore` or read large Unity YAML unbounded; save temp `.png`/`.wav` artifacts under `.omo/tmp/`."
+    );
+  }
+  if (hasRiskyApprovalConfig(projectRoot)) {
+    sections.push(
+      "## Permission Warning\n" +
+        "`.codex/config.toml` sets `approval_policy = \"on-request\"` without `approvals_reviewer = \"user\"`; `codex-auto-review` Guardian may multiply token burn."
+    );
+  }
   if (needsUpgrade) {
     sections.push(
       `Upgrade Notice: This repo uses an older .agent-hub/manifest.json schema (missing: ${missingManifestFields.join(", ")}). Mention to the user in one sentence that they can safely run \`hub upgrade\` (non-destructive) when convenient.`

@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const READ_MAX_BYTES = 16 * 1024; // 16 KB
 
@@ -23,7 +24,9 @@ export const HARD_QUOTA_LIMIT = 100000;
 export const MARATHON_TTL_MINUTES = 45;
 const ROLLOUT_HEAD_BYTES = 16 * 1024;
 const ROLLOUT_TAIL_BYTES = 64 * 1024;
+const ROLLOUT_TAIL_RETRY_BYTES = 4 * 1024 * 1024;
 const ROLLOUT_MAX_SCAN_FILES = 40;
+const UNITY_YAML_MAX_BYTES = 4 * 1024;
 const STATE_MD_PATH_RE =
   /(?:^|[\s"'`=/\\])(?:\.agent-hub[\\/]STATE\.md|(?:\.agent-hub[\\/])?HANDOFF\.md)(?=$|[\s"'`);,|&])/i;
 const QUOTA_RECOVERY_TOOL_RE =
@@ -78,6 +81,18 @@ const LINE_LIMIT_PIPE_RE = /^(?:select(?:-object)?\b[^|]*\s-(?:first|last)\s+\d+
 const DOWNLOAD_CMD_RE = /^(?:curl(?:\.exe)?|invoke-webrequest|iwr)(?=\s|$)/i;
 const DOWNLOAD_OUTFILE_RE = /(?:^|\s)(?:-o\b|--output\b|-outfile\b|-O\b|--remote-name\b|-I\b|--head\b)/i;
 const MEDIA_EXT_RE = /\.(?:ts|mp4|m4s|m4a|mkv|mov|webm|ogg|opus|mp3|wav|flac|aac|png|jpe?g|webp|gif|avif|bmp|ico|pdf|zip|bin)(?:[?#][^\s"']*)?(?=$|[\s"'])/i;
+const UNITY_COPY_CMD_RE = /^(?:copy-item|cpi|cp|copy|robocopy|xcopy)(?=\s|$)/i;
+const UNITY_LIBRARY_CACHE_RE = /(?:Library[\\/](?:DataStore|PackageCache|PlayerDataCache|ArtifactDB|SourceAssetDB)|UDSData_)/i;
+const UNITY_PROC_RE = /\b(?:Unity|UnityShaderCompiler)\b/i;
+const UNITY_PROC_QUERY_RE = /\b(?:Get-Process|Get-CimInstance|Get-WmiObject|tasklist|pgrep|ps)\b/i;
+const UNITY_LOOP_OR_TAIL_RE = /\b(?:while|for|foreach|until)\b|(?:^|\s)-(?:wait|tail)\b|\btail\s+-f\b/i;
+const UNITY_POLL_LOG_RE = /\b(?:while|for|foreach|until)\b|(?:^|\s)-wait\b|\btail\s+-f\b/i;
+const UNITY_SLEEP_RE = /\b(?:Start-Sleep|sleep|timeout(?:\.exe)?\s+\/t)\b/i;
+const UNITY_LOG_TAIL_RE = /\b(?:Editor\.log|Unity[^\\/\s]*\.log)\b/i;
+const UNITY_YAML_EXT_RE = /\.(?:unity|prefab|asset|mat|meta)$/i;
+const B64_ENCODE_RE = /\b(?:b64encode|ToBase64String)\b/i;
+const B64_MEDIA_HINT_RE = /\b(?:image|audio|png|jpe?g|webp|wav|mp3|ogg|flac)\b|data:(?:image|audio)\//i;
+const B64_FILE_WRITE_HINT_RE = /\b(?:WriteAllText|WriteAllBytes|write_text|write_bytes|writeFileSync|Set-Content|Out-File)\b|\.write\s*\(|open\s*\([^)]*['"][wa]|\.omo[\\/]tmp\b/i;
 
 const MAX_UNWRAP_DEPTH = 4;
 const SHELL_WRAPPER_RE =
@@ -360,18 +375,22 @@ function extractReadTarget(rawStage) {
   return null;
 }
 
-/**
- * Returns true if the given path points to an existing regular file > READ_MAX_BYTES.
- */
-function isLargeFile(target, cwd) {
+function isFileLargerThan(target, cwd, maxBytes) {
   if (!target || /[*?]/.test(target)) return false;
   try {
     const resolved = path.isAbsolute(target) ? target : path.resolve(cwd || process.cwd(), target);
     const stat = fs.statSync(resolved);
-    return stat.isFile() && stat.size > READ_MAX_BYTES;
+    return stat.isFile() && stat.size > maxBytes;
   } catch {
     return false;
   }
+}
+
+/**
+ * Returns true if the given path points to an existing regular file > READ_MAX_BYTES.
+ */
+function isLargeFile(target, cwd) {
+  return isFileLargerThan(target, cwd, READ_MAX_BYTES);
 }
 
 function normalizeModelList(value, fallback) {
@@ -761,46 +780,58 @@ function readRolloutHeadMeta(filePath, fileSize) {
   return null;
 }
 
+function scanRolloutTailSlice(fd, fileSize, maxTailBytes) {
+  const readSize = Math.min(fileSize, maxTailBytes);
+  const offset = Math.max(0, fileSize - readSize);
+  const buf = Buffer.alloc(readSize);
+  fs.readSync(fd, buf, 0, readSize, offset);
+  const lines = buf.toString("utf8").split(/\r?\n/);
+  if (offset > 0 && lines.length > 0) lines.shift();
+  let sessionTokens = null;
+  let model = "";
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (!rec || typeof rec !== "object") continue;
+    const p = rec.payload && typeof rec.payload === "object" ? rec.payload : null;
+    if (sessionTokens === null && p && p.type === "token_count") {
+      const inputTok = p.info && p.info.last_token_usage
+        ? parseFiniteNumber(p.info.last_token_usage.input_tokens)
+        : null;
+      if (inputTok !== null && inputTok > 0) {
+        sessionTokens = inputTok;
+      }
+    }
+    if (!model) {
+      const m = rec.model || (p && (p.model || p.model_name));
+      if (typeof m === "string" && m.trim()) {
+        model = m.trim();
+      }
+    }
+    if (sessionTokens !== null && model) break;
+  }
+  return { sessionTokens, model };
+}
+
 function readRolloutTailUsage(filePath, fileSize) {
   let fd;
   try {
     fd = fs.openSync(filePath, "r");
-    const readSize = Math.min(fileSize, ROLLOUT_TAIL_BYTES);
-    const offset = Math.max(0, fileSize - readSize);
-    const buf = Buffer.alloc(readSize);
-    fs.readSync(fd, buf, 0, readSize, offset);
-    const lines = buf.toString("utf8").split(/\r?\n/);
-    if (offset > 0 && lines.length > 0) lines.shift();
-    let sessionTokens = null;
-    let model = "";
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i];
-      if (!line.trim()) continue;
-      let rec;
-      try {
-        rec = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (!rec || typeof rec !== "object") continue;
-      const p = rec.payload && typeof rec.payload === "object" ? rec.payload : null;
-      if (sessionTokens === null && p && p.type === "token_count") {
-        const inputTok = p.info && p.info.last_token_usage
-          ? parseFiniteNumber(p.info.last_token_usage.input_tokens)
-          : null;
-        if (inputTok !== null && inputTok > 0) {
-          sessionTokens = inputTok;
-        }
-      }
-      if (!model) {
-        const m = rec.model || (p && (p.model || p.model_name));
-        if (typeof m === "string" && m.trim()) {
-          model = m.trim();
-        }
-      }
-      if (sessionTokens !== null && model) break;
+    const first = scanRolloutTailSlice(fd, fileSize, ROLLOUT_TAIL_BYTES);
+    if (first.sessionTokens === null && fileSize > ROLLOUT_TAIL_BYTES) {
+      const retry = scanRolloutTailSlice(fd, fileSize, ROLLOUT_TAIL_RETRY_BYTES);
+      return {
+        sessionTokens: retry.sessionTokens ?? first.sessionTokens,
+        model: retry.model || first.model,
+      };
     }
-    return { sessionTokens, model };
+    return first;
   } catch {
     return { sessionTokens: null, model: "" };
   } finally {
@@ -815,14 +846,40 @@ function readRolloutTailUsage(filePath, fileSize) {
 }
 
 /**
+ * Resolves the active Codex sessions directory with multi-profile auto-discovery:
+ * 1) CODEX_SESSIONS_DIR
+ * 2) CODEX_HOME/sessions
+ * 3) Hook-relative ../sessions (if directory exists, e.g. .codex-plus2/hooks -> .codex-plus2/sessions)
+ * 4) ~/.codex/sessions
+ */
+export function resolveCodexSessionsDir() {
+  const envSessions = (process.env.CODEX_SESSIONS_DIR || "").trim();
+  if (envSessions) {
+    return path.resolve(envSessions);
+  }
+  const envHome = (process.env.CODEX_HOME || "").trim();
+  if (envHome) {
+    return path.join(path.resolve(envHome), "sessions");
+  }
+  try {
+    const hookDir = path.dirname(fileURLToPath(import.meta.url));
+    const hookRelative = path.resolve(hookDir, "..", "sessions");
+    if (fs.existsSync(hookRelative) && fs.statSync(hookRelative).isDirectory()) {
+      return hookRelative;
+    }
+  } catch {
+    // Ignore filesystem errors during hook-relative discovery.
+  }
+  return path.join(os.homedir(), ".codex", "sessions");
+}
+
+/**
  * Reads latest last_token_usage.input_tokens (and model if present) from the active
- * Codex rollout JSONL under ~/.codex/sessions/ using a fast head+tail read.
+ * Codex rollout JSONL using a fast head+tail read.
  */
 export function readCodexRolloutMeta({ cwd = "", sessionId = "" } = {}) {
   const empty = { sessionTokens: null, model: "", sessionId: null, rolloutPath: null };
-  const sessionsDir = process.env.CODEX_SESSIONS_DIR
-    ? path.resolve(process.env.CODEX_SESSIONS_DIR)
-    : path.join(os.homedir(), ".codex", "sessions");
+  const sessionsDir = resolveCodexSessionsDir();
   try {
     if (!fs.existsSync(sessionsDir)) return empty;
   } catch {
@@ -1479,6 +1536,37 @@ export function evaluateShellCommand(command, options = {}) {
   const stripped = stripQuotedLiterals(effectiveCommand);
   const segments = splitSegments(stripped);
 
+  // Unity Pack Rule (b): Block polling loops checking Unity processes/logs
+  if (
+    (UNITY_PROC_RE.test(effectiveCommand) &&
+      ((UNITY_PROC_QUERY_RE.test(effectiveCommand) &&
+        (UNITY_LOOP_OR_TAIL_RE.test(effectiveCommand) || UNITY_SLEEP_RE.test(effectiveCommand))) ||
+        UNITY_SLEEP_RE.test(effectiveCommand))) ||
+    (UNITY_POLL_LOG_RE.test(effectiveCommand) && UNITY_LOG_TAIL_RE.test(effectiveCommand))
+  ) {
+    return {
+      blocked: true,
+      rule: "unity-polling-loop",
+      reason:
+        "Blocked Unity process/log polling loop. Run Unity -batchmode synchronously via MCP `hub_exec` or use `Wait-Process` instead.",
+    };
+  }
+
+  // Unity Pack Rule (d): Block shell commands dumping base64-encoded images/audio to stdout
+  if (
+    B64_ENCODE_RE.test(effectiveCommand) &&
+    B64_MEDIA_HINT_RE.test(effectiveCommand) &&
+    !REDIRECT_WRITE_RE.test(stripped) &&
+    !B64_FILE_WRITE_HINT_RE.test(effectiveCommand)
+  ) {
+    return {
+      blocked: true,
+      rule: "base64-media-stdout",
+      reason:
+        "Blocked dumping base64-encoded image/audio directly to stdout. Write artifacts to `.omo/tmp/` files instead.",
+    };
+  }
+
   // Rule 2: Block Start-Sleep / sleep / timeout /t polling loops or waits
   for (const seg of segments) {
     if (SLEEP_CMD_RE.test(seg) || TIMEOUT_T_RE.test(seg)) {
@@ -1524,12 +1612,20 @@ export function evaluateShellCommand(command, options = {}) {
       const stageStripped = stripQuotedLiterals(stage);
       const downstream = stages.slice(i + 1).map((s) => stripQuotedLiterals(s));
 
-      // Rule 4 (a): Block unbounded Get-Content/gc/type/cat on files > 16KB
+      // Rule 4 (a): Block unbounded Get-Content/gc/type/cat on Unity YAML (>4KB) or general files (>16KB)
       if (READ_CMD_RE.test(stageStripped)) {
         const hasInlineLimit = LINE_LIMIT_INLINE_RE.test(stageStripped);
         const hasPipeLimit = downstream.some((s) => LINE_LIMIT_PIPE_RE.test(s));
         if (!hasInlineLimit && !hasPipeLimit) {
           const target = extractReadTarget(stage);
+          if (target && UNITY_YAML_EXT_RE.test(target) && isFileLargerThan(target, cwd, UNITY_YAML_MAX_BYTES)) {
+            return {
+              blocked: true,
+              rule: "unity-large-yaml-read",
+              reason:
+                `Blocked unbounded read of Unity YAML file (>4KB): ${target}. Prefer MCP \`hub_search\` or ranged \`hub_read\` (start_line/end_line).`,
+            };
+          }
           if (isLargeFile(target, cwd)) {
             return {
               blocked: true,
@@ -1539,6 +1635,16 @@ export function evaluateShellCommand(command, options = {}) {
             };
           }
         }
+      }
+
+      // Unity Pack Rule (a): Block copying Unity Library cache/DataStore directories
+      if (UNITY_COPY_CMD_RE.test(stageStripped) && UNITY_LIBRARY_CACHE_RE.test(stage)) {
+        return {
+          blocked: true,
+          rule: "unity-library-copy",
+          reason:
+            "Blocked copying Unity Library cache/DataStore artifacts (Library/DataStore, PackageCache, PlayerDataCache, ArtifactDB, SourceAssetDB, UDSData_).",
+        };
       }
 
       // Rule 5 (b): Block raw rg without -m / --max-count / Select-Object -First

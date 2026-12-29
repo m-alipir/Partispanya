@@ -45,7 +45,7 @@ def test_tier_preset_caps_and_default_user_hard_limits(tmp_path: Path) -> None:
     cfg = detect_project_tier(game_dir)
     assert cfg.is_game_project is True
     assert cfg.tier == "large"
-    assert cfg.limits.max_parallel_workers_cap == 10
+    assert cfg.limits.max_parallel_workers_cap == 3
 
 
 def test_sync_project_codex_concurrency_preserves_toml_and_validates(tmp_path: Path) -> None:

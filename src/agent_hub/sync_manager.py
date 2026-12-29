@@ -49,7 +49,7 @@ _CODEX_HEAVY_MODEL_RE = re.compile(
 )
 _CODEX_HOOK_MATCHER = (
     "Bash|shell|exec|exec_command|powershell|shell_command|write_stdin"
-    "|js_repl|node_repl|mcp__node_repl|spawn_agent"
+    "|js_repl|node_repl|mcp__node_repl|spawn_agent|send_message|wait_agent"
     "|apply_patch|write_file|edit_file"
 )
 CODEX_HOOK_FILES: tuple[str, ...] = (
@@ -58,6 +58,7 @@ CODEX_HOOK_FILES: tuple[str, ...] = (
     "codex-session-start.mjs",
     "codex-stop.mjs",
 )
+_CODEX_PROFILE_MARKER_FILES: tuple[str, ...] = ("config.toml", "auth.json", "hooks.json")
 
 _CODEX_OPT_BEGIN = "# >>> agent-hub optimized plugins >>>"
 _CODEX_OPT_END = "# <<< agent-hub optimized plugins <<<"
@@ -74,6 +75,69 @@ _DEFAULT_AGENTS_MD_SNIPPET = """## Partispanya (agent-hub) Kuralları
 """
 
 
+def discover_codex_profiles(
+    home: Path | str | None = None,
+    codex_home: Path | str | None = None,
+    extra_dirs: Sequence[Path | str] | None = None,
+) -> list[Path]:
+    """Discover Codex profile dirs across extra_dirs, env vars, home/.codex, and home/.codex-*."""
+    resolved_home = Path(home).expanduser() if home is not None else Path.home()
+    seen: set[str] = set()
+    profiles: list[Path] = []
+
+    def _add(raw_dir: Path | str | None) -> None:
+        if raw_dir is None:
+            return
+        raw_str = str(raw_dir).strip()
+        if not raw_str:
+            return
+        p = Path(raw_str).expanduser()
+        try:
+            norm = os.path.normcase(str(p.resolve()))
+        except OSError:
+            norm = os.path.normcase(os.path.abspath(str(p)))
+        if norm in seen:
+            return
+        seen.add(norm)
+        profiles.append(p)
+
+    if extra_dirs:
+        for entry in extra_dirs:
+            _add(entry)
+
+    env_homes = os.environ.get("PARTISPANYA_CODEX_HOMES", "").strip()
+    if env_homes:
+        for part in env_homes.split(os.pathsep):
+            _add(part)
+
+    effective_codex_home = (
+        str(codex_home).strip()
+        if codex_home is not None
+        else os.environ.get("CODEX_HOME", "").strip()
+    )
+    if effective_codex_home:
+        _add(effective_codex_home)
+
+    default_codex = resolved_home / ".codex"
+    if default_codex.is_dir():
+        _add(default_codex)
+
+    try:
+        siblings = sorted(resolved_home.glob(".codex-*"), key=lambda p: p.name.lower())
+    except OSError:
+        siblings = []
+    for candidate in siblings:
+        if not candidate.is_dir():
+            continue
+        has_marker = any((candidate / fname).is_file() for fname in _CODEX_PROFILE_MARKER_FILES) or (
+            (candidate / "sessions").is_dir()
+        )
+        if has_marker:
+            _add(candidate)
+
+    return profiles
+
+
 @dataclass(frozen=True)
 class SyncTargets:
     """Injectable target directories for sync operations."""
@@ -84,12 +148,14 @@ class SyncTargets:
     adapters_dir: Path | None = None
     python_executable: str | None = None
     claude_dir: Path | None = None
+    codex_dirs: tuple[Path, ...] = ()
 
     @classmethod
     def default(cls) -> "SyncTargets":
         home = Path.home()
         codex_env = os.environ.get("CODEX_HOME", "").strip()
         codex_dir = Path(codex_env).expanduser() if codex_env else (home / ".codex")
+        discovered_codex = tuple(discover_codex_profiles(home=home, codex_home=codex_env or None))
         claude_env = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
         claude_dir = Path(claude_env).expanduser() if claude_env else (home / ".claude")
         ag_config_dir = home / ".gemini" / "config"
@@ -101,7 +167,12 @@ class SyncTargets:
             adapters_dir=_default_adapters_dir(),
             python_executable=sys.executable,
             claude_dir=claude_dir,
+            codex_dirs=discovered_codex,
         )
+
+    @property
+    def all_codex_dirs(self) -> tuple[Path, ...]:
+        return self.codex_dirs if self.codex_dirs else (self.codex_dir,)
 
     @property
     def resolved_adapters_dir(self) -> Path:
@@ -161,6 +232,7 @@ class _PlannedWrite:
     new_bytes: bytes
     is_binary: bool = False
     managed_keys: tuple[tuple[str, ...], ...] = ()
+    profile_name: str | None = None
 
 
 def _default_adapters_dir() -> Path:
@@ -181,6 +253,12 @@ def _coerce_targets(targets: SyncTargets | Mapping[str, Any] | None) -> SyncTarg
     if isinstance(targets, SyncTargets):
         return targets
     defaults = SyncTargets.default()
+    if "codex_dirs" in targets and targets["codex_dirs"] is not None:
+        codex_dirs = tuple(Path(p) for p in targets["codex_dirs"])
+    elif "codex_dir" in targets:
+        codex_dirs = ()
+    else:
+        codex_dirs = defaults.codex_dirs
     return SyncTargets(
         codex_dir=Path(targets["codex_dir"]) if "codex_dir" in targets else defaults.codex_dir,
         antigravity_dir=(
@@ -202,6 +280,7 @@ def _coerce_targets(targets: SyncTargets | Mapping[str, Any] | None) -> SyncTarg
             if targets.get("claude_dir") is not None
             else defaults.claude_dir
         ),
+        codex_dirs=codex_dirs,
     )
 
 
@@ -837,49 +916,62 @@ def _plan_writes(
     py_exe = targets.resolved_python
 
     if "codex" in agents:
-        cfg_path = targets.codex_config_path
-        existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
-        updated = _update_codex_toml(
-            existing,
-            profile=profile,
-            python_executable=py_exe,
-            allow_model_downgrade=allow_model_downgrade,
-            allow_plugin_disable=allow_plugin_disable,
-        )
-        planned.append(
-            _PlannedWrite(
-                agent="codex",
-                target_path=cfg_path,
-                new_bytes=updated.encode("utf-8"),
-            )
-        )
         adapters_codex = targets.resolved_adapters_dir / "codex"
+        template_bytes: dict[str, bytes] = {}
         for filename in CODEX_HOOK_FILES:
             src = adapters_codex / filename
             if not src.is_file():
                 raise FileNotFoundError(f"Missing Codex adapter template: {src}")
+            template_bytes[filename] = src.read_bytes()
+
+        codex_targets = targets.all_codex_dirs
+        multi_codex = len(codex_targets) > 1
+        for cdir in codex_targets:
+            profile_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", cdir.name).strip("_") or "codex"
+            p_name = profile_tag if multi_codex else None
+            cfg_path = cdir / "config.toml"
+            hooks_dir = cdir / "hooks"
+            hooks_json_path = cdir / "hooks.json"
+
+            existing = cfg_path.read_text(encoding="utf-8") if cfg_path.is_file() else ""
+            updated = _update_codex_toml(
+                existing,
+                profile=profile,
+                python_executable=py_exe,
+                allow_model_downgrade=allow_model_downgrade,
+                allow_plugin_disable=allow_plugin_disable,
+            )
             planned.append(
                 _PlannedWrite(
                     agent="codex",
-                    target_path=targets.codex_hooks_dir / filename,
-                    new_bytes=src.read_bytes(),
+                    target_path=cfg_path,
+                    new_bytes=updated.encode("utf-8"),
+                    profile_name=p_name,
                 )
             )
-        hooks_json_updated = _update_codex_hooks_json(
-            targets.codex_hooks_json_path, targets.codex_hooks_dir
-        )
-        planned.append(
-            _PlannedWrite(
-                agent="codex",
-                target_path=targets.codex_hooks_json_path,
-                new_bytes=hooks_json_updated.encode("utf-8"),
-                managed_keys=(
-                    ("hooks", "PreToolUse"),
-                    ("hooks", "SessionStart"),
-                    ("hooks", "Stop"),
-                ),
+            for filename in CODEX_HOOK_FILES:
+                planned.append(
+                    _PlannedWrite(
+                        agent="codex",
+                        target_path=hooks_dir / filename,
+                        new_bytes=template_bytes[filename],
+                        profile_name=p_name,
+                    )
+                )
+            hooks_json_updated = _update_codex_hooks_json(hooks_json_path, hooks_dir)
+            planned.append(
+                _PlannedWrite(
+                    agent="codex",
+                    target_path=hooks_json_path,
+                    new_bytes=hooks_json_updated.encode("utf-8"),
+                    managed_keys=(
+                        ("hooks", "PreToolUse"),
+                        ("hooks", "SessionStart"),
+                        ("hooks", "Stop"),
+                    ),
+                    profile_name=p_name,
+                )
             )
-        )
 
     if "antigravity" in agents:
         ag_path = targets.antigravity_mcp_config_path
@@ -1033,6 +1125,7 @@ def _agent_status(agent: str, targets: SyncTargets, profile: str) -> dict[str, A
     if agent == "codex":
         info["config_path"] = str(targets.codex_config_path)
         info["hooks_dir"] = str(targets.codex_hooks_dir)
+        info["profiles"] = [str(p) for p in targets.all_codex_dirs]
     elif agent == "antigravity":
         info["config_path"] = str(targets.antigravity_mcp_config_path)
         info["hooks_json_path"] = str(targets.antigravity_hooks_json_path)
@@ -1213,7 +1306,10 @@ def apply_sync(
         existed = write.target_path.is_file()
         if existed:
             old_bytes = write.target_path.read_bytes()
-            backup_relpath: str | None = f"{idx:03d}_{write.target_path.name}.bak"
+            if write.profile_name:
+                backup_relpath: str | None = f"{idx:03d}_{write.profile_name}_{write.target_path.name}.bak"
+            else:
+                backup_relpath = f"{idx:03d}_{write.target_path.name}.bak"
             (backup_dir / backup_relpath).write_bytes(old_bytes)
             sha_before: str | None = _sha256_bytes(old_bytes)
         else:

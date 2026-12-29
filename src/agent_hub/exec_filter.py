@@ -548,6 +548,74 @@ _INSTALL_NOISE_RE = re.compile(
 )
 _MSBUILD_WARN_RE = re.compile(r"\bwarning\s+(CS\d+|MSB\d+|NU\d+)\b", re.I)
 _MSBUILD_ERR_RE = re.compile(r"\berror\s+(CS\d+|MSB\d+|NU\d+)\b|\bBuild FAILED\b|\bBuild succeeded\b", re.I)
+_UNITY_CMD_RE = re.compile(r"(?:\bUnity(?:\.exe)?\b|\bunity-editor\b|-batchmode\b)", re.I)
+_UNITY_SIG_RE = re.compile(r"(?:AssetDatabase|UnityShaderCompiler|DisplayProgressbar|RefreshInfo:)")
+_UNITY_CS_ERR_RE = re.compile(r"\berror\s+CS\d+\b", re.I)
+_UNITY_EXC_RE = re.compile(
+    r"(?:\b[A-Za-z_]*Exception:|NullReferenceException|AssertionException|\bUnhandled exception\b)"
+)
+_UNITY_OUTCOME_RE = re.compile(
+    r"(?:\b(?:PASS|FAIL|FAILED|PASSED)\b|TAMAM:|\bHATA\b|SONUÇ|Build succeeded|Build failed|Build completed)",
+    re.I,
+)
+_MAX_UNITY_LINES = 40
+
+
+def _is_unity_command(command: str, output: str = "") -> bool:
+    """Detect Unity batchmode/editor commands or Unity log signatures."""
+    if command and _UNITY_CMD_RE.search(command):
+        return True
+    if output and _UNITY_SIG_RE.search(output):
+        return True
+    return False
+
+
+def _compress_unity_output(output: str) -> str:
+    """Compress verbose Unity batchmode/Editor logs while keeping errors, exceptions, and outcomes."""
+    lines = output.splitlines()
+    if not lines:
+        return output
+
+    kept: list[str] = []
+    seen: set[str] = set()
+    err_count = 0
+    exc_count = 0
+    outcome_count = 0
+
+    for line in lines:
+        s = line.strip()
+        if not s:
+            continue
+        is_err = bool(_UNITY_CS_ERR_RE.search(s))
+        is_exc = bool(_UNITY_EXC_RE.search(s))
+        is_outcome = bool(_UNITY_OUTCOME_RE.search(s))
+        if not (is_err or is_exc or is_outcome):
+            continue
+        if is_err:
+            err_count += 1
+        if is_exc:
+            exc_count += 1
+        if is_outcome:
+            outcome_count += 1
+        norm = _normalize_log_line(s)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        kept.append(_truncate_chars(s, 220))
+
+    header = (
+        f"[unity log summary: {len(lines)} lines | "
+        f"errors={err_count}, exceptions={exc_count}, outcomes={outcome_count}]"
+    )
+    if not kept:
+        summary_lines = [header, "(no CS errors, exceptions, or outcomes detected; use hub_raw for full log)"]
+        return _never_worse(output, "\n".join(summary_lines))
+
+    max_body = _MAX_UNITY_LINES - 2
+    result = [header, *kept[:max_body]]
+    if len(kept) > max_body:
+        result.append(f"... (+{len(kept) - max_body} more key lines; use hub_raw)")
+    return _never_worse(output, "\n".join(result))
 
 
 def _filter_install_output(output: str) -> str:
@@ -686,6 +754,9 @@ def compress_output(command: str, output: str) -> str:
         )
     ):
         return _analyze_logs(cleaned)
+
+    if _is_unity_command(command, cleaned):
+        return _compress_unity_output(cleaned)
 
     json_compacted = _filter_json_dump(cleaned)
     if json_compacted != cleaned:

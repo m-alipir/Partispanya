@@ -525,8 +525,12 @@ def test_e2e_8_live_hub_ui_server_and_endpoints(tmp_path: Path) -> None:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir(exist_ok=True)
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
     env["PYTHONPATH"] = str(REPO_ROOT / "src")
     env["AGENT_HUB_DISABLE_ONNX"] = "1"
 
@@ -858,8 +862,12 @@ def test_e2e_11_quoted_orchestrator_lock_and_antigravity_lifecycle_hooks(tmp_pat
         encoding="utf-8",
     )
 
+    fake_home = tmp_path / "fake_home"
+    fake_home.mkdir(exist_ok=True)
     env = os.environ.copy()
     env["AGENT_HUB_HOME"] = str(hub_home)
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
 
     def _run_codex(payload: dict[str, Any]) -> dict[str, Any] | None:
         proc = subprocess.run(

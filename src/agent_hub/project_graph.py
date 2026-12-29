@@ -252,23 +252,26 @@ def _apply_additive_manifest_defaults(manifest_data: dict[str, Any]) -> list[str
         added_fields.append("session_start_mode")
 
     tier_val = str(manifest_data.get("tier") or "small")
-    tier_preset = TIER_PRESETS.get(tier_val, TIER_PRESETS["small"])  # type: ignore[arg-type]
+    is_game = bool(manifest_data.get("is_game_project", False))
+    from agent_hub.config import resolve_default_workers_cap
+
+    default_cap = resolve_default_workers_cap(tier_val, is_game)
     raw_limits = manifest_data.get("limits")
     if isinstance(raw_limits, dict) and "max_parallel_workers_cap" not in raw_limits:
         updated_limits = dict(raw_limits)
-        updated_limits["max_parallel_workers_cap"] = tier_preset.max_parallel_workers_cap
+        updated_limits["max_parallel_workers_cap"] = default_cap
         manifest_data["limits"] = updated_limits
         added_fields.append("limits.max_parallel_workers_cap")
 
     raw_hard = manifest_data.get("user_hard_limits")
     if not isinstance(raw_hard, dict):
         manifest_data["user_hard_limits"] = {
-            "max_parallel_workers_cap": tier_preset.max_parallel_workers_cap,
+            "max_parallel_workers_cap": default_cap,
         }
         added_fields.append("user_hard_limits.max_parallel_workers_cap")
     elif "max_parallel_workers_cap" not in raw_hard:
         updated_hard = dict(raw_hard)
-        updated_hard["max_parallel_workers_cap"] = tier_preset.max_parallel_workers_cap
+        updated_hard["max_parallel_workers_cap"] = default_cap
         manifest_data["user_hard_limits"] = updated_hard
         added_fields.append("user_hard_limits.max_parallel_workers_cap")
 
@@ -416,8 +419,11 @@ def init_project(
 
     register_project(root_path)
 
+    from agent_hub.config import resolve_default_workers_cap
+
     resolved_tier = str(manifest_data.get("tier") or (detected.tier if detected else "small"))
-    default_cap = TIER_PRESETS.get(resolved_tier, TIER_PRESETS["small"]).max_parallel_workers_cap  # type: ignore[arg-type]
+    resolved_game = bool(manifest_data.get("is_game_project", detected.is_game_project if detected else False))
+    default_cap = resolve_default_workers_cap(resolved_tier, resolved_game)
     raw_hard = manifest_data.get("user_hard_limits") if isinstance(manifest_data.get("user_hard_limits"), dict) else {}
     raw_limits = manifest_data.get("limits") if isinstance(manifest_data.get("limits"), dict) else {}
     effective_cap = int(

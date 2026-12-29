@@ -209,15 +209,40 @@ def _probe_agent_config(
 
 def probe_agent_configs() -> dict[str, dict[str, Any]]:
     """Discover and inspect Codex, Claude, OpenCode, and Antigravity config dirs."""
+    from agent_hub.sync_manager import discover_codex_profiles
+
     codex_dir, codex_env = _resolve_codex_dir()
     claude_dir, claude_env = _resolve_claude_dir()
     opencode_dir, opencode_env = _resolve_opencode_dir()
     ag_dir, ag_env = _resolve_antigravity_dir()
 
+    codex_entry = _probe_agent_config(
+        "codex", codex_dir, ("config.toml", "hooks.json"), "CODEX_HOME", codex_env
+    )
+    codex_norm = os.path.normcase(str(codex_dir.expanduser()))
+    profiles: list[dict[str, Any]] = []
+    for pdir in discover_codex_profiles():
+        is_env_primary = codex_env and os.path.normcase(str(pdir.expanduser())) == codex_norm
+        p_probe = _probe_agent_config(
+            "codex",
+            pdir,
+            ("config.toml", "hooks.json", "auth.json"),
+            "CODEX_HOME" if is_env_primary else None,
+            is_env_primary,
+        )
+        profiles.append(
+            {
+                "path": p_probe["path"],
+                "status": p_probe["status"],
+                "files": p_probe["files"],
+                "version": p_probe["version"],
+                "hint": p_probe["hint"],
+            }
+        )
+    codex_entry["profiles"] = profiles
+
     return {
-        "codex": _probe_agent_config(
-            "codex", codex_dir, ("config.toml", "hooks.json"), "CODEX_HOME", codex_env
-        ),
+        "codex": codex_entry,
         "claude": _probe_agent_config(
             "claude", claude_dir, ("settings.json", "CLAUDE.md"), "CLAUDE_CONFIG_DIR", claude_env
         ),

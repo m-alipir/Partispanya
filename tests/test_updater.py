@@ -106,7 +106,7 @@ def test_run_self_update_dry_run_git_checkout(tmp_path: Path) -> None:
     ), patch.object(
         updater,
         "check_for_updates",
-        return_value={"current_version": __version__, "latest_version": "0.3.0", "update_available": True, "status": "ok"},
+        return_value={"current_version": __version__, "latest_version": "99.0.0", "update_available": True, "status": "ok"},
     ), patch.object(updater.subprocess, "run") as mock_run:
         res = updater.run_self_update(dry_run=True, project_root=tmp_path)
 
@@ -124,7 +124,7 @@ def test_run_self_update_dry_run_pip_install(tmp_path: Path) -> None:
     ), patch.object(
         updater,
         "check_for_updates",
-        return_value={"current_version": __version__, "latest_version": "0.3.0", "update_available": True, "status": "ok"},
+        return_value={"current_version": __version__, "latest_version": "99.0.0", "update_available": True, "status": "ok"},
     ), patch.object(updater.subprocess, "run") as mock_run:
         res = updater.run_self_update(dry_run=True, no_sync=True, project_root=tmp_path)
 
@@ -278,7 +278,7 @@ def test_run_self_update_emits_progress_and_commits_without_run_doctor(tmp_path:
     ), patch.object(
         updater,
         "check_for_updates",
-        return_value={"current_version": __version__, "latest_version": "0.3.0", "update_available": True, "status": "ok"},
+        return_value={"current_version": __version__, "latest_version": "99.0.0", "update_available": True, "status": "ok"},
     ), patch.object(
         updater.subprocess, "run", side_effect=_fake_run
     ), patch.object(

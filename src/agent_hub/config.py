@@ -216,6 +216,28 @@ SOURCE_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
+UNITY_YAML_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".unity",
+        ".prefab",
+        ".asset",
+        ".mat",
+        ".meta",
+        ".controller",
+        ".anim",
+    }
+)
+
+GAME_PROJECT_MAX_WORKERS_CAP = 3
+
+
+def resolve_default_workers_cap(tier: str, is_game_project: bool = False) -> int:
+    """Return default parallel worker cap, capped to 3 for Unity/game projects."""
+    preset = TIER_PRESETS.get(tier, TIER_PRESETS["small"])  # type: ignore[arg-type]
+    if is_game_project:
+        return min(preset.max_parallel_workers_cap, GAME_PROJECT_MAX_WORKERS_CAP)
+    return preset.max_parallel_workers_cap
+
 
 @dataclass(frozen=True)
 class TierLimits:
@@ -857,10 +879,22 @@ def detect_project_tier(root: str | Path) -> ProjectConfig:
                 if ext in SOURCE_EXTENSIONS:
                     source_count += 1
                     if source_count > 500:
+                        large_preset = TIER_PRESETS["large"]
+                        large_limits = (
+                            TierLimits(
+                                tier="large",
+                                read_max_lines=large_preset.read_max_lines,
+                                exec_max_chars=large_preset.exec_max_chars,
+                                search_max_chars=large_preset.search_max_chars,
+                                max_parallel_workers_cap=resolve_default_workers_cap("large", is_game_project),
+                            )
+                            if is_game_project
+                            else large_preset
+                        )
                         return ProjectConfig(
                             root=root_path,
                             tier="large",
-                            limits=TIER_PRESETS["large"],
+                            limits=large_limits,
                             source_file_count=source_count,
                             is_game_project=is_game_project,
                         )
@@ -872,10 +906,22 @@ def detect_project_tier(root: str | Path) -> ProjectConfig:
     else:
         tier = "small"
 
+    preset = TIER_PRESETS[tier]
+    limits = (
+        TierLimits(
+            tier=tier,
+            read_max_lines=preset.read_max_lines,
+            exec_max_chars=preset.exec_max_chars,
+            search_max_chars=preset.search_max_chars,
+            max_parallel_workers_cap=resolve_default_workers_cap(tier, is_game_project),
+        )
+        if is_game_project
+        else preset
+    )
     return ProjectConfig(
         root=root_path,
         tier=tier,
-        limits=TIER_PRESETS[tier],
+        limits=limits,
         source_file_count=source_count,
         is_game_project=is_game_project,
     )
@@ -931,17 +977,21 @@ def load_project_config(root: str | Path | None = None) -> ProjectConfig:
             if tier_val not in TIER_PRESETS:
                 tier_val = "small"
             tier: TierName = tier_val
+            is_game = bool(data.get("is_game_project", False))
             raw_limits = data.get("limits") or {}
             raw_hard = data.get("user_hard_limits") if isinstance(data.get("user_hard_limits"), dict) else {}
             preset = TIER_PRESETS[tier]
-            raw_cap = raw_limits.get(
-                "max_parallel_workers_cap",
-                raw_hard.get("max_parallel_workers_cap", preset.max_parallel_workers_cap),
-            )
+            default_cap = resolve_default_workers_cap(tier, is_game)
+            if "max_parallel_workers_cap" in raw_hard:
+                raw_cap = raw_hard["max_parallel_workers_cap"]
+            elif is_game:
+                raw_cap = default_cap
+            else:
+                raw_cap = raw_limits.get("max_parallel_workers_cap", default_cap)
             try:
                 cap_val = max(1, min(16, int(raw_cap)))
             except (TypeError, ValueError):
-                cap_val = preset.max_parallel_workers_cap
+                cap_val = default_cap
             limits = TierLimits(
                 tier=tier,
                 read_max_lines=int(raw_limits.get("read_max_lines", preset.read_max_lines)),
