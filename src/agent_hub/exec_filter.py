@@ -681,21 +681,97 @@ def _filter_msbuild_output(output: str) -> str:
     return _never_worse(output, "\n".join(kept))
 
 
-def _compact_json_node(node: Any, max_list: int = 20) -> Any:
-    if isinstance(node, list):
-        if len(node) > max_list:
-            head = [_compact_json_node(item, max_list=max_list) for item in node[:max_list]]
-            head.append(f"... (+{len(node) - max_list} more items; use hub_raw)")
-            return head
-        return [_compact_json_node(item, max_list=max_list) for item in node]
+def _infer_json_type(value: Any) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if isinstance(value, list):
+        return f"list[{len(value)}]"
+    if isinstance(value, dict):
+        return f"object({len(value)})"
+    return type(value).__name__
+
+
+def _infer_json_schema(node: Any, max_keys: int = 12) -> Any:
     if isinstance(node, dict):
-        return {k: _compact_json_node(v, max_list=max_list) for k, v in node.items()}
-    return node
+        schema: dict[str, str] = {}
+        items = list(node.items())
+        for k, v in items[:max_keys]:
+            key_str = str(k)
+            if isinstance(v, list) and v and all(isinstance(el, dict) for el in v[:5]):
+                elem_schema = _infer_json_schema(v, max_keys=8)
+                schema[key_str] = f"list[{len(v)}]->{json.dumps(elem_schema, ensure_ascii=False, separators=(',', ':'))}"
+            else:
+                schema[key_str] = _infer_json_type(v)
+        if len(items) > max_keys:
+            schema["..."] = f"+{len(items) - max_keys} keys"
+        return schema
+
+    if isinstance(node, list):
+        if not node:
+            return "empty"
+        sample = node[:10]
+        if all(isinstance(el, dict) for el in sample):
+            key_types: dict[str, list[str]] = {}
+            for el in sample:
+                for k, v in el.items():
+                    ks = str(k)
+                    t = _infer_json_type(v)
+                    bucket = key_types.setdefault(ks, [])
+                    if t not in bucket:
+                        bucket.append(t)
+            out: dict[str, str] = {}
+            keys_list = list(key_types.items())
+            for ks, types in keys_list[:max_keys]:
+                out[ks] = "|".join(types)
+            if len(keys_list) > max_keys:
+                out["..."] = f"+{len(keys_list) - max_keys} keys"
+            return out
+        elem_types: list[str] = []
+        for el in sample:
+            t = _infer_json_type(el)
+            if t not in elem_types:
+                elem_types.append(t)
+        return "|".join(elem_types)
+
+    return _infer_json_type(node)
+
+
+def _compact_json_sample(value: Any, max_str: int = 80, max_items: int = 3, depth: int = 0) -> Any:
+    if depth >= 3:
+        if isinstance(value, dict):
+            return f"{{...({len(value)} keys)}}"
+        if isinstance(value, list):
+            return f"[...({len(value)} items)]"
+    if isinstance(value, str):
+        return value if len(value) <= max_str else value[: max_str - 3] + "..."
+    if isinstance(value, list):
+        head = [_compact_json_sample(el, max_str=max_str, max_items=max_items, depth=depth + 1) for el in value[:max_items]]
+        if len(value) > max_items:
+            head.append(f"... (+{len(value) - max_items} more items)")
+        return head
+    if isinstance(value, dict):
+        items = list(value.items())
+        compacted = {
+            str(k): _compact_json_sample(v, max_str=max_str, max_items=max_items, depth=depth + 1)
+            for k, v in items[:10]
+        }
+        if len(items) > 10:
+            compacted["..."] = f"+{len(items) - 10} keys"
+        return compacted
+    return value
 
 
 def _filter_json_dump(output: str) -> str:
-    """Compact large pretty-printed JSON payloads and cap long arrays (>20 items)."""
-    if len(output) <= 2500 or len(output.splitlines()) <= 40:
+    """Emit a structural summary (counts, key->type schema, 3 samples, hub_raw hint) for large JSON."""
+    if len(output) <= 2500 and len(output.splitlines()) <= 40:
         return output
     stripped = output.strip()
     if not ((stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]"))):
@@ -704,8 +780,52 @@ def _filter_json_dump(output: str) -> str:
         parsed = json.loads(stripped)
     except Exception:
         return output
-    compacted = _compact_json_node(parsed, max_list=20)
-    rendered = json.dumps(compacted, ensure_ascii=False, separators=(",", ":"))
+
+    lines: list[str] = []
+    if isinstance(parsed, list):
+        schema = _infer_json_schema(parsed)
+        lines.append(f"[JSON_SUMMARY: root=array | items={len(parsed)}]")
+        lines.append(f"schema: {json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}")
+        lines.append("samples (first 3):")
+        for idx, entry in enumerate(parsed[:3]):
+            lines.append(
+                f"  [{idx}]: {json.dumps(_compact_json_sample(entry), ensure_ascii=False, separators=(',', ':'))}"
+            )
+        if len(parsed) > 3:
+            lines.append(f"  ... (+{len(parsed) - 3} more items; use hub_raw)")
+    elif isinstance(parsed, dict):
+        schema = _infer_json_schema(parsed)
+        list_fields = [(k, v) for k, v in parsed.items() if isinstance(v, list)]
+        total_items = sum(len(v) for _, v in list_fields)
+        count_part = f"keys={len(parsed)}"
+        if list_fields:
+            count_part += f" | total_items={total_items}"
+        lines.append(f"[JSON_SUMMARY: root=object | {count_part}]")
+        lines.append(f"schema: {json.dumps(schema, ensure_ascii=False, separators=(',', ':'))}")
+
+        primary_list = max(list_fields, key=lambda kv: len(kv[1]), default=None)
+        if primary_list is not None and len(primary_list[1]) > 0:
+            list_key, list_val = primary_list
+            lines.append(f"samples ({list_key}, first 3):")
+            for idx, entry in enumerate(list_val[:3]):
+                lines.append(
+                    f"  {list_key}[{idx}]: {json.dumps(_compact_json_sample(entry), ensure_ascii=False, separators=(',', ':'))}"
+                )
+            if len(list_val) > 3:
+                lines.append(f"  ... (+{len(list_val) - 3} more items; use hub_raw)")
+        else:
+            lines.append("samples (first 3 keys):")
+            for k, v in list(parsed.items())[:3]:
+                lines.append(
+                    f"  {k}: {json.dumps(_compact_json_sample(v), ensure_ascii=False, separators=(',', ':'))}"
+                )
+            if len(parsed) > 3:
+                lines.append(f"  ... (+{len(parsed) - 3} more keys; use hub_raw)")
+    else:
+        return output
+
+    lines.append("hint: full JSON saved in raw_store when truncated; inspect via hub_raw(ref_id=..., query=...).")
+    rendered = "\n".join(lines)
     return _never_worse(output, rendered)
 
 
@@ -783,6 +903,8 @@ def _apply_line_budget(
     max_chars: int,
     prefix: str,
     existing_ref_id: str | None = None,
+    session_id: str | None = None,
+    project_root: str | Path | None = None,
 ) -> tuple[str, str | None]:
     """Truncate `text` on line boundaries to fit `max_chars` and persist full text via save_raw."""
     if max_chars <= 0 or len(text) <= max_chars:
@@ -790,7 +912,12 @@ def _apply_line_budget(
 
     from agent_hub.raw_store import save_raw
 
-    ref_id = existing_ref_id or save_raw(text, prefix=prefix)
+    ref_id = existing_ref_id or save_raw(
+        text,
+        prefix=prefix,
+        session_id=session_id,
+        project_root=project_root,
+    )
     lines = text.splitlines()
     total_lines = len(lines)
 
@@ -903,6 +1030,7 @@ def run_exec(
     bypass_filter: bool = False,
     project_root: str | Path | None = None,
     timeout_sec: int = 120,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute a shell command with rtk/built-in compression, binary guard, timeout, and raw spill."""
     config = load_project_config(project_root or cwd)
@@ -959,7 +1087,12 @@ def run_exec(
         if redacted_partial:
             from agent_hub.raw_store import save_raw
 
-            raw_ref = save_raw(_cap_raw_for_store(redacted_partial), prefix="exec")
+            raw_ref = save_raw(
+                _cap_raw_for_store(redacted_partial),
+                prefix="exec",
+                session_id=session_id,
+                project_root=config.root,
+            )
         header = (
             f"[EXIT_CODE: -1 | status: timeout | timeout_sec: {effective_timeout} "
             f"| duration_ms: {duration_ms}"
@@ -972,6 +1105,8 @@ def run_exec(
                 max_chars=config.limits.exec_max_chars,
                 prefix="exec",
                 existing_ref_id=raw_ref,
+                session_id=session_id,
+                project_root=config.root,
             )
         parts = [header]
         if body:
@@ -1073,13 +1208,20 @@ def run_exec(
     if need_raw_save:
         from agent_hub.raw_store import save_raw
 
-        raw_ref = save_raw(_cap_raw_for_store(redacted_raw), prefix="exec")
+        raw_ref = save_raw(
+            _cap_raw_for_store(redacted_raw),
+            prefix="exec",
+            session_id=session_id,
+            project_root=config.root,
+        )
 
     final_text, raw_ref = _apply_line_budget(
         processed,
         max_chars=config.limits.exec_max_chars,
         prefix="exec",
         existing_ref_id=raw_ref,
+        session_id=session_id,
+        project_root=config.root,
     )
 
     if returncode != 0:
@@ -1174,6 +1316,7 @@ def run_search(
     path: str = ".",
     max_matches: int = 60,
     project_root: str | Path | None = None,
+    session_id: str | None = None,
 ) -> dict[str, Any]:
     """Search files using ripgrep when available or Python stdlib fallback, grouped by file."""
     base_root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
@@ -1232,6 +1375,8 @@ def run_search(
         grouped_text,
         max_chars=config.limits.search_max_chars,
         prefix="search",
+        session_id=session_id,
+        project_root=config.root,
     )
 
     return {

@@ -1039,7 +1039,7 @@ def test_e2e_12_rtk_exec_filters(tmp_path: Path) -> None:
 
     json_raw = json.dumps({"items": [{"id": i, "name": f"item-{i}"} for i in range(60)]}, indent=2)
     json_out = compress_output("cat dump.json", json_raw)
-    assert "+40 more items; use hub_raw" in json_out
+    assert "+57 more items; use hub_raw" in json_out
     assert len(json_out) < len(json_raw)
 
 

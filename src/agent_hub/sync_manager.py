@@ -34,8 +34,9 @@ from agent_hub.presets import CONTEXT_PROFILES, resolve_context_profile
 from agent_hub.state_manager import _atomic_write_text, _safe_read_json
 
 SUPPORTED_AGENTS: tuple[str, ...] = ("codex", "antigravity", "opencode", "claude")
-CLAUDE_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "PreToolUse", "Stop", "PreCompact")
+CLAUDE_HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "PreToolUse", "PostToolUse", "Stop", "PreCompact")
 _CLAUDE_PRE_TOOL_MATCHER = "Read|Bash|Grep|Write|Edit"
+_CLAUDE_POST_TOOL_MATCHER = "Bash|WebFetch"
 SUPPORTED_PROFILES: tuple[str, ...] = ("safe", "standard", "optimized")
 DEFAULT_PROFILE: str = "safe"
 OPTIMIZED_DISABLED_PLUGINS: tuple[str, ...] = (
@@ -916,7 +917,7 @@ def _update_claude_settings_json(
     python_executable: str,
     guard_path: Path,
 ) -> str:
-    """Ensure Claude settings.json registers SessionStart, PreToolUse, Stop, PreCompact hooks."""
+    """Ensure Claude settings.json registers SessionStart, PreToolUse, PostToolUse, Stop, PreCompact hooks."""
     data = _load_json_object(existing_path)
     hooks_root = data.get("hooks")
     if hooks_root is None:
@@ -939,13 +940,19 @@ def _update_claude_settings_json(
     )
     _upsert_claude_hook_event(
         hooks_root,
+        "PostToolUse",
+        f'"{python_executable}" -m agent_hub.cli post-tool-spill',
+        matcher=_CLAUDE_POST_TOOL_MATCHER,
+    )
+    _upsert_claude_hook_event(
+        hooks_root,
         "Stop",
         f'"{python_executable}" "{guard_path}" --stop',
     )
     _upsert_claude_hook_event(
         hooks_root,
         "PreCompact",
-        f'"{python_executable}" -m agent_hub.cli state show --compact',
+        f'"{python_executable}" -m agent_hub.cli pre-compact',
     )
 
     data["hooks"] = hooks_root

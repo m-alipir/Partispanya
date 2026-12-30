@@ -20,7 +20,7 @@ from agent_hub.cache_read import hub_read_file
 from agent_hub.config import load_project_config, resolve_project_root
 from agent_hub.exec_filter import run_exec, run_search
 from agent_hub.project_graph import hub_project_action, touch_activity
-from agent_hub.raw_store import read_raw, search_raw_bm25
+from agent_hub.raw_store import query_raw_batch, read_raw, search_raw_bm25
 from agent_hub.telemetry import log_telemetry
 
 mcp = _MCPServer(
@@ -47,6 +47,22 @@ def _safe_touch_activity(project_root: str | Path = ".") -> None:
         touch_activity(project_root)
     except Exception:
         pass
+
+
+def _resolve_explicit_or_fallback_root(
+    project_root: str | None,
+    fallback_target: str | None,
+) -> Path:
+    if project_root and project_root.strip():
+        explicit = Path(project_root).expanduser().resolve()
+        if (explicit / ".agent-hub").exists() or (explicit / ".git").exists():
+            return explicit
+        candidate = resolve_project_root(explicit)
+        cwd_root = Path.cwd().resolve()
+        if candidate == cwd_root and explicit != cwd_root:
+            return explicit
+        return candidate
+    return resolve_project_root(fallback_target)
 
 
 @mcp.tool()
@@ -96,13 +112,15 @@ def hub_exec(
     cwd: str | None = None,
     bypass_filter: bool = False,
     timeout_sec: int = 120,
+    session_id: str | None = None,
+    project_root: str | None = None,
 ) -> str:
     """Execute a shell command through rtk (if available) or deterministic output compression with raw_store safety valve.
 
     Prefer over native shell tools for noisy test, build, and lint commands (e.g. pytest, npm test, cargo test).
     """
     t0 = time.perf_counter()
-    resolved_root = resolve_project_root(cwd)
+    resolved_root = _resolve_explicit_or_fallback_root(project_root, cwd)
     cfg = load_project_config(resolved_root)
     result = run_exec(
         command=command,
@@ -110,6 +128,7 @@ def hub_exec(
         bypass_filter=bypass_filter,
         project_root=cfg.root,
         timeout_sec=timeout_sec,
+        session_id=session_id,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
     log_telemetry(
@@ -120,6 +139,7 @@ def hub_exec(
         model_hint=_model_hint(),
         cache_hit=False,
         project_root=cfg.root,
+        session_id=session_id,
         exit_code=result.get("exit_code"),
         cmd=command,
         duration_ms=duration_ms,
@@ -133,18 +153,21 @@ def hub_search(
     pattern: str,
     path: str = ".",
     max_matches: int = 60,
+    session_id: str | None = None,
+    project_root: str | None = None,
 ) -> str:
     """Search code with rg (or stdlib fallback), grouped by file and bounded by project tier limits.
 
     Prefer over native rg/grep/shell search to keep results bounded and grouped by file.
     """
     t0 = time.perf_counter()
-    resolved_root = resolve_project_root(path)
+    resolved_root = _resolve_explicit_or_fallback_root(project_root, path)
     result = run_search(
         pattern=pattern,
         path=path,
         max_matches=max_matches,
         project_root=resolved_root,
+        session_id=session_id,
     )
     duration_ms = (time.perf_counter() - t0) * 1000.0
     log_telemetry(
@@ -155,6 +178,7 @@ def hub_search(
         model_hint=_model_hint(),
         cache_hit=False,
         project_root=str(resolved_root),
+        session_id=session_id,
         duration_ms=duration_ms,
     )
     _safe_touch_activity()
@@ -207,15 +231,44 @@ def hub_raw(
     end_line: int = 120,
     query: str | None = None,
     context_lines: int = 3,
+    session_id: str | None = None,
+    project_root: str | None = None,
+    queries: list[str] | None = None,
 ) -> str:
-    """Retrieve exact line ranges or query-filtered matches from a truncated output stored in raw_store by ref_id (or ref_id='*'/'' with query for BM25 search).
+    """Retrieve exact line ranges, single-query matches, or batch multi-query matches from raw_store.
 
+    Pass `queries=[...]` for single-round-trip multi-query lookup (works with `ref_id='*'` or a specific `ref_id`).
     Prefer over re-running commands or re-reading whole files whenever a `§ref:...§` handle is present.
     """
     t0 = time.perf_counter()
-    cfg = load_project_config()
-    if ref_id in ("", "*") and query and query.strip():
-        result = search_raw_bm25(query=query)
+    explicit_root = (
+        _resolve_explicit_or_fallback_root(project_root, None)
+        if (project_root and project_root.strip())
+        else None
+    )
+    cfg = load_project_config(explicit_root)
+
+    batch_queries: list[str] = []
+    if queries:
+        batch_queries = [str(q).strip() for q in queries if q is not None and str(q).strip()]
+    if batch_queries:
+        if query and query.strip() and query.strip() not in batch_queries:
+            batch_queries.insert(0, query.strip())
+        result = query_raw_batch(
+            ref_id=ref_id,
+            queries=batch_queries,
+            start_line=start_line,
+            end_line=end_line,
+            context_lines=context_lines,
+            session_id=session_id,
+            project_root=explicit_root,
+        )
+    elif ref_id in ("", "*") and query and query.strip():
+        result = search_raw_bm25(
+            query=query,
+            session_id=session_id,
+            project_root=explicit_root,
+        )
     else:
         result = read_raw(
             ref_id=ref_id,
@@ -223,6 +276,7 @@ def hub_raw(
             end_line=end_line,
             query=query,
             context_lines=context_lines,
+            session_id=session_id,
         )
     duration_ms = (time.perf_counter() - t0) * 1000.0
     log_telemetry(
@@ -233,6 +287,7 @@ def hub_raw(
         model_hint=_model_hint(),
         cache_hit=bool(result.get("found", False)),
         project_root=cfg.root,
+        session_id=session_id,
         is_refetch=True,
         duration_ms=duration_ms,
     )

@@ -661,6 +661,15 @@ def _cmd_state(args: argparse.Namespace) -> int:
 
 def _cmd_handoff(args: argparse.Namespace) -> int:
     result = prepare_handoff(root=args.root, platform=args.platform)
+    try:
+        from agent_hub.cache_read import invalidate_on_compact
+
+        result["cache_invalidated"] = invalidate_on_compact(
+            session_id="%",
+            project_root=args.root,
+        )
+    except Exception:
+        pass
     if args.json:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0
@@ -1340,7 +1349,208 @@ def build_parser() -> argparse.ArgumentParser:
     p_wt_clean.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_wt_clean.set_defaults(func=_cmd_worktree)
 
+    p_spill = sub.add_parser(
+        "post-tool-spill",
+        help="Claude PostToolUse hook: spill >4KB tool output into raw_store (fail-open).",
+    )
+    p_spill.set_defaults(func=_cmd_post_tool_spill)
+
+    p_pre_compact = sub.add_parser(
+        "pre-compact",
+        help="PreCompact hook: invalidate read cache and emit compact STATE + recall (fail-open).",
+    )
+    p_pre_compact.add_argument("--root", default=None, help="Project root directory.")
+    p_pre_compact.add_argument("--session-id", default=None, help="Session ID to invalidate.")
+    p_pre_compact.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_pre_compact.set_defaults(func=_cmd_pre_compact)
+
     return parser
+
+
+def _format_spill_head_tail(text: str, ref_id: str, total_bytes: int) -> str:
+    lines = text.splitlines()
+    total_lines = len(lines)
+    if total_lines >= 20:
+        head = "\n".join(lines[:10])
+        tail = "\n".join(lines[-10:])
+        omitted = max(0, total_lines - 20)
+        summary = (
+            f"{head}\n"
+            f"... ({omitted} lines / {total_bytes} bytes omitted; §ref:{ref_id}§) ...\n"
+            f"{tail}"
+        )
+        if len(summary) <= 2200:
+            return (
+                f"{summary}\n"
+                f"Use hub_raw(ref_id=\"{ref_id}\", start_line=11, end_line={max(11, total_lines - 10)}) "
+                "or query=... to inspect omitted output."
+            )
+
+    head_chars = text[:600]
+    tail_chars = text[-600:] if len(text) > 1200 else ""
+    return (
+        f"{head_chars}\n"
+        f"... ({total_bytes} bytes omitted; §ref:{ref_id}§) ...\n"
+        f"{tail_chars}\n"
+        f"Use hub_raw(ref_id=\"{ref_id}\", start_line=1, end_line={max(1, total_lines)}) "
+        "or query=... to inspect full output."
+    )
+
+
+def _cmd_post_tool_spill(_args: argparse.Namespace) -> int:
+    """Fail-open Claude PostToolUse hook spilling >4KB payloads to raw_store."""
+    try:
+        raw_stdin = sys.stdin.read()
+        if not raw_stdin or not raw_stdin.strip():
+            print("{}")
+            return 0
+        payload = json.loads(raw_stdin)
+        if not isinstance(payload, dict):
+            print("{}")
+            return 0
+
+        raw_val = payload.get("tool_response")
+        if raw_val is None:
+            raw_val = payload.get("tool_output")
+        if raw_val is None:
+            print("{}")
+            return 0
+
+        if isinstance(raw_val, str):
+            text = raw_val
+        elif isinstance(raw_val, (dict, list)):
+            text = json.dumps(raw_val, ensure_ascii=False, indent=2)
+        else:
+            text = str(raw_val)
+
+        byte_len = len(text.encode("utf-8", errors="replace"))
+        if byte_len <= 4096 or "§ref:" in text:
+            print("{}")
+            return 0
+
+        from agent_hub.config import resolve_project_root
+        from agent_hub.exec_filter import redact_secrets
+        from agent_hub.raw_store import save_raw
+
+        tool_name = str(payload.get("tool_name") or "post_tool").strip() or "post_tool"
+        session_id = payload.get("session_id")
+        cwd_val = payload.get("cwd")
+        proj_root: Path | None = None
+        if isinstance(cwd_val, str) and cwd_val.strip():
+            explicit = Path(cwd_val).expanduser().resolve()
+            resolved = resolve_project_root(explicit)
+            cwd_now = Path.cwd().resolve()
+            proj_root = explicit if resolved == cwd_now and explicit != cwd_now else resolved
+
+        redacted = redact_secrets(text)
+        ref_id = save_raw(
+            redacted,
+            prefix=f"post_{tool_name.lower()}",
+            session_id=str(session_id) if session_id is not None else None,
+            project_root=proj_root,
+        )
+        compact = _format_spill_head_tail(redacted, ref_id=ref_id, total_bytes=byte_len)
+        out = {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": compact,
+            }
+        }
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    except Exception:
+        print("{}")
+        return 0
+
+
+def _bound_utf8_text(text: str, max_bytes: int = 2048) -> str:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    trimmed = encoded[: max_bytes - 3].decode("utf-8", errors="ignore")
+    return trimmed + "..."
+
+
+def _cmd_pre_compact(args: argparse.Namespace) -> int:
+    """Fail-open PreCompact hook: invalidate session read cache and print <=2KB STATE + recall."""
+    try:
+        stdin_payload: dict[str, object] = {}
+        try:
+            if not sys.stdin.isatty():
+                raw_in = sys.stdin.read()
+                if raw_in and raw_in.strip():
+                    parsed = json.loads(raw_in)
+                    if isinstance(parsed, dict):
+                        stdin_payload = parsed
+        except Exception:
+            stdin_payload = {}
+
+        cli_root = getattr(args, "root", None)
+        cli_sid = getattr(args, "session_id", None)
+
+        raw_cwd = cli_root or stdin_payload.get("cwd")
+        raw_sid = cli_sid if cli_sid is not None else stdin_payload.get("session_id")
+        session_id = str(raw_sid).strip() if raw_sid is not None and str(raw_sid).strip() else None
+
+        from agent_hub.config import resolve_project_root
+        from agent_hub.cache_read import invalidate_on_compact
+        from agent_hub.handoff import build_compaction_recall
+        from agent_hub.state_manager import get_state_md_path
+
+        if isinstance(raw_cwd, str) and raw_cwd.strip():
+            explicit = Path(raw_cwd).expanduser().resolve()
+            resolved = resolve_project_root(explicit)
+            cwd_now = Path.cwd().resolve()
+            proj_root = explicit if resolved == cwd_now and explicit != cwd_now else resolved
+        else:
+            proj_root = resolve_project_root(None)
+
+        invalidated = 0
+        try:
+            invalidated = invalidate_on_compact(
+                session_id=(session_id or "%"),
+                project_root=proj_root,
+            )
+        except Exception:
+            invalidated = 0
+
+        recall = build_compaction_recall(proj_root, session_id=session_id, max_chars=1200)
+        recall_text = str(recall.get("text") or "")
+
+        state_path = get_state_md_path(proj_root)
+        if state_path.is_file():
+            state_raw = state_path.read_text(encoding="utf-8", errors="replace").strip()
+        else:
+            state_raw = render_state_md(load_state(proj_root)).strip()
+
+        if getattr(args, "json", False):
+            out = {
+                "ok": True,
+                "project_root": str(proj_root),
+                "session_id": session_id,
+                "invalidated": invalidated,
+                "compaction_recall": recall,
+                "state_excerpt": _bound_utf8_text(state_raw, max_bytes=500),
+            }
+            serialized = json.dumps(out, ensure_ascii=False)
+            if len(serialized.encode("utf-8", errors="replace")) > 2048:
+                out["state_excerpt"] = ""
+                serialized = json.dumps(out, ensure_ascii=False)
+            print(_bound_utf8_text(serialized, max_bytes=2048))
+            return 0
+
+        recall_bytes = len(recall_text.encode("utf-8", errors="replace"))
+        state_budget = max(0, 2048 - recall_bytes - 2)
+        state_part = _bound_utf8_text(state_raw, max_bytes=state_budget) if state_budget > 32 else ""
+        combined = f"{state_part}\n{recall_text}".strip() if state_part else recall_text
+        print(_bound_utf8_text(combined, max_bytes=2048))
+        return 0
+    except Exception:
+        if getattr(args, "json", False):
+            print("{}")
+        return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
