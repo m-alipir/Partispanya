@@ -426,6 +426,143 @@ function isHomeDir(dirPath) {
   return target === home;
 }
 
+const INIT_TIER_IGNORE_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  "__pycache__",
+  "Library",
+  "Temp",
+  "Obj",
+  "target",
+  ".next",
+  ".cache",
+  "out",
+]);
+
+export function normalizePathForMatch(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath.trim()) return "";
+  let resolved = path.resolve(targetPath.trim());
+  const root = path.parse(resolved).root;
+  while (resolved.length > root.length && (resolved.endsWith("/") || resolved.endsWith("\\"))) {
+    resolved = resolved.slice(0, -1);
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+export function readGlobalConfig() {
+  const defaults = {
+    install_mode: "global_prompt",
+    prompt_uninitialized: true,
+    default_scope: "local_only",
+    ignored_projects: [],
+  };
+  const hubHome = process.env.AGENT_HUB_HOME || path.join(os.homedir(), ".agent-hub");
+  const configPath = path.join(hubHome, "global.json");
+  try {
+    if (!fs.existsSync(configPath)) return defaults;
+    const raw = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return defaults;
+    return {
+      install_mode:
+        typeof raw.install_mode === "string" && raw.install_mode.trim()
+          ? raw.install_mode.trim().toLowerCase()
+          : defaults.install_mode,
+      prompt_uninitialized:
+        typeof raw.prompt_uninitialized === "boolean"
+          ? raw.prompt_uninitialized
+          : defaults.prompt_uninitialized,
+      default_scope:
+        typeof raw.default_scope === "string" && raw.default_scope.trim()
+          ? raw.default_scope.trim().toLowerCase()
+          : defaults.default_scope,
+      ignored_projects: Array.isArray(raw.ignored_projects)
+        ? raw.ignored_projects.filter((item) => typeof item === "string" && item.trim())
+        : defaults.ignored_projects,
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function isIgnoredProject(dirPath, globalConfig) {
+  const ignored = globalConfig?.ignored_projects;
+  if (!Array.isArray(ignored) || ignored.length === 0) return false;
+  const normDir = normalizePathForMatch(dirPath);
+  if (!normDir) return false;
+  const sep = process.platform === "win32" ? "\\" : "/";
+  for (const entry of ignored) {
+    const normEntry = normalizePathForMatch(entry);
+    if (!normEntry) continue;
+    if (normDir === normEntry || normDir.startsWith(normEntry + sep)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isExcludedRootDir(dirPath) {
+  const normTarget = normalizePathForMatch(dirPath);
+  if (!normTarget) return true;
+  const home = os.homedir();
+  const excluded = [
+    home,
+    path.join(home, "Desktop"),
+    path.join(home, "Downloads"),
+    path.join(home, "Documents"),
+    os.tmpdir(),
+  ];
+  if (process.env.TEMP) excluded.push(process.env.TEMP);
+  if (process.env.TMP) excluded.push(process.env.TMP);
+  for (const ex of excluded) {
+    if (ex && normTarget === normalizePathForMatch(ex)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function estimateProjectTierAndPreset(dirPath) {
+  const root = path.resolve(dirPath || process.cwd());
+  try {
+    const assetsDir = path.join(root, "Assets");
+    if (fs.existsSync(assetsDir) && fs.statSync(assetsDir).isDirectory()) {
+      return { tier: "large", preset: "performance" };
+    }
+  } catch {
+    // Ignore unreadable Assets directory.
+  }
+
+  let fileCount = 0;
+  const stack = [{ dir: root, depth: 0 }];
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (depth < 3 && !INIT_TIER_IGNORE_DIRS.has(entry.name)) {
+          stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 });
+        }
+      } else if (entry.isFile()) {
+        fileCount += 1;
+        if (fileCount > 150) {
+          return { tier: "large", preset: "performance" };
+        }
+      }
+    }
+  }
+  if (fileCount <= 30) return { tier: "small", preset: "economy" };
+  return { tier: "medium", preset: "balanced" };
+}
+
 function isRecoveryCommand(command) {
   if (typeof command !== "string" || !command.trim()) return false;
   const stripped = stripQuotedLiterals(command);
@@ -1108,6 +1245,14 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
       options.safetyHardLimit ?? manifestInfo?.data?.safety_hard_limit
     );
     if (safetyHard !== null && safetyHard > 0 && tokens >= safetyHard && !recoveryAllowed) {
+      if (!manifestInfo) {
+        return {
+          blocked: false,
+          rule: "marathon-quota-guard-warn",
+          tokens,
+          warning: `WARNING [marathon-quota-guard] (portable warn-only): session tokens (${tokens}/${safetyHard}) in native_first compaction mode.`,
+        };
+      }
       return {
         blocked: true,
         rule: "marathon-quota-guard",
@@ -1127,6 +1272,14 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
   }
 
   if (hardThreshold !== null && tokens >= hardThreshold) {
+    if (!manifestInfo) {
+      return {
+        blocked: false,
+        rule: "marathon-quota-guard-warn",
+        tokens,
+        warning: `WARNING [marathon-quota-guard] (portable warn-only): session tokens (${tokens}) reached threshold (${hardThreshold}, tier '${tierRaw}'/${modelTier}). Wrap up soon or initialize Partispanya.`,
+      };
+    }
     if (recoveryAllowed) {
       return {
         blocked: false,
@@ -1146,6 +1299,14 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
   if (command && OMO_LOOP_RE.test(command)) {
     const overTtl = elapsedMinutes > MARATHON_TTL_MINUTES;
     if (overTtl && !recoveryAllowed) {
+      if (!manifestInfo) {
+        return {
+          blocked: false,
+          rule: "marathon-quota-guard-warn",
+          tokens,
+          warning: `WARNING [marathon-quota-guard] (portable warn-only): omo loop command exceeded limit (tokens=${tokens}/${softThreshold}, ttl=${Math.round(elapsedMinutes)}m/${MARATHON_TTL_MINUTES}m).`,
+        };
+      }
       return {
         blocked: true,
         rule: "marathon-quota-guard",
@@ -1175,7 +1336,7 @@ export function evaluateOrchestratorLock(
   { toolName = "", command = "", model = "", isSubagent = false } = {},
   manifestInfo = null
 ) {
-  if (isSubagent) {
+  if (isSubagent || !manifestInfo) {
     return { blocked: false };
   }
 

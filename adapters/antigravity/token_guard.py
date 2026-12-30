@@ -492,6 +492,191 @@ def _has_completed_task(state: dict | None) -> bool:
     return str(at.get("status") or "").strip().lower() in ("done", "completed")
 
 
+_PROTECTED_SELF_MOD_RE = re.compile(
+    r"(?:^|[\s\"'`=(;,\\/])(?:\.codex[\\/]+|\.claude[\\/]+|\.agent-hub[\\/]+(?:config|manifest)\b|adapters[\\/]+|AGENTS\.md(?=$|[\s\"'`);,|&]))",
+    re.I,
+)
+_SELF_MOD_REDIRECT_RE = re.compile(
+    r"(?:^|[^>&12])>{1,2}\s*(?!&|/dev/null\b|\$null\b)(?:\"([^\"]+)\"|'([^']+)'|([^\s;|&]+))",
+    re.I,
+)
+_SELF_MOD_WRITER_CMD_RE = re.compile(
+    r"^(?:out-file|set-content|add-content|clear-content|tee|tee-object)(?=\s|$)",
+    re.I,
+)
+_INLINE_SCRIPT_CMD_RE = re.compile(
+    r"^(?:python(?:3)?|node)(?:\.exe)?\s+(?:-[a-zA-Z]+\s+)*(?:-c|-e|--eval)(?=\s|$)",
+    re.I,
+)
+_INLINE_WRITE_HINT_RE = re.compile(
+    r"(?:writeFile|appendFile|createWriteStream|unlink|rmSync|rmdir|rename|copyFile|write_text|write_bytes|os\.remove|os\.replace|os\.unlink|shutil\.|truncate|open\s*\([^)]*,\s*['\"][^'\"]*[wax+])",
+    re.I,
+)
+_INIT_TIER_IGNORE_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "venv", "dist", "build",
+    "__pycache__", "Library", "Temp", "Obj", "target", ".next", ".cache", "out",
+})
+_MAX_WARN_STATE_ENTRIES = 64
+
+
+def _normalize_path_for_match(target_path: str) -> str:
+    if not isinstance(target_path, str) or not target_path.strip():
+        return ""
+    try:
+        resolved = str(Path(target_path.strip()).resolve())
+    except OSError:
+        resolved = os.path.abspath(target_path.strip())
+    resolved = resolved.rstrip("/\\") or resolved
+    return resolved.lower() if os.name == "nt" else resolved
+
+
+def _read_global_config() -> dict:
+    defaults = {
+        "install_mode": "global_prompt",
+        "prompt_uninitialized": True,
+        "default_scope": "local_only",
+        "ignored_projects": [],
+    }
+    raw = _read_json_safe(_get_hub_home() / "global.json")
+    if not isinstance(raw, dict) or not raw:
+        return defaults
+    install_mode = raw.get("install_mode")
+    prompt_uninit = raw.get("prompt_uninitialized")
+    default_scope = raw.get("default_scope")
+    ignored = raw.get("ignored_projects")
+    return {
+        "install_mode": install_mode.strip().lower() if isinstance(install_mode, str) and install_mode.strip() else defaults["install_mode"],
+        "prompt_uninitialized": prompt_uninit if isinstance(prompt_uninit, bool) else defaults["prompt_uninitialized"],
+        "default_scope": default_scope.strip().lower() if isinstance(default_scope, str) and default_scope.strip() else defaults["default_scope"],
+        "ignored_projects": [item for item in ignored if isinstance(item, str) and item.strip()] if isinstance(ignored, list) else defaults["ignored_projects"],
+    }
+
+
+def _is_ignored_project(dir_path: str, global_cfg: dict) -> bool:
+    ignored = global_cfg.get("ignored_projects")
+    if not isinstance(ignored, list) or not ignored:
+        return False
+    norm_dir = _normalize_path_for_match(dir_path)
+    if not norm_dir:
+        return False
+    sep = "\\" if os.name == "nt" else "/"
+    for entry in ignored:
+        norm_entry = _normalize_path_for_match(entry)
+        if not norm_entry:
+            continue
+        if norm_dir == norm_entry or norm_dir.startswith(norm_entry + sep):
+            return True
+    return False
+
+
+def _is_excluded_root_dir(dir_path: str) -> bool:
+    norm_target = _normalize_path_for_match(dir_path)
+    if not norm_target:
+        return True
+    home = Path.home()
+    excluded = [
+        str(home),
+        str(home / "Desktop"),
+        str(home / "Downloads"),
+        str(home / "Documents"),
+        os.environ.get("TEMP", ""),
+        os.environ.get("TMP", ""),
+        os.environ.get("TMPDIR", ""),
+    ]
+    import tempfile
+    excluded.append(tempfile.gettempdir())
+    for ex in excluded:
+        if ex and norm_target == _normalize_path_for_match(ex):
+            return True
+    return False
+
+
+def _estimate_tier_and_preset(dir_path: str) -> tuple[str, str]:
+    root = Path(dir_path)
+    try:
+        if (root / "Assets").is_dir():
+            return ("large", "performance")
+    except OSError:
+        pass
+    file_count = 0
+    stack: list[tuple[Path, int]] = [(root, 0)]
+    while stack:
+        cur, depth = stack.pop()
+        try:
+            entries = list(cur.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            try:
+                if entry.is_dir():
+                    if depth < 3 and entry.name not in _INIT_TIER_IGNORE_DIRS:
+                        stack.append((entry, depth + 1))
+                elif entry.is_file():
+                    file_count += 1
+                    if file_count > 150:
+                        return ("large", "performance")
+            except OSError:
+                continue
+    if file_count <= 30:
+        return ("small", "economy")
+    return ("medium", "balanced")
+
+
+def _should_emit_init_nudge(cwd: str, session_id: str) -> bool:
+    state_path = _get_hub_home() / "logs" / "ag-warn-state.json"
+    state = _read_json_safe(state_path)
+    if not isinstance(state, dict):
+        state = {}
+    key = f"{_normalize_path_for_match(cwd)}::{(session_id or 'default').strip() or 'default'}::smart-init-nudge"
+    if isinstance(state.get(key), dict):
+        return False
+    state[key] = {"ts": time.time(), "once": True}
+    if len(state) > _MAX_WARN_STATE_ENTRIES:
+        sorted_keys = sorted(state.keys(), key=lambda k: float((state.get(k) or {}).get("ts") or 0))
+        for k in sorted_keys[: len(state) - _MAX_WARN_STATE_ENTRIES]:
+            state.pop(k, None)
+    try:
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps(state) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
+def _evaluate_self_modification_lock(command: str) -> tuple[str, str | None, str | None]:
+    if not isinstance(command, str) or not command.strip():
+        return ("allow", None, None)
+    statements = _split_quotes_aware(command, ("&&", "||", ";", "\r\n", "\n", "\r"))
+    for stmt in statements:
+        for redir_match in _SELF_MOD_REDIRECT_RE.finditer(stmt):
+            target = redir_match.group(1) or redir_match.group(2) or redir_match.group(3) or ""
+            if _PROTECTED_SELF_MOD_RE.search(target):
+                return (
+                    "deny",
+                    "self-modification-lock",
+                    f"Blocked by self-modification-lock: redirection writes to protected path '{target}'.",
+                )
+        for stage in _split_quotes_aware(stmt, ("|",)):
+            stage_trim = stage.strip()
+            if _SELF_MOD_WRITER_CMD_RE.search(stage_trim) and _PROTECTED_SELF_MOD_RE.search(stage_trim):
+                return (
+                    "deny",
+                    "self-modification-lock",
+                    "Blocked by self-modification-lock: file write command targets protected config/guard path.",
+                )
+            if (
+                _INLINE_SCRIPT_CMD_RE.search(stage_trim)
+                and _PROTECTED_SELF_MOD_RE.search(stage_trim)
+                and _INLINE_WRITE_HINT_RE.search(stage_trim)
+            ):
+                return (
+                    "deny",
+                    "self-modification-lock",
+                    "Blocked by self-modification-lock: inline script writes to protected config/guard path.",
+                )
+    return ("allow", None, None)
+
+
 def _evaluate_marathon_quota(
     payload: dict,
     tool_name: str,
@@ -543,6 +728,13 @@ def _evaluate_marathon_quota(
         except (TypeError, ValueError):
             safety_hard = None
         if safety_hard is not None and safety_hard > 0 and tokens >= safety_hard:
+            if project_root is None:
+                return (
+                    "allow",
+                    "marathon-quota-guard-warn",
+                    f"WARNING [marathon-quota-guard] (portable warn-only): context size ({tokens}/{safety_hard}) in native_first compaction mode. {COMPACTION_NUDGE}",
+                    tokens,
+                )
             if not _is_catch22_recovery_allowed(tool_name, args=args, target_path=target_path, command=command):
                 return (
                     "deny",
@@ -560,6 +752,13 @@ def _evaluate_marathon_quota(
         return ("allow", None, None, tokens)
 
     if hard_limit is not None and tokens >= hard_limit:
+        if project_root is None:
+            return (
+                "allow",
+                "marathon-quota-guard-warn",
+                f"WARNING [marathon-quota-guard] (portable warn-only): context size ({tokens} tokens) reached limit ({hard_limit}). {COMPACTION_NUDGE}",
+                tokens,
+            )
         if _is_catch22_recovery_allowed(tool_name, args=args, target_path=target_path, command=command):
             return (
                 "allow",
@@ -616,9 +815,13 @@ def _normalize_segment_for_lock(raw_seg: str) -> str:
 
 
 def _evaluate_orchestrator_lock(
-    tool_name: str, command: str, model: str, target_path: str = ""
+    tool_name: str,
+    command: str,
+    model: str,
+    target_path: str = "",
+    is_managed: bool = True,
 ) -> tuple[str, str | None, str | None]:
-    if not _is_orchestrator_model(model):
+    if not is_managed or not _is_orchestrator_model(model):
         return ("allow", None, None)
 
     if tool_name.lower() in EDIT_TOOL_NAMES:
@@ -647,12 +850,20 @@ def _evaluate_orchestrator_lock(
     return ("allow", None, None)
 
 
-def _evaluate_command(command: str, cwd: str, model: str = "") -> tuple[str, str | None, str | None]:
+def _evaluate_command(
+    command: str, cwd: str, model: str = "", is_managed: bool = True
+) -> tuple[str, str | None, str | None]:
     """Returns (decision, rule, reason)."""
     if not command.strip():
         return ("allow", None, None)
 
-    lock_decision, lock_rule, lock_reason = _evaluate_orchestrator_lock("run_command", command, model)
+    self_mod_decision, self_mod_rule, self_mod_reason = _evaluate_self_modification_lock(command)
+    if self_mod_decision == "deny":
+        return (self_mod_decision, self_mod_rule, self_mod_reason)
+
+    lock_decision, lock_rule, lock_reason = _evaluate_orchestrator_lock(
+        "run_command", command, model, is_managed=is_managed
+    )
     if lock_decision == "deny":
         return (lock_decision, lock_rule, lock_reason)
 
@@ -1624,6 +1835,13 @@ def main() -> None:
         sys.stdout.write(json.dumps(_handle_stop(payload, cwd)))
         return
 
+    project_root = _find_project_root(cwd)
+    is_managed = project_root is not None
+    global_cfg = _read_global_config() if not is_managed else {}
+    if not is_managed and global_cfg.get("install_mode") == "project_only":
+        sys.stdout.write(json.dumps({"decision": "allow"}))
+        return
+
     tool_call = payload.get("toolCall")
     if not isinstance(tool_call, dict):
         sys.stdout.write(json.dumps({"decision": "allow"}))
@@ -1658,7 +1876,7 @@ def main() -> None:
         target_summary = (cmd or target_path)[:MAX_LOG_LEN]
     elif tool_name == "run_command":
         target_summary = cmd[:MAX_LOG_LEN]
-        decision, rule, reason = _evaluate_command(cmd, cwd, model=active_model)
+        decision, rule, reason = _evaluate_command(cmd, cwd, model=active_model, is_managed=is_managed)
         result = {"decision": decision}
         if reason:
             result["reason"] = reason
@@ -1676,7 +1894,7 @@ def main() -> None:
     elif tool_name.lower() in EDIT_TOOL_NAMES:
         target_summary = target_path[:MAX_LOG_LEN]
         decision, rule, reason = _evaluate_orchestrator_lock(
-            tool_name, "", active_model, target_path=target_path
+            tool_name, "", active_model, target_path=target_path, is_managed=is_managed
         )
         result = {"decision": decision}
         if reason:
@@ -1687,8 +1905,34 @@ def main() -> None:
         if not result.get("reason") and quota_reason:
             result["reason"] = quota_reason
 
+    if (
+        not is_managed
+        and result.get("decision") == "allow"
+        and tool_name.lower() in EDIT_TOOL_NAMES
+        and global_cfg.get("install_mode") != "project_only"
+        and global_cfg.get("prompt_uninitialized") is not False
+        and not _is_excluded_root_dir(cwd)
+        and not _is_ignored_project(cwd, global_cfg)
+    ):
+        session_id = str(
+            payload.get("session_id")
+            or payload.get("sessionId")
+            or os.environ.get("AGY_SESSION_ID")
+            or os.environ.get("AGENT_HUB_SESSION_ID")
+            or "default"
+        )
+        if _should_emit_init_nudge(cwd, session_id):
+            tier, preset = _estimate_tier_and_preset(cwd)
+            nudge = (
+                f"Partispanya is not initialized in this folder (estimated tier: {tier}, recommended preset: {preset}). "
+                f"Ask the user whether to initialize with `hub init --local-only --preset {preset}` or skip with `hub ignore`. "
+                "(No .agent-hub/ files were created.)"
+            )
+            existing_reason = str(result.get("reason") or "").strip()
+            result["reason"] = f"{existing_reason} {nudge}".strip() if existing_reason else nudge
+            rule = rule or "smart-init-nudge"
+
     if result.get("decision") == "allow" and _classify_model_tier(active_model) in ("heavy", "medium"):
-        project_root = _find_project_root(cwd)
         if project_root is not None:
             state_data = _read_json_safe(project_root / ".agent-hub" / "state.json")
             if _has_completed_task(state_data):

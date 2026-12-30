@@ -6,10 +6,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  EDIT_TOOLS,
+  estimateProjectTierAndPreset,
   evaluateToolCall,
   extractJsToolCalls,
   findProjectManifest,
+  isExcludedRootDir,
+  isIgnoredProject,
   readCodexRolloutMeta,
+  readGlobalConfig,
 } from "./guard-rules.mjs";
 
 const MAX_LOG_CMD_LEN = 240;
@@ -100,6 +105,26 @@ function shouldEmitQuotaWarning({ projectRoot, sessionId, rule, tokens, nowMs })
   }
 
   state[key] = { ts: nowMs, tokens: currentTokens };
+  const keys = Object.keys(state);
+  if (keys.length > MAX_WARN_STATE_ENTRIES) {
+    keys
+      .sort((a, b) => Number(state[a]?.ts || 0) - Number(state[b]?.ts || 0))
+      .slice(0, keys.length - MAX_WARN_STATE_ENTRIES)
+      .forEach((k) => {
+        delete state[k];
+      });
+  }
+  writeWarnState(state);
+  return true;
+}
+
+function shouldEmitOnceWarning({ projectRoot, sessionId, rule, nowMs }) {
+  const key = makeWarnKey(projectRoot, sessionId, rule);
+  const state = readWarnState();
+  if (state[key] && typeof state[key] === "object") {
+    return false;
+  }
+  state[key] = { ts: nowMs, once: true };
   const keys = Object.keys(state);
   if (keys.length > MAX_WARN_STATE_ENTRIES) {
     keys
@@ -264,8 +289,10 @@ async function main() {
 
   const cwd = typeof payload.cwd === "string" ? payload.cwd : process.cwd();
   const manifestInfo = findProjectManifest(cwd);
-  if (!manifestInfo) return;
-  const projectRoot = manifestInfo.projectRoot;
+  const globalConfig = manifestInfo ? null : readGlobalConfig();
+  if (!manifestInfo && globalConfig.install_mode === "project_only") return;
+  const projectRoot = manifestInfo ? manifestInfo.projectRoot : null;
+  const isPortableMode = !manifestInfo;
 
   const targetPath = extractTargetPath(payload);
   const sessionId = extractSessionId(payload);
@@ -321,11 +348,15 @@ async function main() {
     _skipJsExtract: true,
   });
 
+  let hasEditTool = EDIT_TOOLS.has(String(toolName || "").trim().toLowerCase());
   if (!decision.blocked && command) {
     const jsCalls = extractJsToolCalls(command);
     if (jsCalls.length > 0) {
       const mergedWarnings = decision.warning ? [decision.warning] : [];
       for (const inner of jsCalls) {
+        if (EDIT_TOOLS.has(String(inner.toolName || "").trim().toLowerCase())) {
+          hasEditTool = true;
+        }
         const innerDecision = evaluateToolCall({
           toolName: inner.toolName,
           command: inner.command,
@@ -368,9 +399,10 @@ async function main() {
 
   let warningToEmit = !decision.blocked && decision.warning ? decision.warning : "";
   let warningSuppressed = false;
+  let emittedRule = decision.rule || null;
   if (warningToEmit && decision.rule === "marathon-quota-guard-warn") {
     const emitQuota = shouldEmitQuotaWarning({
-      projectRoot,
+      projectRoot: projectRoot || cwd,
       sessionId,
       rule: decision.rule,
       tokens: effectiveTokens,
@@ -385,6 +417,29 @@ async function main() {
     }
   }
 
+  if (
+    isPortableMode &&
+    !decision.blocked &&
+    hasEditTool &&
+    globalConfig.install_mode !== "project_only" &&
+    globalConfig.prompt_uninitialized !== false &&
+    !isExcludedRootDir(cwd) &&
+    !isIgnoredProject(cwd, globalConfig)
+  ) {
+    const emitNudge = shouldEmitOnceWarning({
+      projectRoot: cwd,
+      sessionId,
+      rule: "smart-init-nudge",
+      nowMs: Date.now(),
+    });
+    if (emitNudge) {
+      const { tier, preset } = estimateProjectTierAndPreset(cwd);
+      const nudge = `Partispanya is not initialized in this folder (estimated tier: ${tier}, recommended preset: ${preset}). Ask the user whether to initialize with \`hub init --local-only --preset ${preset}\` or skip with \`hub ignore\`. (No .agent-hub/ files were created.)`;
+      warningToEmit = warningToEmit ? `${warningToEmit}\n${nudge}` : nudge;
+      emittedRule = emittedRule || "smart-init-nudge";
+    }
+  }
+
   appendLog({
     ts: new Date().toISOString(),
     agent: "codex",
@@ -392,12 +447,13 @@ async function main() {
     tool: toolName,
     cwd: cwd || process.cwd(),
     project_root: projectRoot,
+    portable_mode: isPortableMode || undefined,
     model: model || null,
     is_subagent: isSubagent || undefined,
     session_tokens: effectiveTokens,
     decision: decision.blocked ? "deny" : "allow",
-    rule: decision.rule || null,
-    reason: decision.reason || decision.warning || null,
+    rule: emittedRule,
+    reason: decision.reason || warningToEmit || decision.warning || null,
     warning_suppressed: warningSuppressed || undefined,
     duration_ms: Date.now() - startMs,
     cmd: command.slice(0, MAX_LOG_CMD_LEN),

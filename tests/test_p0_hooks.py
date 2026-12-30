@@ -77,6 +77,21 @@ def test_unmanaged_and_bare_hub_and_home_skip(tmp_path: Path) -> None:
     (bare_hub / ".agent-hub").mkdir(parents=True)
 
     for cwd in (unmanaged_under_home, bare_hub):
+        # Portable mode (default): universal guards like unbounded-rg stay active,
+        # but ~/.agent-hub/manifest.json is NOT inherited for Stop/SessionStart/orchestrator-lock.
+        pre_rg = _run_hook(
+            PRE_CMD_HOOK,
+            {"tool_name": "shell", "tool_input": {"command": "rg --files"}, "cwd": str(cwd)},
+            fake_home=fake_home,
+        )
+        assert pre_rg.returncode == 0
+        denied_rg, reason_rg = _is_denied(pre_rg)
+        assert denied_rg and "rg" in reason_rg.lower()
+
+        # In project_only mode, unmanaged dirs skip PreToolUse completely.
+        (fake_home / ".agent-hub" / "global.json").write_text(
+            json.dumps({"install_mode": "project_only"}), encoding="utf-8"
+        )
         pre = _run_hook(
             PRE_CMD_HOOK,
             {"tool_name": "shell", "tool_input": {"command": "rg --files"}, "cwd": str(cwd)},
@@ -85,6 +100,7 @@ def test_unmanaged_and_bare_hub_and_home_skip(tmp_path: Path) -> None:
         assert pre.returncode == 0
         denied, _ = _is_denied(pre)
         assert not denied
+        (fake_home / ".agent-hub" / "global.json").unlink()
 
         stop = _run_hook(STOP_HOOK, {"cwd": str(cwd)}, fake_home=fake_home)
         assert stop.returncode == 0
