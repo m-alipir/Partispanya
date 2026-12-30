@@ -23,6 +23,8 @@ from agent_hub.raw_store import read_raw, save_raw
 
 _SCHEMA = """
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS session_meta (
     session_id   TEXT PRIMARY KEY,
@@ -61,6 +63,9 @@ class CacheEntry:
     raw_ref: str | None = None
 
 
+_INITIALIZED_CACHE_DBS: set[str] = set()
+
+
 class ReadCache:
     """SQLite-backed per-session file read cache (WAL mode, TTL expiry)."""
 
@@ -87,21 +92,37 @@ class ReadCache:
             conn.execute("ALTER TABLE read_cache ADD COLUMN raw_ref TEXT")
         conn.commit()
 
+    def _apply_fast_pragmas(self, conn: sqlite3.Connection) -> None:
+        conn.execute("PRAGMA synchronous = NORMAL")
+        conn.execute("PRAGMA temp_store = MEMORY")
+
     def _open_and_init(self) -> sqlite3.Connection:
+        db_key = str(self.db_path)
+        if db_key in _INITIALIZED_CACHE_DBS and self.db_path.is_file():
+            try:
+                conn = sqlite3.connect(db_key, timeout=5.0)
+                self._apply_fast_pragmas(conn)
+                return conn
+            except sqlite3.DatabaseError:
+                _INITIALIZED_CACHE_DBS.discard(db_key)
+
         try:
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            conn = sqlite3.connect(db_key, timeout=5.0)
             conn.executescript(_SCHEMA)
             self._migrate_schema(conn)
+            _INITIALIZED_CACHE_DBS.add(db_key)
             return conn
         except sqlite3.DatabaseError:
             # Self-heal corrupt SQLite file instead of failing tool calls.
+            _INITIALIZED_CACHE_DBS.discard(db_key)
             try:
                 self.db_path.unlink(missing_ok=True)
             except OSError:
                 pass
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+            conn = sqlite3.connect(db_key, timeout=5.0)
             conn.executescript(_SCHEMA)
             self._migrate_schema(conn)
+            _INITIALIZED_CACHE_DBS.add(db_key)
             return conn
 
     def close(self) -> None:
@@ -187,6 +208,51 @@ class ReadCache:
                 """,
                 (session_id, norm_path, sha256, content, step_num, now, int(full_seen), raw_ref),
             )
+
+    def record_read(
+        self,
+        session_id: str,
+        norm_path: str,
+        sha256: str,
+        content: str,
+        full_seen: int = 1,
+        raw_ref: str | None = None,
+    ) -> int:
+        """Increment session step and upsert read_cache in a single SQLite transaction."""
+        now = time.time()
+        with self._conn:
+            row = self._conn.execute(
+                "SELECT step_counter FROM session_meta WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            step = (int(row[0]) + 1) if row else 1
+            self._conn.execute(
+                """
+                INSERT INTO session_meta (session_id, step_counter, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    step_counter = excluded.step_counter,
+                    updated_at = excluded.updated_at
+                """,
+                (session_id, step, now),
+            )
+            self._conn.execute(
+                """
+                INSERT INTO read_cache (
+                    session_id, norm_path, sha256, content, step_num, updated_at, full_seen, raw_ref
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(session_id, norm_path) DO UPDATE SET
+                    sha256 = excluded.sha256,
+                    content = excluded.content,
+                    step_num = excluded.step_num,
+                    updated_at = excluded.updated_at,
+                    full_seen = excluded.full_seen,
+                    raw_ref = excluded.raw_ref
+                """,
+                (session_id, norm_path, sha256, content, step, now, int(full_seen), raw_ref),
+            )
+        return step
 
     def update_raw_ref(self, session_id: str, norm_path: str, raw_ref: str) -> None:
         with self._conn:
@@ -407,19 +473,18 @@ def hub_read_file(
                     tier=tier,
                 )
 
-            step = cache.next_step(cache_key)
             if is_truncated:
                 text, ref_id = _apply_line_cap(
                     content, lines, max_lines=max_lines, prefix="read", start_line=eff_start
                 )
-                cache.upsert_entry(
-                    cache_key, range_key, sha256, text, step,
+                cache.record_read(
+                    cache_key, range_key, sha256, text,
                     full_seen=0, raw_ref=ref_id,
                 )
             else:
                 text, ref_id = range_text, None
-                cache.upsert_entry(
-                    cache_key, range_key, sha256, range_text, step,
+                cache.record_read(
+                    cache_key, range_key, sha256, range_text,
                     full_seen=1, raw_ref=None,
                 )
 
@@ -461,20 +526,19 @@ def hub_read_file(
                     )
                 )
                 diff_text = "\n".join(diff_lines)
-                step = cache.next_step(cache_key)
                 if diff_text and len(diff_text) < raw_chars:
                     if len(diff_lines) > max_lines:
                         text, ref_id = _apply_line_cap(
                             diff_text, diff_lines, max_lines=max_lines, prefix="diff"
                         )
-                        cache.upsert_entry(
-                            cache_key, norm_path, sha256, content, step,
+                        cache.record_read(
+                            cache_key, norm_path, sha256, content,
                             full_seen=0, raw_ref=ref_id,
                         )
                     else:
                         text, ref_id = diff_text, None
-                        cache.upsert_entry(
-                            cache_key, norm_path, sha256, content, step,
+                        cache.record_read(
+                            cache_key, norm_path, sha256, content,
                             full_seen=1, raw_ref=None,
                         )
                     return {
@@ -485,23 +549,19 @@ def hub_read_file(
                         "ref_id": ref_id,
                         "tier": tier,
                     }
-            else:
-                step = cache.next_step(cache_key)
-        else:
-            step = cache.next_step(cache_key)
 
         if is_truncated:
             text, ref_id = _apply_line_cap(
                 content, lines, max_lines=max_lines, prefix="read"
             )
-            cache.upsert_entry(
-                cache_key, norm_path, sha256, content, step,
+            cache.record_read(
+                cache_key, norm_path, sha256, content,
                 full_seen=0, raw_ref=ref_id,
             )
         else:
             text, ref_id = content, None
-            cache.upsert_entry(
-                cache_key, norm_path, sha256, content, step,
+            cache.record_read(
+                cache_key, norm_path, sha256, content,
                 full_seen=1, raw_ref=None,
             )
 

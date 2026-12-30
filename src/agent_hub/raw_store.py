@@ -19,6 +19,8 @@ _RAW_INDEX_NAME = "raw_index.db"
 
 _INDEX_META_SCHEMA = """
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA temp_store = MEMORY;
 
 CREATE TABLE IF NOT EXISTS raw_docs (
     ref_id     TEXT PRIMARY KEY,
@@ -71,6 +73,8 @@ def _open_index_db() -> tuple[sqlite3.Connection, bool]:
     if db_key in _INITIALIZED_INDEX_DBS and db_path.is_file():
         try:
             conn = sqlite3.connect(db_key, timeout=5.0)
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA temp_store = MEMORY")
             return conn, _INITIALIZED_INDEX_DBS[db_key]
         except sqlite3.DatabaseError:
             _INITIALIZED_INDEX_DBS.pop(db_key, None)

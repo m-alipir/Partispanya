@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from agent_hub.config import get_backups_dir, get_hub_home
+from agent_hub.presets import CONTEXT_PROFILES, resolve_context_profile
 from agent_hub.state_manager import _atomic_write_text, _safe_read_json
 
 SUPPORTED_AGENTS: tuple[str, ...] = ("codex", "antigravity", "opencode", "claude")
@@ -434,15 +435,61 @@ def _render_codex_optimized_block(plugins: Sequence[str] = OPTIMIZED_DISABLED_PL
     return "\n".join(lines) + "\n"
 
 
+def _upsert_codex_top_level_int(text: str, key: str, value: int) -> str:
+    """Insert or update a top-level integer key in Codex config.toml (before any [section])."""
+    section_match = _TOML_SECTION_HEADER_RE.search(text)
+    head = text[: section_match.start()] if section_match else text
+    tail = text[section_match.start() :] if section_match else ""
+
+    key_re = re.compile(rf"(?m)^(\s*{re.escape(key)}\s*=\s*)([^\r\n#]+)(.*)$")
+    if key_re.search(head):
+        head = key_re.sub(rf"\g<1>{int(value)}\g<3>", head, count=1)
+    else:
+        head_stripped = head.rstrip("\n")
+        if head_stripped:
+            head = f"{head_stripped}\n{key} = {int(value)}\n\n"
+        else:
+            head = f"{key} = {int(value)}\n\n"
+    return head + tail
+
+
+def _build_context_compaction_plan(
+    context_profile: str | None,
+    auto_compact_token_limit: int | None,
+    agents: Sequence[str],
+) -> dict[str, Any] | None:
+    if not context_profile and not auto_compact_token_limit:
+        return None
+    per_agent = {
+        agent: resolve_context_profile(
+            context_profile or "custom",
+            custom_tokens=auto_compact_token_limit,
+            agent=agent,
+        )
+        for agent in agents
+    }
+    return {
+        "profile": context_profile or "custom",
+        "custom_tokens": auto_compact_token_limit,
+        "agents": per_agent,
+    }
+
+
 def _update_codex_toml(
     existing: str,
     profile: str,
     python_executable: str,
     allow_model_downgrade: bool = False,
     allow_plugin_disable: bool | None = None,
+    auto_compact_token_limit: int | None = None,
 ) -> str:
     mcp_section = _render_codex_mcp_section(python_executable)
     text = existing.replace("\r\n", "\n")
+
+    if auto_compact_token_limit is not None and int(auto_compact_token_limit) > 0:
+        text = _upsert_codex_top_level_int(
+            text, "model_auto_compact_token_limit", int(auto_compact_token_limit)
+        )
 
     # Strip any existing managed optimized-plugins block first so section slicing
     # for [mcp_servers.agent_hub] never splits its begin/end markers.
@@ -911,9 +958,21 @@ def _plan_writes(
     agents: Sequence[str],
     allow_model_downgrade: bool = False,
     allow_plugin_disable: bool | None = None,
+    context_profile: str | None = None,
+    auto_compact_token_limit: int | None = None,
 ) -> list[_PlannedWrite]:
     planned: list[_PlannedWrite] = []
     py_exe = targets.resolved_python
+
+    codex_compact_limit: int | None = None
+    if context_profile or (auto_compact_token_limit is not None and int(auto_compact_token_limit) > 0):
+        codex_compact_limit = int(
+            resolve_context_profile(
+                context_profile or "custom",
+                custom_tokens=auto_compact_token_limit,
+                agent="codex",
+            )["effective_tokens"]
+        )
 
     if "codex" in agents:
         adapters_codex = targets.resolved_adapters_dir / "codex"
@@ -940,6 +999,7 @@ def _plan_writes(
                 python_executable=py_exe,
                 allow_model_downgrade=allow_model_downgrade,
                 allow_plugin_disable=allow_plugin_disable,
+                auto_compact_token_limit=codex_compact_limit,
             )
             planned.append(
                 _PlannedWrite(
@@ -1241,6 +1301,8 @@ def preview_sync(
     include_agents: Sequence[str] | None = None,
     allow_model_downgrade: bool = False,
     allow_plugin_disable: bool | None = None,
+    context_profile: str | None = None,
+    auto_compact_token_limit: int | None = None,
 ) -> dict[str, Any]:
     """Generate unified diff previews for all target files without writing to disk."""
     norm_profile, resolved, agents = _unpack_sync_args(profile, targets, include_agents)
@@ -1250,6 +1312,8 @@ def preview_sync(
         agents=agents,
         allow_model_downgrade=allow_model_downgrade,
         allow_plugin_disable=allow_plugin_disable,
+        context_profile=context_profile,
+        auto_compact_token_limit=auto_compact_token_limit,
     )
 
     files: list[dict[str, Any]] = []
@@ -1273,6 +1337,9 @@ def preview_sync(
         "agents": agents,
         "has_changes": any(item["changed"] for item in files),
         "files": files,
+        "context_compaction": _build_context_compaction_plan(
+            context_profile, auto_compact_token_limit, agents
+        ),
         "antigravity_manual_snippet": (
             _build_antigravity_manual_snippet(resolved) if "antigravity" in agents else None
         ),
@@ -1285,6 +1352,8 @@ def apply_sync(
     include_agents: Sequence[str] | None = None,
     allow_model_downgrade: bool = False,
     allow_plugin_disable: bool | None = None,
+    context_profile: str | None = None,
+    auto_compact_token_limit: int | None = None,
 ) -> dict[str, Any]:
     """Backup target files FIRST, then apply planned sync updates."""
     norm_profile, resolved, agents = _unpack_sync_args(profile, targets, include_agents)
@@ -1294,6 +1363,8 @@ def apply_sync(
         agents=agents,
         allow_model_downgrade=allow_model_downgrade,
         allow_plugin_disable=allow_plugin_disable,
+        context_profile=context_profile,
+        auto_compact_token_limit=auto_compact_token_limit,
     )
 
     sync_id = _generate_sync_id()
@@ -1356,6 +1427,9 @@ def apply_sync(
         "agents": agents,
         "backup_dir": str(backup_dir),
         "applied_files": applied_files,
+        "context_compaction": _build_context_compaction_plan(
+            context_profile, auto_compact_token_limit, agents
+        ),
         "antigravity_manual_snippet": (
             _build_antigravity_manual_snippet(resolved) if "antigravity" in agents else None
         ),

@@ -6,14 +6,15 @@
 <title>agent-hub — Kontrol Merkezi</title>
 <style>
   :root {
-    --bg: #0b0e14;
-    --bg-elev: #121722;
-    --bg-card: #161c2a;
-    --bg-input: #0e131d;
-    --border: #242f45;
-    --border-soft: #1d2638;
-    --text: #e6edf7;
-    --muted: #8a9bb5;
+    --bg: #090d14;
+    --bg-elev: #111827;
+    --bg-card: #141c2c;
+    --bg-card-hover: #182235;
+    --bg-input: #0c121d;
+    --border: #233049;
+    --border-soft: #1a2437;
+    --text: #edf2fa;
+    --muted: #8b9db8;
     --accent: #38bdf8;
     --accent-dim: rgba(56, 189, 248, 0.14);
     --green: #22c55e;
@@ -22,20 +23,27 @@
     --amber-dim: rgba(245, 158, 11, 0.14);
     --rose: #f43f5e;
     --rose-dim: rgba(244, 63, 94, 0.14);
+    --violet: #a78bfa;
+    --violet-dim: rgba(167, 139, 250, 0.14);
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    --radius: 10px;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --radius: 12px;
   }
 
   * { box-sizing: border-box; }
   html, body {
     margin: 0;
     padding: 0;
-    background: var(--bg);
+    background:
+      radial-gradient(ellipse 80% 45% at 15% -10%, rgba(56, 189, 248, 0.08), transparent 60%),
+      radial-gradient(ellipse 65% 40% at 85% -5%, rgba(34, 197, 94, 0.06), transparent 55%),
+      var(--bg);
+    background-attachment: fixed;
     color: var(--text);
     font-family: var(--sans);
     font-size: 14px;
     line-height: 1.5;
+    font-variant-numeric: tabular-nums;
   }
 
   header {
@@ -531,14 +539,235 @@
     color: var(--muted);
     margin-bottom: 10px;
   }
+
+  /* Pulse Hero Card */
+  .pulse-card {
+    position: relative;
+    overflow: hidden;
+    background: linear-gradient(135deg, rgba(20, 28, 44, 0.96), rgba(14, 21, 34, 0.98));
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.25);
+  }
+  .pulse-card::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 4px;
+    background: var(--green);
+    transition: background 0.25s;
+  }
+  .pulse-card.mood-active::before { background: var(--accent); }
+  .pulse-card.mood-healthy::before { background: var(--green); }
+  .pulse-card.mood-watch::before { background: var(--amber); }
+  .pulse-card.mood-alert::before { background: var(--rose); }
+  .pulse-card.mood-idle::before { background: var(--muted); }
+
+  .pulse-layout {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .pulse-main {
+    flex: 1 1 420px;
+    min-width: 260px;
+  }
+  .pulse-top {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 6px;
+    flex-wrap: wrap;
+  }
+  .pulse-orb {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 0 rgba(34, 197, 94, 0.55);
+    animation: pulse-ring 2.2s infinite;
+    flex-shrink: 0;
+  }
+  .pulse-card.mood-active .pulse-orb {
+    background: var(--accent);
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.6);
+  }
+  .pulse-card.mood-watch .pulse-orb {
+    background: var(--amber);
+    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.6);
+  }
+  .pulse-card.mood-alert .pulse-orb {
+    background: var(--rose);
+    box-shadow: 0 0 0 0 rgba(244, 63, 94, 0.65);
+  }
+  .pulse-card.mood-idle .pulse-orb {
+    background: var(--muted);
+    animation: none;
+  }
+  @keyframes pulse-ring {
+    0% { box-shadow: 0 0 0 0 currentColor; opacity: 1; }
+    70% { box-shadow: 0 0 0 8px rgba(56, 189, 248, 0); opacity: 0.9; }
+    100% { box-shadow: 0 0 0 0 rgba(56, 189, 248, 0); opacity: 1; }
+  }
+  .pulse-headline {
+    margin: 0 0 4px;
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--text);
+  }
+  .pulse-summary {
+    margin: 0;
+    font-size: 13px;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .pulse-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    justify-content: flex-end;
+    flex: 0 1 380px;
+  }
+  .pulse-chip {
+    background: rgba(12, 18, 29, 0.85);
+    border: 1px solid var(--border-soft);
+    border-radius: 9px;
+    padding: 7px 11px;
+    min-width: 118px;
+  }
+  .pulse-chip-lbl {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .pulse-chip-val {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  /* Enhanced KPI Cards */
+  .kpi-card {
+    position: relative;
+    transition: border-color 0.15s, transform 0.15s;
+  }
+  .kpi-card:hover {
+    border-color: #324466;
+    transform: translateY(-1px);
+  }
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .kpi-help {
+    display: inline-grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    font-size: 10px;
+    font-weight: 700;
+    color: var(--muted);
+    background: rgba(138, 155, 181, 0.12);
+    border: 1px solid rgba(138, 155, 181, 0.25);
+    cursor: help;
+    flex-shrink: 0;
+  }
+  .kpi-mini-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .mini-stat {
+    font-family: var(--mono);
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 6px;
+    background: rgba(138, 155, 181, 0.1);
+    color: var(--muted);
+  }
+  .mini-stat.green { background: var(--green-dim); color: var(--green); }
+  .mini-stat.rose { background: var(--rose-dim); color: var(--rose); }
+  .mini-stat.amber { background: var(--amber-dim); color: var(--amber); }
+  .mini-stat.cyan { background: var(--accent-dim); color: var(--accent); }
+
+  /* Activity Timeline */
+  .activity-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .activity-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(12, 18, 29, 0.65);
+    border: 1px solid var(--border-soft);
+    font-size: 12px;
+  }
+  .activity-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .activity-desc {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text);
+  }
+  .activity-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--muted);
+  }
+
+  /* Project Inbox Banner */
+  .inbox-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .inbox-box {
+    background: var(--bg-input);
+    border: 1px solid var(--border-soft);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .badge-violet { background: var(--violet-dim); color: var(--violet); border-color: rgba(167,139,250,0.3); }
 </style>
 </head>
 <body>
 <header>
   <div class="header-inner">
     <div class="brand">
-      <div class="brand-badge">ah</div>
-      <span>agent-hub <span style="color:var(--muted);font-weight:400;">Kontrol Merkezi</span></span>
+      <div class="brand-badge">P</div>
+      <span>Partispanya <span style="color:var(--muted);font-weight:400;font-size:13px;">agent-hub Kontrol Merkezi</span></span>
     </div>
     <div class="header-meta">
       <span id="version-pill" class="badge badge-muted version-pill" style="display:none;" title="Yüklü sürüm"></span>
@@ -549,45 +778,88 @@
     </div>
   </div>
   <nav class="tabs" role="tablist">
-    <button class="tab-btn active" data-tab="lens">Tasarruf &amp; Kara Delik</button>
-    <button class="tab-btn" data-tab="projects">Projeler &amp; Graphify</button>
+    <button class="tab-btn active" data-tab="lens">Canlı Nabız &amp; Tasarruf</button>
+    <button class="tab-btn" data-tab="projects">Projeler &amp; Sağlık</button>
     <button class="tab-btn" data-tab="sync">Ajan Bağlantıları (Sync)</button>
     <button class="tab-btn" data-tab="xray">Sohbet &amp; Kota Röntgeni</button>
   </nav>
 </header>
 
 <main>
-  <!-- TAB 1: AgentLens -->
+  <!-- TAB 1: Canlı Nabız & Tasarruf -->
   <section id="tab-lens" class="tab-panel active">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap;">
-      <div class="card-sub">Genel bakış metriklerini tüm projeler veya tek bir proje için filtreleyin.</div>
+      <div class="card-sub">Partispanya'nın anlık durumu, bağlam koruması ve son müdahaleleri.</div>
       <div class="row-actions">
-        <label for="lens-project-filter" style="font-size:12px;color:var(--muted);margin:0;">Proje:</label>
-        <select id="lens-project-filter" style="width:auto;min-width:190px;padding:5px 10px;font-size:12px;">
+        <label for="lens-project-filter" style="font-size:12px;color:var(--muted);margin:0;">Kapsam:</label>
+        <select id="lens-project-filter" style="width:auto;min-width:200px;padding:5px 10px;font-size:12px;">
           <option value="all">Tümü (Evrensel)</option>
         </select>
       </div>
     </div>
+
+    <!-- Hero Pulse Card -->
+    <div id="pulse-card" class="pulse-card mood-idle">
+      <div class="pulse-layout">
+        <div class="pulse-main">
+          <div class="pulse-top">
+            <span class="pulse-orb" id="pulse-orb"></span>
+            <span class="badge badge-muted" id="pulse-mood-badge">Durum okunuyor…</span>
+            <span class="card-sub mono" id="pulse-last-seen">—</span>
+          </div>
+          <h2 class="pulse-headline" id="pulse-headline">Partispanya verileri yükleniyor…</h2>
+          <p class="pulse-summary" id="pulse-summary">Telemetri ve kalkan kayıtları okunuyor.</p>
+        </div>
+        <div class="pulse-chips">
+          <div class="pulse-chip">
+            <div class="pulse-chip-lbl">Son 1 Saat</div>
+            <div class="pulse-chip-val" id="pulse-1h">—</div>
+          </div>
+          <div class="pulse-chip">
+            <div class="pulse-chip-lbl">Net ROI / Refetch</div>
+            <div class="pulse-chip-val" id="pulse-roi">—</div>
+          </div>
+          <div class="pulse-chip">
+            <div class="pulse-chip-lbl">Kalkan Müdahalesi</div>
+            <div class="pulse-chip-val" id="pulse-interventions">—</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="grid grid-kpi">
-      <div class="card">
-        <div class="kpi-label">Kurtarılan Token (Tahmini)</div>
+      <div class="card kpi-card">
+        <div class="kpi-head">
+          <div class="kpi-label" style="margin:0;">Kurtarılan Token (Tahmini)</div>
+          <span class="kpi-help" title="Tüm araçlarda kırpma, filtreleme ve önbellek ile ajana gönderilmeden kurtarılan tahmini token (karakter / 4).">?</span>
+        </div>
         <div class="kpi-val" id="kpi-tokens" style="color:var(--green);">0</div>
         <div class="kpi-sub" id="kpi-ratio">Tasarruf oranı: %0</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Ham vs Dönen Karakter</div>
+      <div class="card kpi-card">
+        <div class="kpi-head">
+          <div class="kpi-label" style="margin:0;">Bağlam Koruması (Ham → İletilen)</div>
+          <span class="kpi-help" title="Araçların ürettiği toplam ham çıktı ve Partispanya budamasından sonra ajana iletilen net boyut.">?</span>
+        </div>
         <div class="kpi-val" id="kpi-raw" style="font-size:20px;">0 / 0</div>
         <div class="kpi-sub" id="kpi-saved-chars">0 karakter budandı</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Cache Hit Rate</div>
+      <div class="card kpi-card">
+        <div class="kpi-head">
+          <div class="kpi-label" style="margin:0;">Okuma Tasarrufu &amp; Dedup</div>
+          <span class="kpi-help" title="Üst değer hub_read ile kırpma/diff/cache sayesinde elde edilen gerçek okuma tasarrufudur. Alt satırdaki Cache Hit yalnızca aynı oturumda değişmeyen bir dosyanın birebir tekrar okunmasını (dedup) sayar; ilk okumalar ve büyük dosya kırpmaları buna dahil değildir.">?</span>
+        </div>
         <div class="kpi-val" id="kpi-cache" style="color:var(--accent);">%0</div>
         <div class="kpi-sub" id="kpi-calls">0 toplam çağrı</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Hook Müdahaleleri</div>
+      <div class="card kpi-card">
+        <div class="kpi-head">
+          <div class="kpi-label" style="margin:0;">Kalkan Denetimleri (Hooks)</div>
+          <span class="kpi-help" title="Pre-tool hook katmanının denetlediği toplam araç çağrısı ve karar dağılımı.">?</span>
+        </div>
         <div class="kpi-val" id="kpi-hooks">0</div>
         <div class="kpi-sub" id="kpi-hook-sub">hooks.jsonl kayıtları</div>
+        <div class="kpi-mini-row" id="kpi-hook-chips"></div>
       </div>
     </div>
 
@@ -608,34 +880,53 @@
     <div class="grid grid-2 mt-16">
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Araç Bazlı Kırılım</h3>
-          <span class="card-sub">calls &amp; saved_chars</span>
+          <div>
+            <h3 class="card-title">Partispanya Az Önce Ne Yaptı?</h3>
+            <div class="card-sub">Son araç işlemleri ve anlık tasarruf özeti</div>
+          </div>
+          <span class="badge badge-cyan">canlı akış</span>
         </div>
-        <div id="by-tool-container"><div class="empty">Henüz telemetri kaydı yok.</div></div>
+        <div id="recent-activity-container" class="activity-list"><div class="empty">Henüz aktivite kaydı yok.</div></div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <h3 class="card-title">Kara Delik &amp; Model Uyarıları</h3>
-          <span class="card-sub">en maliyetli çağrılar</span>
+          <div>
+            <h3 class="card-title">Araç Bazlı Katkı</h3>
+            <div class="card-sub">çağrı sayısı · kurtarılan karakter · ort. süre</div>
+          </div>
+          <span class="card-sub">telemetry</span>
         </div>
-        <div id="warnings-container"></div>
-        <div id="top-costly-container"><div class="empty">Henüz yüksek maliyetli çağrı yok.</div></div>
+        <div id="by-tool-container"><div class="empty">Henüz telemetri kaydı yok.</div></div>
       </div>
     </div>
 
     <div class="card mt-16">
       <div class="card-header">
         <div>
-          <h3 class="card-title">Canlı <code>hooks.jsonl</code> Akışı (Son 50)</h3>
-          <div class="card-sub">Ajan araç çağrılarına uygulanan hook kararlarını (izin, engelleme, yeniden yazma) gerçek zamanlı listeler.</div>
+          <h3 class="card-title">Kara Delik &amp; Yüksek Maliyetli Çağrılar</h3>
+          <div class="card-sub">En yüksek ham çıktı üreten çağrılar ve düşük budama uyarıları</div>
+        </div>
+        <span class="card-sub">en maliyetli 6 çağrı</span>
+      </div>
+      <div id="warnings-container"></div>
+      <div id="top-costly-container"><div class="empty">Henüz yüksek maliyetli çağrı yok.</div></div>
+    </div>
+
+    <div class="card mt-16">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Canlı Kalkan Akışı (<code>hooks.jsonl</code> · Son 50)</h3>
+          <div class="card-sub">Ajan araç çağrılarına uygulanan izin, engelleme, kırpma/dönüştürme ve yönlendirme kararları.</div>
         </div>
         <div class="row-actions">
           <div class="filter-pills" id="hook-filters">
             <button class="pill active" data-filter="all">Tümü</button>
-            <button class="pill" data-filter="allow">allow</button>
-            <button class="pill" data-filter="block">block</button>
-            <button class="pill" data-filter="rewrite">rewrite</button>
+            <button class="pill" data-filter="interventions">Sadece Müdahaleler</button>
+            <button class="pill" data-filter="allow">İzin</button>
+            <button class="pill" data-filter="deny">Engellenen</button>
+            <button class="pill" data-filter="overwrite">Kırpılan</button>
+            <button class="pill" data-filter="bounce">Yönlendirilen</button>
           </div>
           <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer;">
             <input type="checkbox" id="auto-refresh-toggle" style="width:auto;" checked />
@@ -688,6 +979,36 @@
           <button id="reload-selected-project-btn" class="btn-sm">Durumu Yenile</button>
           <span class="badge badge-cyan">çift yönlü</span>
         </div>
+      </div>
+
+      <!-- Project Health & Intervention Inbox -->
+      <div id="project-inbox-panel" class="card" style="background:var(--bg-elev);margin-bottom:16px;">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">Proje Sağlık &amp; Müdahale Kutusu (Inbox)</h3>
+            <div class="card-sub">Riskli dosyalar, ekip çakışmaları, kanıt paketleri ve Net ROI özeti</div>
+          </div>
+          <span id="inbox-review-badge" class="badge badge-muted">kontrol ediliyor…</span>
+        </div>
+        <div class="inbox-grid">
+          <div class="inbox-box">
+            <div class="pulse-chip-lbl">Aktif Görev</div>
+            <div id="inbox-active-task" class="pulse-chip-val" style="white-space:normal;">—</div>
+          </div>
+          <div class="inbox-box">
+            <div class="pulse-chip-lbl">Net ROI Durumu</div>
+            <div id="inbox-net-roi" class="pulse-chip-val">—</div>
+          </div>
+          <div class="inbox-box">
+            <div class="pulse-chip-lbl">Riskli Dosyalar</div>
+            <div id="inbox-risks" class="pulse-chip-val">—</div>
+          </div>
+          <div class="inbox-box">
+            <div class="pulse-chip-lbl">Çakışma &amp; Kanıtlar</div>
+            <div id="inbox-collisions" class="pulse-chip-val">—</div>
+          </div>
+        </div>
+        <div id="inbox-details"></div>
       </div>
 
       <div class="grid grid-2">
@@ -1108,19 +1429,137 @@
   }
 
   // Stats / AgentLens
-  function decisionBadge(dec) {
+  function decisionMeta(dec) {
     const d = String(dec || "").toLowerCase();
-    if (d.includes("block") || d.includes("deny")) return `<span class="badge badge-rose">${esc(dec)}</span>`;
-    if (d.includes("rewrite") || d.includes("modify") || d.includes("warn")) return `<span class="badge badge-amber">${esc(dec)}</span>`;
-    if (d.includes("allow") || d.includes("pass")) return `<span class="badge badge-green">${esc(dec)}</span>`;
-    return `<span class="badge badge-muted">${esc(dec || "—")}</span>`;
+    if (d.includes("block") || d.includes("deny")) {
+      return { cls: "badge-rose", label: dec === "deny" ? "engellendi" : dec, group: "deny" };
+    }
+    if (d.includes("overwrite") || d.includes("rewrite") || d.includes("modify") || d.includes("warn")) {
+      return { cls: "badge-amber", label: dec === "overwrite" ? "kırpıldı" : dec, group: "overwrite" };
+    }
+    if (d.includes("bounce") || d.includes("redirect")) {
+      return { cls: "badge-cyan", label: dec === "bounce" ? "yönlendirildi" : dec, group: "bounce" };
+    }
+    if (d.includes("allow") || d.includes("pass")) {
+      return { cls: "badge-green", label: dec === "allow" ? "izin" : dec, group: "allow" };
+    }
+    return { cls: "badge-muted", label: dec || "—", group: "other" };
+  }
+
+  function decisionBadge(dec) {
+    const meta = decisionMeta(dec);
+    return `<span class="badge ${meta.cls}" title="${esc(dec || "")}">${esc(meta.label)}</span>`;
+  }
+
+  function fmtRelativeTime(ts) {
+    if (!ts) return "—";
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return fmtTimeHHMM(ts);
+    const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+    if (diffSec < 60) return `${diffSec} sn önce`;
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} dk önce`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} sa önce`;
+    const diffDay = Math.floor(diffHr / 24);
+    return `${diffDay} gün önce`;
+  }
+
+  function fmtDuration(ms) {
+    if (ms == null || Number.isNaN(Number(ms))) return "";
+    const v = Number(ms);
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}s`;
+    return `${Math.round(v)}ms`;
+  }
+
+  function renderPulse(pulse, netRoi) {
+    const card = $("pulse-card");
+    if (!card || !pulse) return;
+    const mood = pulse.mood || "idle";
+    card.className = `pulse-card mood-${mood}`;
+    const moodBadge = $("pulse-mood-badge");
+    const badgeCls = mood === "active" ? "badge-cyan"
+      : mood === "healthy" ? "badge-green"
+      : mood === "watch" ? "badge-amber"
+      : mood === "alert" ? "badge-rose"
+      : "badge-muted";
+    moodBadge.className = `badge ${badgeCls}`;
+    moodBadge.textContent = pulse.label || "Durum";
+
+    const lastSeenParts = [];
+    if (pulse.last_activity_ts) lastSeenParts.push(`Son hareket: ${fmtRelativeTime(pulse.last_activity_ts)}`);
+    if (pulse.last_project) lastSeenParts.push(pulse.last_project);
+    if (pulse.last_tool) lastSeenParts.push(pulse.last_tool);
+    $("pulse-last-seen").textContent = lastSeenParts.length ? lastSeenParts.join(" · ") : "Aktivite bekleniyor";
+
+    $("pulse-headline").textContent = pulse.headline || "Partispanya hazır.";
+    $("pulse-summary").textContent = pulse.summary || "";
+
+    const r1hCalls = Number(pulse.recent_1h_calls || 0);
+    const r1hTok = Number(pulse.recent_1h_saved_tokens || 0);
+    $("pulse-1h").textContent = r1hCalls > 0 ? `${fmt(r1hCalls)} çağrı · ~${fmtCompact(r1hTok)} tok` : "Sessiz";
+
+    const roiStatus = (netRoi && netRoi.status) || pulse.net_roi_status || "no_data";
+    const refetchPct = pulse.refetch_ratio_pct ?? 0;
+    const roiText = roiStatus === "positive" ? `Pozitif · %${refetchPct} refetch`
+      : roiStatus === "negative" ? `Negatif · %${refetchPct} refetch`
+      : "Veri yok";
+    $("pulse-roi").textContent = roiText;
+    $("pulse-roi").style.color = roiStatus === "negative" ? "var(--rose)" : (roiStatus === "positive" ? "var(--green)" : "var(--muted)");
+
+    const interv = Number(pulse.interventions_count || 0);
+    const denied = Number(pulse.denied_count || 0);
+    $("pulse-interventions").textContent = `${fmt(interv)} (${fmt(denied)} engel)`;
+  }
+
+  function renderRecentActivity(items) {
+    const box = $("recent-activity-container");
+    if (!box) return;
+    if (!Array.isArray(items) || !items.length) {
+      box.innerHTML = `<div class="empty">Henüz araç aktivitesi yok.</div>`;
+      return;
+    }
+    box.innerHTML = items.slice(0, 8).map((a) => {
+      const toolCls = a.cache_hit ? "badge-green"
+        : a.tool === "hub_exec" ? "badge-violet"
+        : a.tool === "hub_search" ? "badge-amber"
+        : "badge-cyan";
+      const proj = a.project_name || pathBase(a.project_root) || "genel";
+      let summary = "";
+      if (a.cache_hit) {
+        summary = `Önbellekten döndü (${fmtCompact(a.saved_chars)} krk tasarruf)`;
+      } else if (a.saved_chars > 0) {
+        summary = `${fmtCompact(a.raw_chars)} → ${fmtCompact(a.returned_chars)} (%${a.savings_pct} tasarruf)`;
+      } else if (a.raw_chars === 0 && a.tool === "hub_read") {
+        summary = `Dosya bulunamadı / boş okuma`;
+      } else {
+        summary = `${fmtCompact(a.returned_chars)} krk iletildi`;
+      }
+      if (a.cmd) {
+        summary += ` · ${a.cmd}`;
+      }
+      const dur = fmtDuration(a.duration_ms);
+      return `<div class="activity-row">
+        <div class="activity-left">
+          <span class="badge ${toolCls}" style="flex-shrink:0;">${esc(a.tool)}</span>
+          <span class="mono" style="color:var(--muted);font-size:11px;flex-shrink:0;">${esc(proj)}</span>
+          <span class="activity-desc" title="${esc(summary)}">${esc(summary)}</span>
+        </div>
+        <div class="activity-meta">
+          ${dur ? `<span>${esc(dur)}</span>` : ""}
+          <span title="${esc(a.ts || "")}">${esc(fmtRelativeTime(a.ts))}</span>
+        </div>
+      </div>`;
+    }).join("");
   }
 
   function renderHooks() {
     const tbody = $("hooks-tbody");
     const rows = cachedHooks.filter((h) => {
       if (hookFilter === "all") return true;
-      return String(h.decision || "").toLowerCase().includes(hookFilter);
+      const g = decisionMeta(h.decision).group;
+      if (hookFilter === "interventions") return g !== "allow";
+      return g === hookFilter;
     });
     if (!rows.length) {
       tbody.innerHTML = `<tr><td colspan="6" class="empty">Bu filtreyle eşleşen hook kaydı yok.</td></tr>`;
@@ -1139,7 +1578,7 @@
         <td>${esc(adapter)}</td>
         <td class="mono">${esc(tool)}</td>
         <td>${decisionBadge(h.decision)}</td>
-        <td class="mono" style="color:var(--muted);">${esc(detail || "—")}</td>
+        <td class="mono" style="color:var(--muted);word-break:break-word;">${esc(detail || "—")}</td>
       </tr>`;
     }).join("");
   }
@@ -1152,18 +1591,67 @@
         : "/api/stats";
       const s = await api(statsUrl);
       setBackendStatus(true);
-      $("kpi-tokens").textContent = fmt(s.estimated_tokens_saved);
-      $("kpi-ratio").textContent = `Tasarruf oranı: %${s.savings_ratio_pct ?? 0}`;
-      const kpiRaw = $("kpi-raw");
-      kpiRaw.textContent = `${fmtCompact(s.total_raw_chars)} / ${fmtCompact(s.total_returned_chars)}`;
-      kpiRaw.title = `Ham: ${fmt(s.total_raw_chars)} karakter · Dönen: ${fmt(s.total_returned_chars)} karakter`;
-      $("kpi-saved-chars").textContent = `${fmt(s.total_saved_chars)} karakter budandı`;
-      $("kpi-cache").textContent = `%${Math.round((s.cache_hit_rate || 0) * 100)}`;
-      $("kpi-calls").textContent = `${fmt(s.total_calls)} toplam çağrı (${fmt(s.cache_hits)} hit)`;
-      $("kpi-hooks").textContent = fmt(s.hook_events);
+      const fallbackPulse = s.pulse || (() => {
+        const decs = s.hook_decisions || {};
+        const denied = Number(decs.deny || 0) + Number(decs.block || 0);
+        const ovw = Number(decs.overwrite || 0) + Number(decs.rewrite || 0) + Number(decs.modify || 0);
+        const bounce = Number(decs.bounce || 0);
+        const ratio = s.savings_ratio_pct ?? 0;
+        const calls = Number(s.total_calls || 0);
+        return {
+          mood: calls > 0 ? "healthy" : "idle",
+          label: calls > 0 ? "Sakin & Verimli" : "Beklemede",
+          headline: calls > 0
+            ? `Sistem çalışıyor — genel tasarruf oranı %${ratio} (tam nabız için hub ui yeniden başlatın).`
+            : "Henüz aktif ajan trafiği kaydedilmedi.",
+          summary: `Toplam ${fmt(calls)} çağrıda ~${fmtCompact(s.estimated_tokens_saved)} token kurtarıldı, ${fmt(denied + ovw + bounce)} kalkan müdahalesi yapıldı.`,
+          denied_count: denied,
+          overwritten_count: ovw,
+          bounced_count: bounce,
+          interventions_count: denied + ovw + bounce,
+          refetch_ratio_pct: 0,
+          net_roi_status: calls > 0 ? "positive" : "no_data",
+        };
+      })();
+      renderPulse(fallbackPulse, s.net_roi);
+      renderRecentActivity(s.recent_activity || []);
 
-      const decParts = Object.entries(s.hook_decisions || {}).map(([k, v]) => `${k}: ${v}`);
-      $("kpi-hook-sub").textContent = decParts.length ? decParts.join(" · ") : "hooks.jsonl kayıtları";
+      $("kpi-tokens").textContent = fmtCompact(s.estimated_tokens_saved);
+      $("kpi-tokens").title = `${fmt(s.estimated_tokens_saved)} tahmini token kurtarıldı`;
+      const refetchPct = fallbackPulse.refetch_ratio_pct ?? 0;
+      $("kpi-ratio").textContent = `Tasarruf oranı: %${s.savings_ratio_pct ?? 0} · Refetch: %${refetchPct}`;
+
+      const kpiRaw = $("kpi-raw");
+      kpiRaw.textContent = `${fmtCompact(s.total_raw_chars)} → ${fmtCompact(s.total_returned_chars)}`;
+      kpiRaw.title = `Ham: ${fmt(s.total_raw_chars)} karakter · Dönen: ${fmt(s.total_returned_chars)} karakter`;
+      $("kpi-saved-chars").textContent = `${fmtCompact(s.total_saved_chars)} karakter budandı (${fmt(s.total_calls)} çağrı)`;
+
+      // Okuma tasarrufu (ana değer) + Birebir tekrar engelleme / Cache Hit (net alt açıklama)
+      const hasReadSavings = s.read_savings_pct !== undefined && s.read_savings_pct !== null;
+      const readSavingsPct = hasReadSavings ? Number(s.read_savings_pct) : Number(s.savings_ratio_pct ?? 0);
+      const dedupPct = ((s.cache_hit_rate || 0) * 100).toFixed(1).replace(/\.0$/, "");
+      $("kpi-cache").textContent = `%${readSavingsPct}`;
+      $("kpi-cache").title = hasReadSavings
+        ? `hub_read ile ${fmt(s.read_saved_chars || 0)} / ${fmt(s.read_raw_chars || 0)} karakter tasarruf edildi. Birebir tekrar okuma (dedup cache hit): ${fmt(s.cache_hits)} / ${fmt(s.cacheable_calls || 0)} (%${dedupPct}).`
+        : `Genel tasarruf oranı gösteriliyor (detaylı okuma metriği için hub ui yeniden başlatın). Birebir dedup cache hit: ${fmt(s.cache_hits)} / ${fmt(s.cacheable_calls || 0)} (%${dedupPct}).`;
+      $("kpi-calls").textContent = `Birebir dedup (Cache Hit): %${dedupPct} (${fmt(s.cache_hits)} / ${fmt(s.cacheable_calls || 0)})`;
+
+      $("kpi-hooks").textContent = fmt(s.hook_events);
+      const decs = s.hook_decisions || {};
+      const allowN = Number(decs.allow || 0) + Number(decs.pass || 0);
+      const denyN = Number(decs.deny || 0) + Number(decs.block || 0);
+      const ovwN = Number(decs.overwrite || 0) + Number(decs.rewrite || 0) + Number(decs.modify || 0);
+      const bounceN = Number(decs.bounce || 0);
+      $("kpi-hook-sub").textContent = `${fmt(denyN + ovwN + bounceN)} aktif müdahale`;
+      const chipsEl = $("kpi-hook-chips");
+      if (chipsEl) {
+        const chips = [];
+        if (allowN) chips.push(`<span class="mini-stat green">izin ${fmtCompact(allowN)}</span>`);
+        if (denyN) chips.push(`<span class="mini-stat rose">engel ${fmt(denyN)}</span>`);
+        if (ovwN) chips.push(`<span class="mini-stat amber">kırpma ${fmt(ovwN)}</span>`);
+        if (bounceN) chips.push(`<span class="mini-stat cyan">yönl. ${fmt(bounceN)}</span>`);
+        chipsEl.innerHTML = chips.join("");
+      }
 
       const raw = Number(s.total_raw_chars || 0);
       const savedPct = raw > 0 ? Math.min(100, (Number(s.total_saved_chars || 0) / raw) * 100) : 0;
@@ -1178,10 +1666,11 @@
       $("by-tool-container").innerHTML = byTool.length
         ? byTool.map(([name, info]) => {
             const pct = Math.max(2, Math.round((Number(info.saved_chars || 0) / maxSaved) * 100));
+            const avgDur = info.avg_duration_ms != null ? ` · ${fmtDuration(info.avg_duration_ms)}` : "";
             return `<div class="bar-row">
               <span class="mono" title="${esc(name)}" style="overflow:hidden;text-overflow:ellipsis;">${esc(name)}</span>
               <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-              <span class="mono" title="${fmt(info.calls)} çağrı · ${fmt(info.saved_chars)} karakter kurtarıldı" style="text-align:right;color:var(--text);font-weight:500;">${fmt(info.calls)} · ${fmtCompact(info.saved_chars)}</span>
+              <span class="mono" title="${fmt(info.calls)} çağrı · ${fmt(info.saved_chars)} karakter kurtarıldı${avgDur}" style="text-align:right;color:var(--text);font-weight:500;">${fmt(info.calls)} · ${fmtCompact(info.saved_chars)}${avgDur}</span>
             </div>`;
           }).join("")
         : `<div class="empty">Henüz telemetri kaydı yok.</div>`;
@@ -1296,6 +1785,57 @@
     $("state-md-preview").textContent = mdText || "Henüz STATE.md içeriği oluşturulmadı. 'State Kaydet' veya 'Kaydet & Mühürle' ile oluşturabilirsiniz.";
   }
 
+  function renderProjectInbox(inbox) {
+    const badge = $("inbox-review-badge");
+    const taskEl = $("inbox-active-task");
+    const roiEl = $("inbox-net-roi");
+    const riskEl = $("inbox-risks");
+    const colEl = $("inbox-collisions");
+    const detailsEl = $("inbox-details");
+    if (!badge || !inbox) return;
+
+    if (inbox.needs_human_review) {
+      badge.className = "badge badge-amber";
+      badge.textContent = "İnsan İncelemesi Öneriliyor";
+    } else {
+      badge.className = "badge badge-green";
+      badge.textContent = "Temiz · Sorun Yok";
+    }
+
+    const t = inbox.active_task || {};
+    taskEl.textContent = t.title ? `${t.id ? `[${t.id}] ` : ""}${t.title} (${t.status || "idle"})` : "Aktif görev yok";
+
+    const roi = inbox.net_roi || {};
+    const rPct = Math.round(Number(roi.refetch_ratio || 0) * 1000) / 10;
+    roiEl.textContent = roi.status === "no_data"
+      ? "Veri yok"
+      : `${fmtCompact(roi.net_saved_chars || 0)} net · %${rPct} refetch`;
+    roiEl.style.color = roi.status === "negative" ? "var(--rose)" : (roi.status === "positive" ? "var(--green)" : "var(--muted)");
+
+    const risks = inbox.risk_summary || { high: [], critical: [], total_flagged: 0 };
+    riskEl.textContent = risks.total_flagged
+      ? `${(risks.critical || []).length} kritik · ${(risks.high || []).length} yüksek`
+      : "0 işaretli dosya";
+    riskEl.style.color = (risks.critical || []).length ? "var(--rose)" : (risks.total_flagged ? "var(--amber)" : "var(--green)");
+
+    const cols = inbox.path_collisions || [];
+    const evs = inbox.evidence_bundles || [];
+    colEl.textContent = `${cols.length} çakışma · ${evs.length} kanıt paketi`;
+    colEl.style.color = cols.length ? "var(--rose)" : "var(--text)";
+
+    const notes = [];
+    cols.forEach((c) => {
+      notes.push(`<div class="warn-item high">Path çakışması: <code class="mono">${esc(c.path)}</code> (${esc((c.owners || []).join(", "))})</div>`);
+    });
+    (risks.critical || []).slice(0, 3).forEach((r) => {
+      notes.push(`<div class="warn-item high">Kritik riskli dosya: <code class="mono">${esc(r.path)}</code></div>`);
+    });
+    (risks.high || []).slice(0, 3).forEach((r) => {
+      notes.push(`<div class="warn-item">Yüksek riskli dosya: <code class="mono">${esc(r.path)}</code></div>`);
+    });
+    detailsEl.innerHTML = notes.join("");
+  }
+
   async function loadProjectEditor(root) {
     if (!root) {
       $("project-editor-panel").style.display = "none";
@@ -1312,12 +1852,14 @@
     });
 
     try {
-      const [rolesRes, stateRes] = await Promise.all([
+      const [rolesRes, stateRes, inboxRes] = await Promise.all([
         api(`/api/projects/roles?root=${encodeURIComponent(root)}`),
         api(`/api/projects/state?root=${encodeURIComponent(root)}`),
+        api(`/api/projects/inbox?root=${encodeURIComponent(root)}`).catch(() => null),
       ]);
       populateRoleInputs(rolesRes.roles || {});
       populateStateInputs(stateRes.state || {}, stateRes.state_md || "");
+      if (inboxRes && inboxRes.ok) renderProjectInbox(inboxRes);
     } catch (err) {
       toast("Proje detayları yüklenemedi: " + err.message, true);
     }
@@ -1685,11 +2227,27 @@
   });
 
   // Session X-Ray & Handoff
+  let xrayAbortCtrl = null;
   async function loadXray() {
+    if (xrayAbortCtrl) {
+      xrayAbortCtrl.abort();
+    }
+    xrayAbortCtrl = new AbortController();
+    const signal = xrayAbortCtrl.signal;
     const rawRoot = $("xray-root-select").value || "all";
     const qs = (rawRoot && rawRoot !== "all") ? `?root=${encodeURIComponent(rawRoot)}` : "";
+    const refreshBtn = $("xray-refresh-btn");
+    const tbody = $("xray-sessions-tbody");
+    if (refreshBtn) {
+      refreshBtn.disabled = true;
+      refreshBtn.textContent = "Taranıyor…";
+    }
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="7" class="empty">Oturumlar taranıyor…</td></tr>`;
+    }
     try {
-      const data = await api(`/api/sessions/xray${qs}`);
+      const data = await api(`/api/sessions/xray${qs}`, { signal });
+      if (signal.aborted) return;
       const threshold = Number(data.token_threshold || 0);
       const sessions = Array.isArray(data.sessions) ? data.sessions : [];
       const warnings = Array.isArray(data.warnings) ? data.warnings : [];
@@ -1792,7 +2350,13 @@
         }).join("");
       }
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       toast("Session X-Ray yüklenemedi: " + err.message, true);
+    } finally {
+      if (refreshBtn && !signal.aborted) {
+        refreshBtn.disabled = false;
+        refreshBtn.textContent = "Röntgeni Yenile";
+      }
     }
   }
 
@@ -1827,7 +2391,11 @@
 
   // Global refresh & auto-refresh
   async function refreshAll() {
-    await Promise.all([loadHealth(), loadStats(), loadProjects(), loadSyncStatus(), loadXray()]);
+    const tasks = [loadHealth(), loadStats(), loadProjects(), loadSyncStatus()];
+    if ($("tab-xray").classList.contains("active")) {
+      tasks.push(loadXray());
+    }
+    await Promise.all(tasks);
   }
   $("refresh-all-btn").addEventListener("click", refreshAll);
   $("reload-projects-btn").addEventListener("click", loadProjects);

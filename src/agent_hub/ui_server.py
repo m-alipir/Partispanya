@@ -10,11 +10,13 @@ from __future__ import annotations
 import json
 import threading
 import webbrowser
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 from starlette.applications import Starlette
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
@@ -316,6 +318,163 @@ def _default_sync_status() -> dict[str, Any]:
 # Telemetry / stats helpers
 # ---------------------------------------------------------------------------
 
+def _parse_iso_ts(raw_ts: Any) -> datetime | None:
+    if not raw_ts:
+        return None
+    text = str(raw_ts).strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        return None
+
+
+def _build_pulse_summary(
+    summary: dict[str, Any],
+    telemetry_entries: list[dict[str, Any]],
+    hooks: list[dict[str, Any]],
+    net_roi: dict[str, Any],
+    warnings: list[dict[str, str]],
+    savings_ratio: float,
+) -> dict[str, Any]:
+    """Build a human-friendly status / mood snapshot answering 'What is Partispanya doing right now?'."""
+    now = datetime.now(timezone.utc)
+    recent_1h_calls = 0
+    recent_1h_saved_chars = 0
+    last_dt: datetime | None = None
+    last_ts_str: str | None = None
+    last_project = ""
+    last_tool = ""
+
+    for entry in telemetry_entries:
+        dt = _parse_iso_ts(entry.get("ts"))
+        if dt is not None:
+            if last_dt is None or dt > last_dt:
+                last_dt = dt
+                last_ts_str = str(entry.get("ts"))
+                last_project = Path(str(entry.get("project_root") or "")).name if entry.get("project_root") else ""
+                last_tool = str(entry.get("tool") or "")
+            if (now - dt).total_seconds() <= 3600:
+                recent_1h_calls += 1
+                raw = int(entry.get("raw_chars", 0) or 0)
+                ret = int(entry.get("returned_chars", 0) or 0)
+                recent_1h_saved_chars += int(entry.get("saved_chars", max(0, raw - ret)) or 0)
+
+    for hook in hooks[-100:]:
+        dt = _parse_iso_ts(hook.get("ts"))
+        if dt is not None and (last_dt is None or dt > last_dt):
+            last_dt = dt
+            last_ts_str = str(hook.get("ts"))
+
+    hook_decisions = summary.get("hook_decisions") or {}
+    denied_count = int(hook_decisions.get("deny", 0) or 0) + int(hook_decisions.get("block", 0) or 0)
+    overwritten_count = (
+        int(hook_decisions.get("overwrite", 0) or 0)
+        + int(hook_decisions.get("rewrite", 0) or 0)
+        + int(hook_decisions.get("modify", 0) or 0)
+    )
+    bounced_count = int(hook_decisions.get("bounce", 0) or 0)
+    interventions_count = denied_count + overwritten_count + bounced_count
+
+    total_calls = int(summary.get("total_calls", 0) or 0)
+    refetch_ratio_pct = round(float(net_roi.get("refetch_ratio", 0.0) or 0.0) * 100, 1)
+    roi_status = str(net_roi.get("status") or "no_data")
+    high_warnings = sum(1 for w in warnings if w.get("severity") == "high")
+    idle_minutes = round((now - last_dt).total_seconds() / 60.0, 1) if last_dt is not None else None
+
+    if total_calls == 0 and len(hooks) == 0:
+        mood = "idle"
+        label = "Beklemede"
+        headline = "Henüz aktif ajan trafiği kaydedilmedi."
+        summary_text = "Bir projede MCP araçları veya hook kalkanı çalıştığında canlı nabız burada görünecek."
+    elif roi_status == "negative":
+        mood = "alert"
+        label = "Verimlilik Uyarısı"
+        headline = "Geri okuma (refetch) maliyeti tasarrufu aştı."
+        summary_text = (
+            f"Refetch oranı %{refetch_ratio_pct}. Bazı büyük çıktılar kırpıldıktan sonra tekrar tam çekiliyor; "
+            "proje vitesini (tier) veya okuma limitini gözden geçirin."
+        )
+    elif high_warnings > 0:
+        mood = "watch"
+        label = "Dikkat Gerekiyor"
+        headline = f"{high_warnings} yüksek maliyetli çağrı tespit edildi, ancak genel tasarruf %{savings_ratio}."
+        summary_text = (
+            f"Toplam {total_calls:,} çağrıda ~{int(summary.get('estimated_tokens_saved', 0) or 0):,} token kurtarıldı "
+            f"ve {interventions_count:,} kalkan müdahalesi yapıldı."
+        )
+    elif idle_minutes is not None and idle_minutes <= 15:
+        mood = "active"
+        label = "Aktif Koruma"
+        headline = f"Partispanya şu an çalışıyor — %{savings_ratio} bağlam tasarrufu sağlanıyor."
+        summary_text = (
+            f"Son 1 saatte {recent_1h_calls:,} araç çağrısı işlendi (~{recent_1h_saved_chars // 4:,} token kurtarıldı). "
+            f"Toplam {denied_count:,} engelleme ve {overwritten_count + bounced_count:,} yönlendirme/kırpma kaydedildi."
+        )
+    else:
+        mood = "healthy"
+        label = "Sakin & Verimli"
+        headline = f"Sistem dengeli — genel tasarruf oranı %{savings_ratio}."
+        summary_text = (
+            f"Toplam {total_calls:,} araç çağrısında ~{int(summary.get('estimated_tokens_saved', 0) or 0):,} token kurtarıldı; "
+            f"refetch oranı yalnızca %{refetch_ratio_pct}."
+        )
+
+    return {
+        "mood": mood,
+        "label": label,
+        "headline": headline,
+        "summary": summary_text,
+        "last_activity_ts": last_ts_str,
+        "idle_minutes": idle_minutes,
+        "last_project": last_project,
+        "last_tool": last_tool,
+        "recent_1h_calls": recent_1h_calls,
+        "recent_1h_saved_tokens": recent_1h_saved_chars // 4,
+        "denied_count": denied_count,
+        "overwritten_count": overwritten_count,
+        "bounced_count": bounced_count,
+        "interventions_count": interventions_count,
+        "refetch_ratio_pct": refetch_ratio_pct,
+        "net_roi_status": roi_status,
+    }
+
+
+def _build_recent_activity(telemetry_entries: list[dict[str, Any]], limit: int = 12) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for entry in reversed(telemetry_entries[-limit:]):
+        raw = int(entry.get("raw_chars", 0) or 0)
+        returned = int(entry.get("returned_chars", 0) or 0)
+        saved = int(entry.get("saved_chars", max(0, raw - returned)) or 0)
+        pct = round((saved / raw) * 100, 1) if raw > 0 else 0.0
+        proj_root = str(entry.get("project_root") or "")
+        proj_name = Path(proj_root).name if proj_root else ""
+        items.append(
+            {
+                "ts": entry.get("ts"),
+                "project_root": proj_root,
+                "project_name": proj_name,
+                "tool": str(entry.get("tool") or "unknown"),
+                "raw_chars": raw,
+                "returned_chars": returned,
+                "saved_chars": saved,
+                "savings_pct": pct,
+                "cache_hit": bool(entry.get("cache_hit")),
+                "is_refetch": bool(entry.get("is_refetch")),
+                "duration_ms": entry.get("duration_ms"),
+                "exit_code": entry.get("exit_code"),
+                "cmd": entry.get("cmd"),
+            }
+        )
+    return items
+
+
 def _build_stats_payload(project: str | None = None) -> dict[str, Any]:
     active_project = project.strip() if isinstance(project, str) and project.strip().lower() not in ("", "all") else None
     summary = summarize_telemetry(project=active_project)
@@ -360,10 +519,23 @@ def _build_stats_payload(project: str | None = None) -> dict[str, Any]:
     total_raw = int(summary.get("total_raw_chars", 0) or 0)
     total_saved = int(summary.get("total_saved_chars", 0) or 0)
     savings_ratio = round((total_saved / total_raw) * 100, 1) if total_raw > 0 else 0.0
+    net_roi = compute_net_roi(project_root=active_project)
+    pulse = _build_pulse_summary(
+        summary=summary,
+        telemetry_entries=telemetry_entries,
+        hooks=hooks,
+        net_roi=net_roi,
+        warnings=warnings,
+        savings_ratio=savings_ratio,
+    )
+    recent_activity = _build_recent_activity(telemetry_entries, limit=12)
 
     return {
         **summary,
         "savings_ratio_pct": savings_ratio,
+        "net_roi": net_roi,
+        "pulse": pulse,
+        "recent_activity": recent_activity,
         "recent_hooks": recent_hooks,
         "top_costly": top_costly,
         "warnings": warnings,
@@ -403,11 +575,13 @@ async def handle_version(request: Request) -> JSONResponse:
 
 async def handle_stats(request: Request) -> JSONResponse:
     project = (request.query_params.get("project") or "").strip() or None
-    return JSONResponse(_build_stats_payload(project=project))
+    payload = await run_in_threadpool(_build_stats_payload, project)
+    return JSONResponse(payload)
 
 
 async def handle_list_projects(_request: Request) -> JSONResponse:
-    return JSONResponse({"projects": _safe_list_registered_projects(), "tiers": list(TIER_PRESETS.keys())})
+    projects = await run_in_threadpool(_safe_list_registered_projects)
+    return JSONResponse({"projects": projects, "tiers": list(TIER_PRESETS.keys())})
 
 
 async def handle_set_project_tier(request: Request) -> JSONResponse:
@@ -778,9 +952,9 @@ async def handle_sessions_xray(request: Request) -> JSONResponse:
     raw_root = (request.query_params.get("root") or "").strip() or None
     try:
         if raw_root and raw_root.lower() != "all":
-            result = scan_sessions(root=raw_root, project_root=raw_root)
+            result = await run_in_threadpool(scan_sessions, raw_root, None, 25, raw_root)
         else:
-            result = scan_sessions(root=None, project_root=None)
+            result = await run_in_threadpool(scan_sessions, None, None, 25, None)
         return JSONResponse({"ok": True, **result})
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)

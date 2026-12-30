@@ -104,3 +104,55 @@ def test_inbox_aggregates_evidence_risk_and_collisions(tmp_path: Path) -> None:
     assert body["path_collisions"] == [
         {"path": "src/agent_hub/ui_server.py", "owners": ["worker-a", "worker-b"]}
     ]
+
+
+def test_stats_payload_includes_pulse_read_savings_and_activity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setenv("AGENT_HUB_HOME", str(tmp_path / "hub_home"))
+    from agent_hub.telemetry import log_hook_event, log_telemetry
+
+    log_telemetry(
+        tool="hub_read",
+        raw_chars=10_000,
+        returned_chars=2_500,
+        cache_hit=False,
+        project_root=tmp_path,
+        duration_ms=12.5,
+    )
+    log_telemetry(
+        tool="hub_read",
+        raw_chars=10_000,
+        returned_chars=80,
+        cache_hit=True,
+        project_root=tmp_path,
+        duration_ms=2.0,
+    )
+    log_hook_event("codex", "shell", "deny", reason="blocked test")
+    log_hook_event("antigravity", "read_file", "overwrite", reason="line cap")
+
+    client = TestClient(ui_server.create_app(), base_url="http://127.0.0.1:8765")
+    resp = client.get("/api/stats")
+    assert resp.status_code == 200
+    body = resp.json()
+
+    assert body["cache_hits"] == 1
+    assert body["cacheable_calls"] == 2
+    assert body["effective_reads"] == 2
+    assert body["read_saved_calls"] == 2
+    assert body["read_savings_pct"] == 87.1
+    assert body["net_roi"]["status"] == "positive"
+    assert body["pulse"]["mood"] in {"active", "healthy"}
+    assert body["pulse"]["denied_count"] == 1
+    assert body["pulse"]["overwritten_count"] == 1
+    assert body["pulse"]["interventions_count"] == 2
+    assert len(body["recent_activity"]) == 2
+
+    html_resp = client.get("/")
+    assert html_resp.status_code == 200
+    html = html_resp.text
+    assert 'id="pulse-card"' in html
+    assert 'data-filter="interventions"' in html
+    assert 'data-filter="deny"' in html
+    assert 'data-filter="overwrite"' in html
+    assert 'id="project-inbox-panel"' in html

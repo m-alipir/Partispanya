@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
@@ -19,6 +20,70 @@ from agent_hub.config import (
 
 IDLE_ACTIVE_MINUTES = 15.0
 IDLE_MARATHON_MINUTES = CACHE_TTL_SECONDS / 60.0  # 45 minutes
+
+_CACHE_LOCK = threading.Lock()
+_SESSION_RAW_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_SESSION_HEADER_CACHE: dict[tuple[str, int, int], tuple[str | None, str | None]] = {}
+_MAX_SESSION_CACHE_ENTRIES = 2048
+
+
+def _file_stat_key(path: Path) -> tuple[str, int, int] | None:
+    try:
+        st = path.stat()
+        return (_normalize_path_str(path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _peek_session_header(path: Path, max_lines: int = 20) -> tuple[str | None, str | None]:
+    """Quickly read only the first few lines to extract (project_root, profile) without parsing multi-MB logs."""
+    stat_key = _file_stat_key(path)
+    if stat_key is not None:
+        with _CACHE_LOCK:
+            cached = _SESSION_HEADER_CACHE.get(stat_key)
+            if cached is not None:
+                return cached
+            raw_cached = _SESSION_RAW_CACHE.get(stat_key)
+            if raw_cached is not None:
+                pair = (raw_cached.get("project_root"), raw_cached.get("profile"))
+                _SESSION_HEADER_CACHE[stat_key] = pair
+                return pair
+
+    project_root: str | None = None
+    profile: str | None = None
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= max_lines:
+                    break
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    rec = json.loads(stripped)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if project_root is None:
+                    pr = _extract_project_root(rec)
+                    if pr:
+                        project_root = pr
+                if profile is None:
+                    prof = _extract_profile(rec)
+                    if prof:
+                        profile = prof
+                if project_root is not None and profile is not None:
+                    break
+    except OSError:
+        pass
+
+    if stat_key is not None:
+        with _CACHE_LOCK:
+            if len(_SESSION_HEADER_CACHE) >= _MAX_SESSION_CACHE_ENTRIES:
+                _SESSION_HEADER_CACHE.clear()
+            _SESSION_HEADER_CACHE[stat_key] = (project_root, profile)
+    return (project_root, profile)
 
 
 def _normalize_path_str(value: str | Path) -> str:
@@ -191,7 +256,15 @@ def _extract_tokens(record: dict[str, Any]) -> int:
     return 0
 
 
-def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, Any]:
+def _parse_session_file_raw(path: Path) -> dict[str, Any]:
+    """Parse a session JSONL file into time-independent raw stats, cached by (path, mtime_ns, size)."""
+    stat_key = _file_stat_key(path)
+    if stat_key is not None:
+        with _CACHE_LOCK:
+            cached = _SESSION_RAW_CACHE.get(stat_key)
+            if cached is not None:
+                return cached
+
     total_chars = 0
     explicit_tokens_sum = 0
     max_explicit_tokens = 0
@@ -261,6 +334,42 @@ def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, A
             last_ts = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
         except OSError:
             last_ts = None
+
+    raw = {
+        "total_chars": total_chars,
+        "explicit_tokens_sum": explicit_tokens_sum,
+        "max_explicit_tokens": max_explicit_tokens,
+        "active_context_tokens": active_context_tokens,
+        "provider_quota": provider_quota,
+        "project_root": session_project_root,
+        "profile": session_profile,
+        "model_counts": model_counts,
+        "event_count": event_count,
+        "first_ts": first_ts,
+        "last_ts": last_ts,
+    }
+    if stat_key is not None:
+        with _CACHE_LOCK:
+            if len(_SESSION_RAW_CACHE) >= _MAX_SESSION_CACHE_ENTRIES:
+                _SESSION_RAW_CACHE.clear()
+            _SESSION_RAW_CACHE[stat_key] = raw
+            _SESSION_HEADER_CACHE[stat_key] = (session_project_root, session_profile)
+    return raw
+
+
+def _scan_session_file(path: Path, threshold: int, now: datetime) -> dict[str, Any]:
+    raw = _parse_session_file_raw(path)
+    total_chars = int(raw["total_chars"])
+    explicit_tokens_sum = int(raw["explicit_tokens_sum"])
+    max_explicit_tokens = int(raw["max_explicit_tokens"])
+    active_context_tokens = raw["active_context_tokens"]
+    provider_quota = raw["provider_quota"]
+    session_project_root = raw["project_root"]
+    session_profile = raw["profile"]
+    model_counts = dict(raw["model_counts"])
+    event_count = int(raw["event_count"])
+    first_ts = raw["first_ts"]
+    last_ts = raw["last_ts"]
 
     estimated_from_chars = total_chars // 4
     # Prefer explicit token counts (Codex logs include large base_instructions/tool JSONL boilerplate
@@ -496,6 +605,23 @@ def scan_sessions(
     for path in all_files:
         if len(sessions) >= max_items:
             break
+
+        # Fast pre-filter: peek only the first ~20 lines before parsing multi-MB JSONL files.
+        if target_root is not None or target_profile is not None:
+            peek_pr, peek_prof = _peek_session_header(path)
+            if target_root is not None and peek_pr is not None:
+                cand = _normalize_path_str(peek_pr)
+                direct_match = cand == target_root or cand.startswith(target_root + "/")
+                worktree_match = (
+                    target_common is not None
+                    and _cached_git_common_dir(peek_pr) == target_common
+                )
+                if not direct_match and not worktree_match:
+                    continue
+            if target_profile is not None and peek_prof is not None:
+                if peek_prof.strip().lower() != target_profile:
+                    continue
+
         info = _scan_session_file(path, threshold=threshold, now=now)
 
         if target_root is not None:

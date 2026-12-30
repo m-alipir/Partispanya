@@ -20,6 +20,12 @@ export const QUOTA_THRESHOLDS = {
   medium: 60000,
   large: 80000,
 };
+export const CONTEXT_PROFILES = {
+  economy: 64000,
+  balanced: 120000,
+  extended: 240000,
+  long_context: 240000,
+};
 export const HARD_QUOTA_LIMIT = 100000;
 export const MARATHON_TTL_MINUTES = 45;
 const ROLLOUT_HEAD_BYTES = 16 * 1024;
@@ -54,7 +60,7 @@ export const EDIT_TOOLS = new Set([
 ]);
 
 const HEAVY_TEST_CMD_RE =
-  /\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test)\b/i;
+  /\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test|unity(?:\.exe)?\s+[^\r\n]*-batchmode)\b/i;
 const NOISY_TEST_NUDGE_RE =
   /\b(?:cargo(?:\.exe)?\s+test|pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+(?:pytest|unittest)|unittest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test)\b/i;
 const SUBAGENT_REUSE_LIMIT = 2;
@@ -509,15 +515,22 @@ export function findProjectManifest(cwd) {
 
 export function resolveCodexRoles(manifestData) {
   const codexRoles = manifestData?.roles?.codex;
-  const orchestrators = normalizeModelList(
-    codexRoles?.orchestrator ?? codexRoles?.orchestrators,
-    DEFAULT_ORCHESTRATOR_MODELS
-  );
   const workers = normalizeModelList(
     codexRoles?.worker ?? codexRoles?.workers,
     DEFAULT_WORKER_MODELS
   );
-  return { orchestrators, workers };
+  const baseOrchestrators = normalizeModelList(
+    codexRoles?.orchestrators ?? codexRoles?.orchestrator,
+    DEFAULT_ORCHESTRATOR_MODELS
+  );
+  const experts = normalizeModelList(
+    codexRoles?.experts ?? codexRoles?.expert,
+    []
+  );
+  const orchestrators = [...new Set([...baseOrchestrators, ...experts])].filter(
+    (m) => !workers.includes(m)
+  );
+  return { orchestrators, experts, workers };
 }
 
 function modelMatchesAny(activeModel, patterns) {
@@ -810,10 +823,20 @@ function readRolloutHeadMeta(filePath, fileSize) {
       try {
         const rec = JSON.parse(line);
         if (rec && rec.type === "session_meta" && rec.payload && typeof rec.payload === "object") {
+          const p = rec.payload;
+          const src = p.source;
+          const isSubagent = Boolean(
+            p.parent_thread_id ||
+              p.forked_from_id ||
+              (src && typeof src === "object" && Object.prototype.hasOwnProperty.call(src, "subagent")) ||
+              (typeof src === "string" && src.toLowerCase().includes("subagent"))
+          );
           return {
-            sessionId: rec.payload.session_id || rec.payload.id || null,
-            id: rec.payload.id || null,
-            cwd: rec.payload.cwd || "",
+            sessionId: p.session_id || p.id || null,
+            id: p.id || null,
+            parentThreadId: p.parent_thread_id || p.forked_from_id || null,
+            isSubagent,
+            cwd: p.cwd || "",
           };
         }
       } catch {
@@ -931,8 +954,31 @@ export function resolveCodexSessionsDir() {
  * Reads latest last_token_usage.input_tokens (and model if present) from the active
  * Codex rollout JSONL using a fast head+tail read.
  */
-export function readCodexRolloutMeta({ cwd = "", sessionId = "" } = {}) {
-  const empty = { sessionTokens: null, model: "", sessionId: null, rolloutPath: null };
+export function readCodexRolloutMeta({ cwd = "", sessionId = "", threadId = "", transcriptPath = "" } = {}) {
+  const empty = { sessionTokens: null, model: "", sessionId: null, isSubagent: false, rolloutPath: null };
+
+  const directPath = typeof transcriptPath === "string" ? transcriptPath.trim() : "";
+  if (directPath) {
+    try {
+      if (fs.existsSync(directPath)) {
+        const st = fs.statSync(directPath);
+        if (st.size > 0) {
+          const head = readRolloutHeadMeta(directPath, st.size);
+          const usage = readRolloutTailUsage(directPath, st.size);
+          return {
+            sessionTokens: usage.sessionTokens,
+            model: usage.model,
+            sessionId: head?.id || head?.sessionId || sessionId || null,
+            isSubagent: Boolean(head?.isSubagent),
+            rolloutPath: directPath,
+          };
+        }
+      }
+    } catch {
+      // Fall back to sessions directory scan.
+    }
+  }
+
   const sessionsDir = resolveCodexSessionsDir();
   try {
     if (!fs.existsSync(sessionsDir)) return empty;
@@ -940,23 +986,28 @@ export function readCodexRolloutMeta({ cwd = "", sessionId = "" } = {}) {
     return empty;
   }
 
+  const targetThread = typeof threadId === "string" ? threadId.trim() : "";
   const targetSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  const lookupId = targetThread || targetSession;
   const targetCwd = cwd ? normalizeFsPath(cwd) : "";
   const candidates = listRecentRolloutFiles(sessionsDir, ROLLOUT_MAX_SCAN_FILES);
 
   let matched = null;
   let matchedMeta = null;
+  let sessionFallback = null;
+  let sessionFallbackMeta = null;
   for (const item of candidates) {
     if (item.size <= 0) continue;
     const head = readRolloutHeadMeta(item.file, item.size);
-    if (targetSession) {
-      if (
-        (head && (head.sessionId === targetSession || head.id === targetSession)) ||
-        item.name.includes(targetSession)
-      ) {
+    if (lookupId) {
+      if ((head && head.id === lookupId) || item.name.includes(lookupId)) {
         matched = item;
         matchedMeta = head;
         break;
+      }
+      if (!sessionFallback && head && head.sessionId === lookupId) {
+        sessionFallback = item;
+        sessionFallbackMeta = head;
       }
       continue;
     }
@@ -967,12 +1018,18 @@ export function readCodexRolloutMeta({ cwd = "", sessionId = "" } = {}) {
     }
   }
 
+  if (!matched && sessionFallback) {
+    matched = sessionFallback;
+    matchedMeta = sessionFallbackMeta;
+  }
+
   if (!matched) return empty;
   const usage = readRolloutTailUsage(matched.file, matched.size);
   return {
     sessionTokens: usage.sessionTokens,
     model: usage.model,
-    sessionId: matchedMeta?.sessionId || matchedMeta?.id || targetSession || null,
+    sessionId: matchedMeta?.id || matchedMeta?.sessionId || lookupId || null,
+    isSubagent: Boolean(matchedMeta?.isSubagent),
     rolloutPath: matched.file,
   };
 }
@@ -1019,6 +1076,56 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
     QUOTA_RECOVERY_TOOL_RE.test(normTool);
   const elapsedMinutes = getSessionElapsedMinutes(options, manifestInfo?.projectRoot);
 
+  const compactionMode = String(
+    options.compactionMode ??
+      process.env.AGENT_HUB_COMPACTION_MODE ??
+      manifestInfo?.data?.compaction_mode ??
+      ""
+  )
+    .trim()
+    .toLowerCase();
+
+  if (compactionMode === "native_first") {
+    const profileKey = String(
+      options.contextProfile ??
+        manifestInfo?.data?.context_profile ??
+        manifestInfo?.data?.preset ??
+        "balanced"
+    )
+      .trim()
+      .toLowerCase();
+    const customTarget = parseFiniteNumber(
+      options.autoCompactTokenLimit ??
+        manifestInfo?.data?.auto_compact_token_limit ??
+        manifestInfo?.data?.context_target_tokens
+    );
+    const targetTokens =
+      customTarget !== null && customTarget > 0
+        ? customTarget
+        : CONTEXT_PROFILES[profileKey] ?? CONTEXT_PROFILES.balanced;
+    const checkpointThreshold = Math.round(targetTokens * 0.85);
+    const safetyHard = parseFiniteNumber(
+      options.safetyHardLimit ?? manifestInfo?.data?.safety_hard_limit
+    );
+    if (safetyHard !== null && safetyHard > 0 && tokens >= safetyHard && !recoveryAllowed) {
+      return {
+        blocked: true,
+        rule: "marathon-quota-guard",
+        tokens,
+        reason: `Blocked by safety hard limit (${tokens}/${safetyHard}) in native_first compaction mode. Update .agent-hub/STATE.md and compact or start a new chat.`,
+      };
+    }
+    if (tokens >= checkpointThreshold) {
+      return {
+        blocked: false,
+        rule: "marathon-quota-guard-warn",
+        tokens,
+        warning: `WARNING [marathon-quota-guard]: session tokens (${tokens}) approaching native auto-compaction target (${targetTokens}, profile '${profileKey}'). Update .agent-hub/STATE.md so durable state survives compaction.`,
+      };
+    }
+    return { blocked: false, tokens };
+  }
+
   if (hardThreshold !== null && tokens >= hardThreshold) {
     if (recoveryAllowed) {
       return {
@@ -1064,7 +1171,14 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
 /**
  * Evaluates orchestrator lock for both direct edit tools and heavy shell commands.
  */
-export function evaluateOrchestratorLock({ toolName = "", command = "", model = "" } = {}, manifestInfo = null) {
+export function evaluateOrchestratorLock(
+  { toolName = "", command = "", model = "", isSubagent = false } = {},
+  manifestInfo = null
+) {
+  if (isSubagent) {
+    return { blocked: false };
+  }
+
   const activeModel = (
     model ||
     process.env.AGENT_HUB_ACTIVE_MODEL ||
@@ -1447,6 +1561,7 @@ export function evaluateToolCall({
   tier,
   targetPath = "",
   sessionId = "",
+  isSubagent = false,
   toolInput = null,
   _skipJsExtract = false,
 } = {}) {
@@ -1476,7 +1591,7 @@ export function evaluateToolCall({
   if (quotaDecision.blocked) return quotaDecision;
 
   const lockDecision = evaluateOrchestratorLock(
-    { toolName, command: unwrappedCommand, model },
+    { toolName, command: unwrappedCommand, model, isSubagent },
     manifestInfo
   );
   if (lockDecision.blocked) return lockDecision;
@@ -1509,6 +1624,7 @@ export function evaluateToolCall({
         sessionTtlMinutes,
         tier,
         sessionId,
+        isSubagent,
         _skipJsExtract: true,
       });
       if (innerDecision.blocked) {

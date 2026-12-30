@@ -515,6 +515,50 @@ def _evaluate_marathon_quota(
     tool_call = payload.get("toolCall") if isinstance(payload, dict) else None
     args = tool_call.get("args") if isinstance(tool_call, dict) and isinstance(tool_call.get("args"), dict) else {}
 
+    compaction_mode = str(
+        os.environ.get("AGENT_HUB_COMPACTION_MODE")
+        or (manifest.get("compaction_mode") if isinstance(manifest, dict) else "")
+        or ""
+    ).strip().lower()
+    if compaction_mode == "native_first":
+        profile_map = {"economy": 64_000, "balanced": 120_000, "extended": 240_000, "long_context": 240_000}
+        prof_key = str(
+            (manifest.get("context_profile") if isinstance(manifest, dict) else "")
+            or (manifest.get("preset") if isinstance(manifest, dict) else "")
+            or "balanced"
+        ).strip().lower()
+        custom_target = (
+            manifest.get("auto_compact_token_limit")
+            if isinstance(manifest, dict)
+            else None
+        )
+        try:
+            target_tokens = int(custom_target) if custom_target else profile_map.get(prof_key, 120_000)
+        except (TypeError, ValueError):
+            target_tokens = profile_map.get(prof_key, 120_000)
+        checkpoint_threshold = int(round(target_tokens * 0.85))
+        safety_hard_raw = manifest.get("safety_hard_limit") if isinstance(manifest, dict) else None
+        try:
+            safety_hard = int(safety_hard_raw) if safety_hard_raw else None
+        except (TypeError, ValueError):
+            safety_hard = None
+        if safety_hard is not None and safety_hard > 0 and tokens >= safety_hard:
+            if not _is_catch22_recovery_allowed(tool_name, args=args, target_path=target_path, command=command):
+                return (
+                    "deny",
+                    "marathon-quota-guard",
+                    f"Blocked by safety hard limit ({tokens}/{safety_hard}) in native_first compaction mode. {COMPACTION_NUDGE}",
+                    tokens,
+                )
+        if tokens >= checkpoint_threshold:
+            return (
+                "allow",
+                "marathon-quota-guard-warn",
+                f"WARNING [marathon-quota-guard]: context size ({tokens} tokens) approaching compaction target ({target_tokens}, profile '{prof_key}'). {COMPACTION_NUDGE}",
+                tokens,
+            )
+        return ("allow", None, None, tokens)
+
     if hard_limit is not None and tokens >= hard_limit:
         if _is_catch22_recovery_allowed(tool_name, args=args, target_path=target_path, command=command):
             return (

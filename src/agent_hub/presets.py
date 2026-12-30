@@ -10,10 +10,101 @@ from typing import Any
 from agent_hub.config import MANIFEST_FILENAME, PROJECT_HUB_DIR
 
 DEFAULT_PRESET = "balanced"
+DEFAULT_CONTEXT_PROFILE = "balanced"
 VALID_AUTO_HANDOFF_POLICIES = frozenset({"off", "warn_only", "opt_in_auto"})
 VALID_SESSION_START_MODES = frozenset({"passive_brief", "auto_continue"})
 VALID_SELECTION_MODES = frozenset({"manual", "agent_decides"})
+VALID_COMPACTION_MODES = frozenset({"native_first", "legacy_hard_block"})
 RESUMABLE_TASK_STATUSES = frozenset({"in_progress", "pending", "ready"})
+
+CONTEXT_PROFILES: dict[str, dict[str, Any]] = {
+    "economy": {
+        "target_tokens": 64_000,
+        "description": "Low quota usage for smaller tasks (earlier auto-compaction).",
+    },
+    "balanced": {
+        "target_tokens": 120_000,
+        "description": "Default target threshold for daily coding and project development.",
+    },
+    "extended": {
+        "target_tokens": 240_000,
+        "description": "Larger auto-compaction window for big refactors and architecture work.",
+    },
+    "custom": {
+        "target_tokens": 120_000,
+        "description": "User-defined auto-compaction target threshold.",
+    },
+}
+
+CLAUDE_MIN_AUTO_COMPACT_TOKENS = 100_000
+CODEX_MIN_AUTO_COMPACT_TOKENS = 16_000
+
+
+def resolve_context_profile(
+    profile: str | None = None,
+    *,
+    custom_tokens: int | None = None,
+    agent: str = "codex",
+) -> dict[str, Any]:
+    """Resolve target auto-compaction threshold and native config mapping for an agent."""
+    raw = str(profile or DEFAULT_CONTEXT_PROFILE).strip().lower()
+    if raw == "long_context":
+        raw = "extended"
+    if raw not in CONTEXT_PROFILES:
+        raw = DEFAULT_CONTEXT_PROFILE
+
+    base_target = CONTEXT_PROFILES[raw]["target_tokens"]
+    if custom_tokens is not None and int(custom_tokens) > 0:
+        requested = int(custom_tokens)
+    else:
+        requested = base_target
+
+    agent_key = str(agent or "codex").strip().lower()
+    if agent_key == "codex":
+        effective = max(CODEX_MIN_AUTO_COMPACT_TOKENS, requested)
+        return {
+            "profile": raw,
+            "agent": "codex",
+            "requested_tokens": requested,
+            "effective_tokens": effective,
+            "clamped": effective != requested,
+            "native_supported": True,
+            "config_key": "model_auto_compact_token_limit",
+            "cli_flag": f"-c model_auto_compact_token_limit={effective}",
+        }
+    if agent_key == "claude":
+        effective = max(CLAUDE_MIN_AUTO_COMPACT_TOKENS, requested)
+        k_val = max(100, round(effective / 1000))
+        return {
+            "profile": raw,
+            "agent": "claude",
+            "requested_tokens": requested,
+            "effective_tokens": effective,
+            "clamped": effective != requested,
+            "native_supported": True,
+            "env_var": "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "cli_flag": f"--autocompact {k_val}k",
+        }
+    if agent_key == "antigravity":
+        return {
+            "profile": raw,
+            "agent": "antigravity",
+            "requested_tokens": requested,
+            "effective_tokens": requested,
+            "clamped": False,
+            "native_supported": False,
+            "cli_env_var": "AGY_CLI_AUTO_COMPACT_OVERRIDE",
+            "desktop_fallback": "Update .agent-hub/STATE.md and run /compact at task boundaries.",
+        }
+    return {
+        "profile": raw,
+        "agent": agent_key,
+        "requested_tokens": requested,
+        "effective_tokens": requested,
+        "clamped": False,
+        "native_supported": False,
+        "fallback": "state_checkpoint_warning",
+    }
 
 PASSIVE_BRIEF_INSTRUCTION = (
     "Follow the user's current prompt first. Only resume the active task if the user asks to continue."
@@ -225,6 +316,8 @@ def resolve_project_policy(manifest: dict[str, Any] | None = None) -> dict[str, 
     """Resolve effective preset, roles, model freedom (S1), and user_hard_limits."""
     raw = manifest if isinstance(manifest, dict) else {}
     preset_name = str(raw.get("preset", DEFAULT_PRESET)).strip().lower()
+    if preset_name == "extended":
+        preset_name = "long_context"
     if preset_name not in PRESETS:
         preset_name = DEFAULT_PRESET
     preset = copy.deepcopy(PRESETS[preset_name])

@@ -70,18 +70,25 @@ _SK_SECRET_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{16,}")
 _GHP_SECRET_RE = re.compile(r"\bghp_[A-Za-z0-9]{20,}")
 _AKIA_SECRET_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
 _KV_SECRET_RE = re.compile(r"""(?i)(api_key|secret|password|token)(\s*[:=]\s*)([^\s"']+)""")
+_COMBINED_SECRET_RE = re.compile(
+    r"(?P<bearer>(?i:\bBearer\s+))[A-Za-z0-9._~+/=-]+"
+    r"|(?P<kv>(?i:api_key|secret|password|token)\s*[:=]\s*)[^\s\"']+"
+    r"|\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}\b)"
+)
+
+
+def _redact_secret_match(match: re.Match[str]) -> str:
+    prefix = match.group("bearer") or match.group("kv")
+    if prefix:
+        return f"{prefix}[REDACTED]"
+    return "[REDACTED]"
 
 
 def redact_secrets(text: str) -> str:
     """Mask bearer tokens, API keys, and credential assignments with [REDACTED]."""
     if not text:
         return text
-    masked = _BEARER_SECRET_RE.sub(r"\1[REDACTED]", text)
-    masked = _SK_SECRET_RE.sub("[REDACTED]", masked)
-    masked = _GHP_SECRET_RE.sub("[REDACTED]", masked)
-    masked = _AKIA_SECRET_RE.sub("[REDACTED]", masked)
-    masked = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", masked)
-    return masked
+    return _COMBINED_SECRET_RE.sub(_redact_secret_match, text)
 
 
 def strip_ansi(text: str) -> str:

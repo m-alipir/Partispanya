@@ -183,6 +183,49 @@ function extractSessionId(payload) {
   return (process.env.CODEX_SESSION_ID || process.env.AGENT_HUB_SESSION_ID || "").trim();
 }
 
+function extractThreadId(payload) {
+  if (payload && typeof payload === "object") {
+    for (const key of ["thread_id", "threadId", "rollout_id", "rolloutId"]) {
+      if (typeof payload[key] === "string" && payload[key].trim()) {
+        return payload[key].trim();
+      }
+    }
+  }
+  return (process.env.CODEX_THREAD_ID || "").trim();
+}
+
+function extractTranscriptPath(payload) {
+  if (payload && typeof payload === "object") {
+    for (const key of ["transcript_path", "transcriptPath", "rollout_path", "rolloutPath"]) {
+      if (typeof payload[key] === "string" && payload[key].trim()) {
+        return payload[key].trim();
+      }
+    }
+  }
+  return "";
+}
+
+function extractExplicitSubagent(payload) {
+  if (payload && typeof payload === "object") {
+    if (typeof payload.is_subagent === "boolean") return payload.is_subagent;
+    if (typeof payload.isSubagent === "boolean") return payload.isSubagent;
+    if (payload.parent_thread_id || payload.parentThreadId || payload.forked_from_id) {
+      return true;
+    }
+    const src = payload.source;
+    if (src && typeof src === "object" && Object.prototype.hasOwnProperty.call(src, "subagent")) {
+      return true;
+    }
+    if (typeof src === "string" && src.toLowerCase().includes("subagent")) {
+      return true;
+    }
+  }
+  if (process.env.CODEX_IS_SUBAGENT === "1" || process.env.AGENT_HUB_IS_SUBAGENT === "1") {
+    return true;
+  }
+  return null;
+}
+
 function extractModel(payload) {
   if (payload && typeof payload === "object") {
     if (typeof payload.model === "string" && payload.model.trim()) return payload.model.trim();
@@ -226,6 +269,9 @@ async function main() {
 
   const targetPath = extractTargetPath(payload);
   const sessionId = extractSessionId(payload);
+  const threadId = extractThreadId(payload);
+  const transcriptPath = extractTranscriptPath(payload);
+  let isSubagent = extractExplicitSubagent(payload);
   let model = extractModel(payload);
   const hasPayloadTokens = Object.prototype.hasOwnProperty.call(payload, "session_tokens");
   const envTokensRaw = process.env.AGENT_HUB_SESSION_TOKENS;
@@ -236,15 +282,19 @@ async function main() {
       ? envTokensRaw
       : undefined;
 
-  if (!hasPayloadTokens && !hasEnvTokens) {
-    const rolloutMeta = readCodexRolloutMeta({ cwd, sessionId });
-    if (rolloutMeta.sessionTokens !== null) {
+  if ((!hasPayloadTokens && !hasEnvTokens) || isSubagent === null) {
+    const rolloutMeta = readCodexRolloutMeta({ cwd, sessionId, threadId, transcriptPath });
+    if (!hasPayloadTokens && !hasEnvTokens && rolloutMeta.sessionTokens !== null) {
       sessionTokens = rolloutMeta.sessionTokens;
     }
     if (!model && rolloutMeta.model) {
       model = rolloutMeta.model;
     }
+    if (isSubagent === null) {
+      isSubagent = Boolean(rolloutMeta.isSubagent);
+    }
   }
+  isSubagent = Boolean(isSubagent);
 
   const sessionStartedAt =
     payload.session_started_at !== undefined
@@ -266,6 +316,7 @@ async function main() {
     tier: typeof payload.tier === "string" ? payload.tier : undefined,
     targetPath,
     sessionId,
+    isSubagent,
     toolInput: payload.tool_input || payload.input || payload.toolCall?.args || null,
     _skipJsExtract: true,
   });
@@ -286,6 +337,7 @@ async function main() {
           sessionTtlMinutes,
           tier: typeof payload.tier === "string" ? payload.tier : undefined,
           sessionId,
+          isSubagent,
           _skipJsExtract: true,
         });
         if (innerDecision.blocked) {
@@ -341,6 +393,7 @@ async function main() {
     cwd: cwd || process.cwd(),
     project_root: projectRoot,
     model: model || null,
+    is_subagent: isSubagent || undefined,
     session_tokens: effectiveTokens,
     decision: decision.blocked ? "deny" : "allow",
     rule: decision.rule || null,

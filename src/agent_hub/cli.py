@@ -678,9 +678,19 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         sync_id = args.rollback if args.rollback != "__LATEST__" else None
         result = rollback_sync(sync_id=sync_id)
     elif args.apply:
-        result = apply_sync(profile=args.profile, include_agents=include_agents)
+        result = apply_sync(
+            profile=args.profile,
+            include_agents=include_agents,
+            context_profile=getattr(args, "context_profile", None),
+            auto_compact_token_limit=getattr(args, "auto_compact_tokens", None),
+        )
     elif args.preview:
-        result = preview_sync(profile=args.profile, include_agents=include_agents)
+        result = preview_sync(
+            profile=args.profile,
+            include_agents=include_agents,
+            context_profile=getattr(args, "context_profile", None),
+            auto_compact_token_limit=getattr(args, "auto_compact_tokens", None),
+        )
     else:
         result = get_sync_status(profile=args.profile)
 
@@ -1266,6 +1276,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Restore latest or specified sync_id backup byte-for-byte.",
     )
     p_sync.add_argument("--profile", choices=list(SUPPORTED_PROFILES), default=DEFAULT_PROFILE, help="Config profile.")
+    p_sync.add_argument(
+        "--context-profile",
+        choices=["economy", "balanced", "extended", "custom"],
+        default=None,
+        help="Native auto-compaction profile (economy=64K, balanced=120K, extended=240K, custom).",
+    )
+    p_sync.add_argument(
+        "--auto-compact-tokens",
+        type=int,
+        default=None,
+        help="Custom native auto-compaction token limit (overrides --context-profile target).",
+    )
     p_sync.add_argument("--agents", default=None, help="Comma-separated agent list (codex,antigravity,opencode).")
     p_sync.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_sync.set_defaults(func=_cmd_sync)

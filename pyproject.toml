@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agent-hub"
-version = "0.3.2"
+version = "0.3.3"
 description = "Partispanya (agent-hub) — Local MCP server, CLI, and hook bridge for deterministic token-bleed control."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -12,7 +12,6 @@ dependencies = [
     "mcp>=1.2.0",
     "starlette>=0.38.0",
     "uvicorn>=0.30.0",
-    "numpy>=1.26.0",
 ]
 
 [project.optional-dependencies]
@@ -21,6 +20,7 @@ dev = [
 ]
 semantic = [
     "fastembed>=0.4.0",
+    "numpy>=1.26.0",
 ]
 
 [project.scripts]

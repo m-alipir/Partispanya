@@ -396,6 +396,10 @@ def summarize_telemetry(project: str | None = None) -> dict[str, Any]:
     total_saved = 0
     cache_hits = 0
     cacheable_calls = 0
+    effective_reads = 0
+    read_saved_calls = 0
+    read_raw_chars = 0
+    read_saved_chars = 0
     duration_total = 0.0
     duration_count = 0
     duration_max = 0.0
@@ -414,8 +418,15 @@ def summarize_telemetry(project: str | None = None) -> dict[str, Any]:
         tool_name = str(entry.get("tool", "unknown"))
         if tool_name == "hub_read":
             cacheable_calls += 1
-            if entry.get("cache_hit"):
+            is_hit = bool(entry.get("cache_hit"))
+            if is_hit:
                 cache_hits += 1
+            if raw > 0:
+                effective_reads += 1
+                read_raw_chars += raw
+                read_saved_chars += saved
+                if saved > 0 or is_hit:
+                    read_saved_calls += 1
 
         bucket = by_tool.setdefault(tool_name, {"calls": 0, "saved_chars": 0})
         bucket["calls"] += 1
@@ -440,6 +451,8 @@ def summarize_telemetry(project: str | None = None) -> dict[str, Any]:
 
     total_calls = len(entries)
     cache_hit_rate = round(cache_hits / cacheable_calls, 4) if cacheable_calls else 0.0
+    read_savings_pct = round((read_saved_chars / read_raw_chars) * 100, 1) if read_raw_chars > 0 else 0.0
+    read_efficiency_rate = round(read_saved_calls / effective_reads, 4) if effective_reads else 0.0
     avg_duration_ms = round(duration_total / duration_count, 2) if duration_count else 0.0
     hook_decisions: dict[str, int] = {}
     for hook in hooks:
@@ -456,6 +469,12 @@ def summarize_telemetry(project: str | None = None) -> dict[str, Any]:
         "cache_hits": cache_hits,
         "cacheable_calls": cacheable_calls,
         "cache_hit_rate": cache_hit_rate,
+        "effective_reads": effective_reads,
+        "read_saved_calls": read_saved_calls,
+        "read_raw_chars": read_raw_chars,
+        "read_saved_chars": read_saved_chars,
+        "read_savings_pct": read_savings_pct,
+        "read_efficiency_rate": read_efficiency_rate,
         "avg_duration_ms": avg_duration_ms,
         "max_duration_ms": round(duration_max, 2),
         "timed_calls": duration_count,
