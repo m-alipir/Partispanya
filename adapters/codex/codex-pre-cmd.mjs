@@ -251,6 +251,26 @@ function extractExplicitSubagent(payload) {
   return null;
 }
 
+function extractLastEventTsMs(payload) {
+  if (payload && typeof payload === "object") {
+    for (const key of ["last_event_ts_ms", "lastEventTsMs", "last_event_at", "lastEventAt"]) {
+      const raw = payload[key];
+      if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+        return raw > 1e12 ? raw : raw * 1000;
+      }
+      if (typeof raw === "string" && raw.trim()) {
+        const asNum = Number(raw.trim());
+        if (Number.isFinite(asNum) && asNum > 0) {
+          return asNum > 1e12 ? asNum : asNum * 1000;
+        }
+        const parsed = Date.parse(raw.trim());
+        if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+      }
+    }
+  }
+  return null;
+}
+
 function extractModel(payload) {
   if (payload && typeof payload === "object") {
     if (typeof payload.model === "string" && payload.model.trim()) return payload.model.trim();
@@ -309,7 +329,9 @@ async function main() {
       ? envTokensRaw
       : undefined;
 
-  if ((!hasPayloadTokens && !hasEnvTokens) || isSubagent === null) {
+  let lastEventTsMs = extractLastEventTsMs(payload);
+
+  if ((!hasPayloadTokens && !hasEnvTokens) || isSubagent === null || lastEventTsMs === null) {
     const rolloutMeta = readCodexRolloutMeta({ cwd, sessionId, threadId, transcriptPath });
     if (!hasPayloadTokens && !hasEnvTokens && rolloutMeta.sessionTokens !== null) {
       sessionTokens = rolloutMeta.sessionTokens;
@@ -319,6 +341,9 @@ async function main() {
     }
     if (isSubagent === null) {
       isSubagent = Boolean(rolloutMeta.isSubagent);
+    }
+    if (lastEventTsMs === null && rolloutMeta.lastEventTsMs !== null) {
+      lastEventTsMs = rolloutMeta.lastEventTsMs;
     }
   }
   isSubagent = Boolean(isSubagent);
@@ -343,6 +368,9 @@ async function main() {
     tier: typeof payload.tier === "string" ? payload.tier : undefined,
     targetPath,
     sessionId,
+    threadId,
+    transcriptPath,
+    lastEventTsMs,
     isSubagent,
     toolInput: payload.tool_input || payload.input || payload.toolCall?.args || null,
     _skipJsExtract: true,
@@ -368,6 +396,9 @@ async function main() {
           sessionTtlMinutes,
           tier: typeof payload.tier === "string" ? payload.tier : undefined,
           sessionId,
+          threadId,
+          transcriptPath,
+          lastEventTsMs: null,
           isSubagent,
           _skipJsExtract: true,
         });
@@ -400,18 +431,35 @@ async function main() {
   let warningToEmit = !decision.blocked && decision.warning ? decision.warning : "";
   let warningSuppressed = false;
   let emittedRule = decision.rule || null;
-  if (warningToEmit && decision.rule === "marathon-quota-guard-warn") {
+  const nowMs = Date.now();
+  if (warningToEmit && warningToEmit.includes("WARNING [marathon-quota-guard]")) {
     const emitQuota = shouldEmitQuotaWarning({
       projectRoot: projectRoot || cwd,
       sessionId,
-      rule: decision.rule,
+      rule: "marathon-quota-guard-warn",
       tokens: effectiveTokens,
-      nowMs: Date.now(),
+      nowMs,
     });
     if (!emitQuota) {
       const remainingLines = warningToEmit
         .split(/\r?\n/)
         .filter((line) => !line.includes("WARNING [marathon-quota-guard]"));
+      warningToEmit = remainingLines.join("\n").trim();
+      warningSuppressed = true;
+    }
+  }
+  if (warningToEmit && warningToEmit.includes("WARNING [cold-cache-idle-warn]")) {
+    const emitIdle = shouldEmitQuotaWarning({
+      projectRoot: projectRoot || cwd,
+      sessionId,
+      rule: "cold-cache-idle-warn",
+      tokens: effectiveTokens,
+      nowMs,
+    });
+    if (!emitIdle) {
+      const remainingLines = warningToEmit
+        .split(/\r?\n/)
+        .filter((line) => !line.includes("WARNING [cold-cache-idle-warn]"));
       warningToEmit = remainingLines.join("\n").trim();
       warningSuppressed = true;
     }

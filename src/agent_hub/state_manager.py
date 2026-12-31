@@ -196,6 +196,12 @@ def _normalize_active_task(raw: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         base["retry_count"] = 0
     base["status"] = str(raw.get("status", "idle") or "idle").strip()
+    paused_at = str(raw.get("paused_at", "") or "").strip()
+    if paused_at:
+        base["paused_at"] = paused_at
+    pause_note = str(raw.get("pause_note", "") or "").strip()
+    if pause_note:
+        base["pause_note"] = pause_note
     return base
 
 
@@ -291,6 +297,10 @@ def render_state_md(state: dict[str, Any]) -> str:
     task_id = task["id"] or "-"
     task_title = _compact_line(task["title"] or "(idle)", 100)
     lines.append(f"- Task: `{task_id}` {task_title} [{task['status']}] (retry={task['retry_count']})")
+    if task.get("pause_note"):
+        lines.append(f"- Pause Note: {_compact_line(str(task['pause_note']), 120)}")
+    if task.get("paused_at"):
+        lines.append(f"- Paused At: {_compact_line(str(task['paused_at']), 60)}")
     if task["target_files"]:
         files_text = ", ".join(_compact_line(f, 60) for f in task["target_files"][:6])
         if len(task["target_files"]) > 6:
@@ -477,6 +487,56 @@ def update_state_fields(
         state["active_task"]["retry_count"] = int(state["active_task"].get("retry_count", 0) or 0) + 1
 
     return save_state(root, state)
+
+
+def pause_session(
+    root: str | Path | None = None,
+    note: str | None = None,
+) -> dict[str, Any]:
+    """Mark active_task as paused, record optional note, and seal STATE.md + state.json."""
+    root_path = _resolve_root(root)
+    hub_dir = _hub_dir(root_path)
+    if not hub_dir.is_dir():
+        raise FileNotFoundError(
+            f"No {PROJECT_HUB_DIR} directory found in {root_path}. Run `hub init` first."
+        )
+
+    state = load_state(root_path)
+    task = dict(state.get("active_task") or _default_active_task())
+    now_iso = datetime.now(timezone.utc).isoformat()
+    task["status"] = "paused"
+    task["paused_at"] = now_iso
+    if not str(task.get("id") or "").strip() and not str(task.get("title") or "").strip():
+        task["title"] = "Session paused"
+
+    clean_note = str(note).strip() if note is not None else ""
+    if clean_note:
+        task["pause_note"] = clean_note
+    elif note is not None:
+        task.pop("pause_note", None)
+
+    state["active_task"] = _normalize_active_task(task)
+    save_state(root_path, state)
+    sealed = seal_checkpoint(root_path)
+
+    status_raw = _run_git(root_path, ["status", "--short"])
+    dirty_files_count = len([ln for ln in status_raw.splitlines() if ln.strip()])
+    cp = sealed.get("auto_checkpoint") or {}
+    sealed_task = sealed.get("active_task") or {}
+
+    return {
+        "ok": True,
+        "root": str(root_path),
+        "status": str(sealed_task.get("status", "paused")),
+        "paused_at": str(sealed_task.get("paused_at", now_iso)),
+        "pause_note": str(sealed_task.get("pause_note", "")),
+        "git_branch": str(cp.get("git_branch") or "-"),
+        "is_dirty": bool(cp.get("is_dirty", False)),
+        "dirty_files_count": dirty_files_count,
+        "state_json_path": str(get_state_json_path(root_path)),
+        "state_md_path": str(get_state_md_path(root_path)),
+        "state": sealed,
+    }
 
 
 def evaluate_expert_escalation(

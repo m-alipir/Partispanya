@@ -51,7 +51,7 @@ _CODEX_HEAVY_MODEL_RE = re.compile(
 )
 _CODEX_HOOK_MATCHER = (
     "Bash|shell|exec|exec_command|powershell|shell_command|write_stdin"
-    "|js|js_repl|node_repl|mcp__node_repl|spawn_agent|send_message|wait_agent"
+    "|js|js_repl|node_repl|mcp__node_repl|spawn_agent|send_message|wait|wait_agent"
     "|apply_patch|write_file|edit_file"
 )
 CODEX_HOOK_FILES: tuple[str, ...] = (

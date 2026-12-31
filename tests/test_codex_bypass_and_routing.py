@@ -92,7 +92,7 @@ def test_sync_matcher_covers_exec_js_repl_and_spawn_agent(
     sync_manager.apply_sync(profile="standard", targets=targets, include_agents=["codex"])
     hooks_data = json.loads(targets.codex_hooks_json_path.read_text(encoding="utf-8"))
     matcher = hooks_data["hooks"]["PreToolUse"][0]["matcher"]
-    for token in ("exec", "js_repl", "node_repl", "mcp__node_repl", "spawn_agent"):
+    for token in ("exec", "js_repl", "node_repl", "mcp__node_repl", "spawn_agent", "wait"):
         assert token in matcher.split("|"), f"Missing {token!r} in PreToolUse matcher: {matcher}"
 
 
@@ -413,7 +413,7 @@ def test_spawn_agent_guard_warns_on_missing_or_heavy_worker_model(tmp_path: Path
             PRE_CMD_HOOK,
             {
                 "tool_name": "spawn_agent",
-                "tool_input": {"agent_type": "worker", "prompt": "do work"},
+                "tool_input": {"agent_type": "worker", "prompt": "do work", "fork_turns": "none"},
                 "model": "gpt-6.3-astra",
                 "cwd": str(proj),
             },
@@ -429,7 +429,7 @@ def test_spawn_agent_guard_warns_on_missing_or_heavy_worker_model(tmp_path: Path
             PRE_CMD_HOOK,
             {
                 "tool_name": "spawn_agent",
-                "tool_input": {"agent_type": "worker", "model": "gpt-6.3-astra"},
+                "tool_input": {"agent_type": "worker", "model": "gpt-6.3-astra", "fork_context": False},
                 "cwd": str(proj),
             },
             fake_home=fake_home,
@@ -443,7 +443,7 @@ def test_spawn_agent_guard_warns_on_missing_or_heavy_worker_model(tmp_path: Path
             PRE_CMD_HOOK,
             {
                 "tool_name": "spawn_agent",
-                "tool_input": {"agent_type": "worker", "model": "gpt-6-luna"},
+                "tool_input": {"agent_type": "worker", "model": "gpt-6-luna", "fork_turns": "none"},
                 "cwd": str(proj),
             },
             fake_home=fake_home,
@@ -451,6 +451,279 @@ def test_spawn_agent_guard_warns_on_missing_or_heavy_worker_model(tmp_path: Path
     )
     assert dec_ok == "allow"
     assert "spawn-agent-guard" not in reason_ok
+
+
+def test_subagent_fork_guard_blocks_default_and_explicit_fork(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    proj = _make_project(tmp_path / "proj")
+    expected_msg = (
+        'Blocked by subagent-fork-guard: spawn_agent must pass fork_turns="none" '
+        "(or fork_context: false) to avoid copying full parent context."
+    )
+
+    blocked_cases = [
+        ("spawn_agent", {"agent_type": "lazycodex-worker-medium", "prompt": "do work"}),
+        ("codex:spawn_agent", {"prompt": "do work", "fork_turns": "all"}),
+        ("functions.spawn_agent", {"prompt": "do work", "fork_turns": "3"}),
+        ("spawn_agent", {"prompt": "do work", "fork_context": True}),
+        ("spawn_agent", {"prompt": "do work", "fork_turns": "none", "fork_context": True}),
+        ("spawn_agent", None),
+    ]
+    for tool_name, tool_input in blocked_cases:
+        dec, reason = _parse_pre_decision(
+            _run_hook(
+                PRE_CMD_HOOK,
+                {
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                    "model": "gpt-6.3-astra",
+                    "cwd": str(proj),
+                },
+                fake_home=fake_home,
+            )
+        )
+        assert dec == "deny", f"Expected deny for {tool_name} {tool_input}"
+        assert reason == expected_msg
+
+    allowed_cases = [
+        ("spawn_agent", {"agent_type": "lazycodex-worker-medium", "fork_turns": "none"}),
+        ("codex:spawn_agent", {"agent_type": "lazycodex-worker-medium", "fork_context": False}),
+        ("functions.spawn_agent", {"agent_type": "lazycodex-worker-medium", "fork_turns": "none", "fork_context": False}),
+    ]
+    for tool_name, tool_input in allowed_cases:
+        dec, reason = _parse_pre_decision(
+            _run_hook(
+                PRE_CMD_HOOK,
+                {
+                    "tool_name": tool_name,
+                    "tool_input": tool_input,
+                    "model": "gpt-6.3-astra",
+                    "cwd": str(proj),
+                },
+                fake_home=fake_home,
+            )
+        )
+        assert dec == "allow", f"Expected allow for {tool_name} {tool_input}, got {reason}"
+        assert "subagent-fork-guard" not in reason
+
+
+def test_micro_polling_guard_blocks_sub_5000ms_and_allows_safe_waits(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    proj = _make_project(tmp_path / "proj")
+    expected_msg = (
+        "Blocked by micro-polling-guard: wait/yield_time_ms (<5000ms) burns full context per poll. "
+        "Use >= 5000ms (preferably 10000ms+) or wait for completion."
+    )
+
+    blocked_payloads = [
+        {"tool_name": "write_stdin", "tool_input": {"session_id": 1, "yield_time_ms": 1000}},
+        {"tool_name": "exec", "tool_input": {"command": "echo hi", "yield_time_ms": 2500}},
+        {"tool_name": "exec_command", "tool_input": {"cmd": "echo hi", "yield_time_ms": 4999}},
+        {"tool_name": "js_repl", "tool_input": {"code": "await tools.exec_command({ cmd: 'echo hi', yield_time_ms: 1500 });"}},
+        {"tool_name": "node_repl", "tool_input": {"source": 'await tools.write_stdin({ yield_time_ms: 500 });'}},
+        {"tool_name": "wait", "tool_input": {"timeout_ms": 2000}},
+        {"tool_name": "wait", "tool_input": {"duration_ms": 1000}},
+        {"tool_name": "functions.wait", "tool_input": {"yield_time_ms": 3000}},
+    ]
+    for payload in blocked_payloads:
+        dec, reason = _parse_pre_decision(
+            _run_hook(
+                PRE_CMD_HOOK,
+                {**payload, "cwd": str(proj), "model": "gpt-6-luna"},
+                fake_home=fake_home,
+            )
+        )
+        assert dec == "deny", f"Expected deny for {payload}"
+        assert reason == expected_msg
+
+    allowed_payloads = [
+        {"tool_name": "write_stdin", "tool_input": {"session_id": 1, "yield_time_ms": 5000}},
+        {"tool_name": "write_stdin", "tool_input": {"session_id": 1, "yield_time_ms": 0}},
+        {"tool_name": "exec", "tool_input": {"command": "echo hi", "yield_time_ms": 10000}},
+        {"tool_name": "js_repl", "tool_input": {"code": "await tools.exec_command({ cmd: 'echo hi', yield_time_ms: 5000 });"}},
+        {"tool_name": "wait", "tool_input": {"timeout_ms": 5000}},
+        {"tool_name": "wait", "tool_input": {"duration_ms": 10000}},
+        {"tool_name": "wait", "tool_input": {"timeout_ms": 0}},
+    ]
+    for payload in allowed_payloads:
+        dec, reason = _parse_pre_decision(
+            _run_hook(
+                PRE_CMD_HOOK,
+                {**payload, "cwd": str(proj), "model": "gpt-6-luna"},
+                fake_home=fake_home,
+            )
+        )
+        assert dec == "allow", f"Expected allow for {payload}, got {reason}"
+        assert "micro-polling-guard" not in reason
+
+
+def test_cold_cache_idle_warn_rollout_and_cooldown(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    proj = _make_project(
+        tmp_path / "proj",
+        manifest_extra={"compaction_mode": "native_first", "context_profile": "balanced"},
+    )
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+
+    now_sec = time.time()
+    stale_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_sec - 45 * 60))
+    fresh_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_sec - 10 * 60))
+
+    def _write_rollout(name: str, *, thread_id: str, tokens: int, event_ts: str, is_subagent: bool = False) -> Path:
+        meta_payload: dict = {"id": thread_id, "session_id": thread_id, "cwd": str(proj)}
+        if is_subagent:
+            meta_payload["parent_thread_id"] = "parent-1"
+            meta_payload["source"] = {"subagent": {"thread_spawn": {"parent_thread_id": "parent-1"}}}
+        lines = [
+            json.dumps({"timestamp": event_ts, "type": "session_meta", "payload": meta_payload}),
+            json.dumps(
+                {
+                    "timestamp": event_ts,
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {"last_token_usage": {"input_tokens": tokens}},
+                    },
+                }
+            ),
+        ]
+        p = sessions_dir / name
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    stale_rollout = _write_rollout("rollout-stale.jsonl", thread_id="thr-stale", tokens=72000, event_ts=stale_iso)
+    low_tok_rollout = _write_rollout("rollout-low.jsonl", thread_id="thr-low", tokens=59000, event_ts=stale_iso)
+    fresh_rollout = _write_rollout("rollout-fresh.jsonl", thread_id="thr-fresh", tokens=72000, event_ts=fresh_iso)
+    sub_rollout = _write_rollout("rollout-sub.jsonl", thread_id="thr-sub", tokens=72000, event_ts=stale_iso, is_subagent=True)
+
+    # Verify readCodexRolloutMeta extracts lastEventTsMs
+    guard_url = (ADAPTER_DIR / "guard-rules.mjs").as_uri()
+    meta_proc = subprocess.run(
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            f'import {{ readCodexRolloutMeta }} from {json.dumps(guard_url)};'
+            f'console.log(JSON.stringify(readCodexRolloutMeta({{ transcriptPath: {json.dumps(str(stale_rollout))} }})));',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=10,
+    )
+    meta = json.loads(meta_proc.stdout.strip())
+    assert meta["sessionTokens"] == 72000
+    assert isinstance(meta["lastEventTsMs"], (int, float)) and meta["lastEventTsMs"] > 0
+
+    # 1. Idle >= 30m AND tokens >= 60000 AND !isSubagent -> non-blocking cold-cache warning
+    p_stale = _run_hook(
+        PRE_CMD_HOOK,
+        {
+            "tool_name": "shell",
+            "tool_input": {"command": "echo hi"},
+            "cwd": str(proj),
+            "model": "gpt-6.3-astra",
+            "session_id": "sess-idle-1",
+            "transcript_path": str(stale_rollout),
+        },
+        fake_home=fake_home,
+        env_extra={"CODEX_SESSIONS_DIR": str(sessions_dir)},
+    )
+    assert p_stale.returncode == 0, p_stale.stderr
+    d_stale = json.loads(p_stale.stdout.strip())
+    assert "hookSpecificOutput" not in d_stale
+    msg = d_stale["systemMessage"]
+    assert "WARNING [cold-cache-idle-warn]: session was idle for " in msg
+    assert "(prompt cache expired) at 72000 tokens. Update .agent-hub/STATE.md before heavy work and ask the user to switch to a fresh chat or run /compact." in msg
+
+    # 2. Second call within cooldown (and no token jump) is suppressed -> no spam
+    p_suppressed = _run_hook(
+        PRE_CMD_HOOK,
+        {
+            "tool_name": "shell",
+            "tool_input": {"command": "echo hi2"},
+            "cwd": str(proj),
+            "model": "gpt-6.3-astra",
+            "session_id": "sess-idle-1",
+            "transcript_path": str(stale_rollout),
+        },
+        fake_home=fake_home,
+        env_extra={"CODEX_SESSIONS_DIR": str(sessions_dir)},
+    )
+    assert p_suppressed.returncode == 0, p_suppressed.stderr
+    assert p_suppressed.stdout.strip() == ""
+
+    # 3. With cooldown=0 it emits again
+    p_reemit = _run_hook(
+        PRE_CMD_HOOK,
+        {
+            "tool_name": "shell",
+            "tool_input": {"command": "echo hi3"},
+            "cwd": str(proj),
+            "model": "gpt-6.3-astra",
+            "session_id": "sess-idle-1",
+            "transcript_path": str(stale_rollout),
+        },
+        fake_home=fake_home,
+        env_extra={"CODEX_SESSIONS_DIR": str(sessions_dir), "AGENT_HUB_WARN_COOLDOWN_SEC": "0"},
+    )
+    assert p_reemit.returncode == 0, p_reemit.stderr
+    assert "WARNING [cold-cache-idle-warn]" in json.loads(p_reemit.stdout.strip())["systemMessage"]
+
+    # 4. Tokens < 60000 -> no warning
+    dec_low, reason_low = _parse_pre_decision(
+        _run_hook(
+            PRE_CMD_HOOK,
+            {
+                "tool_name": "shell",
+                "tool_input": {"command": "echo low"},
+                "cwd": str(proj),
+                "model": "gpt-6.3-astra",
+                "session_id": "sess-idle-low",
+                "transcript_path": str(low_tok_rollout),
+            },
+            fake_home=fake_home,
+            env_extra={"CODEX_SESSIONS_DIR": str(sessions_dir)},
+        )
+    )
+    assert dec_low == "allow" and reason_low == ""
+
+    # 5. Idle < 30m -> no warning
+    dec_fresh, reason_fresh = _parse_pre_decision(
+        _run_hook(
+            PRE_CMD_HOOK,
+            {
+                "tool_name": "shell",
+                "tool_input": {"command": "echo fresh"},
+                "cwd": str(proj),
+                "model": "gpt-6.3-astra",
+                "session_id": "sess-idle-fresh",
+                "transcript_path": str(fresh_rollout),
+            },
+            fake_home=fake_home,
+            env_extra={"CODEX_SESSIONS_DIR": str(sessions_dir)},
+        )
+    )
+    assert dec_fresh == "allow" and reason_fresh == ""
+
+    # 6. Subagent -> no cold-cache warning
+    dec_sub, reason_sub = _parse_pre_decision(
+        _run_hook(
+            PRE_CMD_HOOK,
+            {
+                "tool_name": "shell",
+                "tool_input": {"command": "echo sub"},
+                "cwd": str(proj),
+                "model": "gpt-6.3-astra",
+                "session_id": "sess-idle-sub",
+                "transcript_path": str(sub_rollout),
+            },
+            fake_home=fake_home,
+            env_extra={"CODEX_SESSIONS_DIR": str(sessions_dir)},
+        )
+    )
+    assert dec_sub == "allow" and reason_sub == ""
 
 
 # ---------------------------------------------------------------------------

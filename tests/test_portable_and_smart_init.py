@@ -110,11 +110,11 @@ def test_codex_portable_mode_universal_guards_and_no_strict_locks(tmp_path: Path
     )
     assert _codex_denied(out_dl)[0]
 
-    # spawn_agent-guard warns in portable mode
+    # spawn_agent-guard warns in portable mode (when fork guard is satisfied)
     out_spawn = _run_codex(
         {
             "tool_name": "spawn_agent",
-            "tool_input": {"agent_type": "worker"},
+            "tool_input": {"agent_type": "worker", "fork_turns": "none"},
             "cwd": str(proj),
             "session_id": "s-spawn",
         },

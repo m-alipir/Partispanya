@@ -994,6 +994,18 @@ function readRolloutHeadMeta(filePath, fileSize) {
   return null;
 }
 
+function parseTimestampMs(raw) {
+  const asNum = parseFiniteNumber(raw);
+  if (asNum !== null && asNum > 0) {
+    return asNum > 1e12 ? asNum : asNum * 1000;
+  }
+  if (typeof raw === "string" && raw.trim()) {
+    const parsed = Date.parse(raw.trim());
+    if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
 function scanRolloutTailSlice(fd, fileSize, maxTailBytes) {
   const readSize = Math.min(fileSize, maxTailBytes);
   const offset = Math.max(0, fileSize - readSize);
@@ -1003,6 +1015,7 @@ function scanRolloutTailSlice(fd, fileSize, maxTailBytes) {
   if (offset > 0 && lines.length > 0) lines.shift();
   let sessionTokens = null;
   let model = "";
+  let lastEventTsMs = null;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line.trim()) continue;
@@ -1014,6 +1027,17 @@ function scanRolloutTailSlice(fd, fileSize, maxTailBytes) {
     }
     if (!rec || typeof rec !== "object") continue;
     const p = rec.payload && typeof rec.payload === "object" ? rec.payload : null;
+    if (lastEventTsMs === null) {
+      const tsCandidate =
+        rec.timestamp ??
+        rec.ts ??
+        rec.created_at ??
+        (p && (p.timestamp ?? p.ts ?? p.created_at));
+      const parsedTs = parseTimestampMs(tsCandidate);
+      if (parsedTs !== null) {
+        lastEventTsMs = parsedTs;
+      }
+    }
     if (sessionTokens === null && p && p.type === "token_count") {
       const inputTok = p.info && p.info.last_token_usage
         ? parseFiniteNumber(p.info.last_token_usage.input_tokens)
@@ -1028,9 +1052,9 @@ function scanRolloutTailSlice(fd, fileSize, maxTailBytes) {
         model = m.trim();
       }
     }
-    if (sessionTokens !== null && model) break;
+    if (sessionTokens !== null && model && lastEventTsMs !== null) break;
   }
-  return { sessionTokens, model };
+  return { sessionTokens, model, lastEventTsMs };
 }
 
 function readRolloutTailUsage(filePath, fileSize) {
@@ -1038,16 +1062,17 @@ function readRolloutTailUsage(filePath, fileSize) {
   try {
     fd = fs.openSync(filePath, "r");
     const first = scanRolloutTailSlice(fd, fileSize, ROLLOUT_TAIL_BYTES);
-    if (first.sessionTokens === null && fileSize > ROLLOUT_TAIL_BYTES) {
+    if ((first.sessionTokens === null || first.lastEventTsMs === null) && fileSize > ROLLOUT_TAIL_BYTES) {
       const retry = scanRolloutTailSlice(fd, fileSize, ROLLOUT_TAIL_RETRY_BYTES);
       return {
         sessionTokens: retry.sessionTokens ?? first.sessionTokens,
         model: retry.model || first.model,
+        lastEventTsMs: first.lastEventTsMs ?? retry.lastEventTsMs,
       };
     }
     return first;
   } catch {
-    return { sessionTokens: null, model: "" };
+    return { sessionTokens: null, model: "", lastEventTsMs: null };
   } finally {
     if (fd !== undefined) {
       try {
@@ -1092,7 +1117,14 @@ export function resolveCodexSessionsDir() {
  * Codex rollout JSONL using a fast head+tail read.
  */
 export function readCodexRolloutMeta({ cwd = "", sessionId = "", threadId = "", transcriptPath = "" } = {}) {
-  const empty = { sessionTokens: null, model: "", sessionId: null, isSubagent: false, rolloutPath: null };
+  const empty = {
+    sessionTokens: null,
+    model: "",
+    sessionId: null,
+    isSubagent: false,
+    rolloutPath: null,
+    lastEventTsMs: null,
+  };
 
   const directPath = typeof transcriptPath === "string" ? transcriptPath.trim() : "";
   if (directPath) {
@@ -1108,6 +1140,7 @@ export function readCodexRolloutMeta({ cwd = "", sessionId = "", threadId = "", 
             sessionId: head?.id || head?.sessionId || sessionId || null,
             isSubagent: Boolean(head?.isSubagent),
             rolloutPath: directPath,
+            lastEventTsMs: usage.lastEventTsMs ?? null,
           };
         }
       }
@@ -1168,6 +1201,7 @@ export function readCodexRolloutMeta({ cwd = "", sessionId = "", threadId = "", 
     sessionId: matchedMeta?.id || matchedMeta?.sessionId || lookupId || null,
     isSubagent: Boolean(matchedMeta?.isSubagent),
     rolloutPath: matched.file,
+    lastEventTsMs: usage.lastEventTsMs ?? null,
   };
 }
 
@@ -1679,6 +1713,180 @@ export function extractJsToolCalls(jsSource) {
   return calls;
 }
 
+const MICRO_POLL_TOOLS = new Set([
+  "wait",
+  "write_stdin",
+  "exec",
+  "exec_command",
+  "js",
+  "js_repl",
+  "node_repl",
+  "mcp__node_repl",
+]);
+const MICRO_POLL_MIN_MS = 5000;
+const COLD_CACHE_IDLE_MS = 30 * 60 * 1000;
+const COLD_CACHE_MIN_TOKENS = 60000;
+
+function extractBaseToolName(toolName = "") {
+  const norm = String(toolName || "").trim().toLowerCase();
+  if (!norm) return "";
+  const colonIdx = norm.lastIndexOf(":");
+  const dotIdx = norm.lastIndexOf(".");
+  const splitIdx = Math.max(colonIdx, dotIdx);
+  return splitIdx >= 0 ? norm.slice(splitIdx + 1) : norm;
+}
+
+export function evaluateSubagentForkGuard({ toolName = "", toolInput = null } = {}) {
+  if (extractBaseToolName(toolName) !== "spawn_agent") {
+    return { blocked: false };
+  }
+
+  let inputObj = toolInput;
+  if (typeof inputObj === "string" && inputObj.trim().startsWith("{")) {
+    try {
+      inputObj = JSON.parse(inputObj);
+    } catch {
+      inputObj = null;
+    }
+  }
+  if (!inputObj || typeof inputObj !== "object") {
+    return {
+      blocked: true,
+      rule: "subagent-fork-guard",
+      reason:
+        'Blocked by subagent-fork-guard: spawn_agent must pass fork_turns="none" (or fork_context: false) to avoid copying full parent context.',
+    };
+  }
+
+  const forkTurnsRaw = inputObj.fork_turns ?? inputObj.forkTurns;
+  const forkContextRaw = inputObj.fork_context ?? inputObj.forkContext;
+  const hasNoForkTurns =
+    typeof forkTurnsRaw === "string" && forkTurnsRaw.trim().toLowerCase() === "none";
+  const hasOtherForkTurns =
+    forkTurnsRaw !== undefined &&
+    forkTurnsRaw !== null &&
+    String(forkTurnsRaw).trim() !== "" &&
+    !hasNoForkTurns;
+  const hasForkContextTrue = forkContextRaw === true;
+  const hasForkContextFalse = forkContextRaw === false;
+
+  if (hasForkContextTrue || hasOtherForkTurns || (!hasNoForkTurns && !hasForkContextFalse)) {
+    return {
+      blocked: true,
+      rule: "subagent-fork-guard",
+      reason:
+        'Blocked by subagent-fork-guard: spawn_agent must pass fork_turns="none" (or fork_context: false) to avoid copying full parent context.',
+    };
+  }
+
+  return { blocked: false };
+}
+
+export function evaluateMicroPollingGuard({ toolName = "", command = "", toolInput = null } = {}) {
+  const baseTool = extractBaseToolName(toolName);
+  if (!MICRO_POLL_TOOLS.has(baseTool)) {
+    return { blocked: false };
+  }
+
+  const checkMs = (raw) => {
+    const val = parseFiniteNumber(raw);
+    return val !== null && val > 0 && val < MICRO_POLL_MIN_MS;
+  };
+
+  if (toolInput && typeof toolInput === "object") {
+    if (checkMs(toolInput.yield_time_ms ?? toolInput.yieldTimeMs)) {
+      return {
+        blocked: true,
+        rule: "micro-polling-guard",
+        reason:
+          "Blocked by micro-polling-guard: wait/yield_time_ms (<5000ms) burns full context per poll. Use >= 5000ms (preferably 10000ms+) or wait for completion.",
+      };
+    }
+    if (baseTool === "wait") {
+      for (const key of ["timeout_ms", "timeoutMs", "duration_ms", "durationMs"]) {
+        if (checkMs(toolInput[key])) {
+          return {
+            blocked: true,
+            rule: "micro-polling-guard",
+            reason:
+              "Blocked by micro-polling-guard: wait/yield_time_ms (<5000ms) burns full context per poll. Use >= 5000ms (preferably 10000ms+) or wait for completion.",
+          };
+        }
+      }
+    }
+  }
+
+  if (typeof command === "string" && command.trim()) {
+    const yieldRe = /["']?yield_time_ms["']?\s*[:=]\s*(\d+)/gi;
+    let m;
+    while ((m = yieldRe.exec(command)) !== null) {
+      if (checkMs(m[1])) {
+        return {
+          blocked: true,
+          rule: "micro-polling-guard",
+          reason:
+            "Blocked by micro-polling-guard: wait/yield_time_ms (<5000ms) burns full context per poll. Use >= 5000ms (preferably 10000ms+) or wait for completion.",
+        };
+      }
+    }
+    if (baseTool === "wait") {
+      const waitRe = /["']?(?:timeout_ms|duration_ms|yield_time_ms)["']?\s*[:=]\s*(\d+)/gi;
+      while ((m = waitRe.exec(command)) !== null) {
+        if (checkMs(m[1])) {
+          return {
+            blocked: true,
+            rule: "micro-polling-guard",
+            reason:
+              "Blocked by micro-polling-guard: wait/yield_time_ms (<5000ms) burns full context per poll. Use >= 5000ms (preferably 10000ms+) or wait for completion.",
+          };
+        }
+      }
+    }
+  }
+
+  return { blocked: false };
+}
+
+export function evaluateColdCacheIdle({
+  cwd = "",
+  sessionId = "",
+  threadId = "",
+  transcriptPath = "",
+  sessionTokens,
+  lastEventTsMs,
+  isSubagent = false,
+  nowMs = Date.now(),
+} = {}) {
+  if (isSubagent) return null;
+
+  let tokens = parseFiniteNumber(sessionTokens);
+  let eventTsMs = parseFiniteNumber(lastEventTsMs);
+
+  if ((tokens === null || eventTsMs === null) && lastEventTsMs === undefined) {
+    const rollout = readCodexRolloutMeta({ cwd, sessionId, threadId, transcriptPath });
+    if (tokens === null && rollout.sessionTokens !== null) {
+      tokens = rollout.sessionTokens;
+    }
+    if (eventTsMs === null && rollout.lastEventTsMs !== null) {
+      eventTsMs = rollout.lastEventTsMs;
+    }
+  }
+
+  if (tokens === null || tokens < COLD_CACHE_MIN_TOKENS) return null;
+  if (eventTsMs === null || eventTsMs <= 0) return null;
+
+  const idleMs = nowMs - eventTsMs;
+  if (idleMs < COLD_CACHE_IDLE_MS) return null;
+
+  const idleMinutes = Math.floor(idleMs / 60000);
+  return {
+    rule: "cold-cache-idle-warn",
+    tokens,
+    idleMinutes,
+    warning: `WARNING [cold-cache-idle-warn]: session was idle for ${idleMinutes}m (prompt cache expired) at ${tokens} tokens. Update .agent-hub/STATE.md before heavy work and ask the user to switch to a fresh chat or run /compact.`,
+  };
+}
+
 export function evaluateSpawnAgentGuard({ toolName = "", toolInput = null } = {}) {
   const normTool = String(toolName || "").trim().toLowerCase();
   const isSpawn =
@@ -1728,6 +1936,10 @@ export function evaluateToolCall({
   tier,
   targetPath = "",
   sessionId = "",
+  threadId = "",
+  transcriptPath = "",
+  lastEventTsMs,
+  nowMs,
   isSubagent = false,
   toolInput = null,
   _skipJsExtract = false,
@@ -1739,6 +1951,16 @@ export function evaluateToolCall({
 
   const selfModDecision = evaluateSelfModificationLock(command);
   if (selfModDecision.blocked) return selfModDecision;
+
+  const forkGuardDecision = evaluateSubagentForkGuard({ toolName, toolInput });
+  if (forkGuardDecision.blocked) return forkGuardDecision;
+
+  const microPollDecision = evaluateMicroPollingGuard({
+    toolName,
+    command: unwrappedCommand,
+    toolInput,
+  });
+  if (microPollDecision.blocked) return microPollDecision;
 
   const quotaDecision = evaluateMarathonQuota(
     unwrappedCommand,
@@ -1766,6 +1988,18 @@ export function evaluateToolCall({
   const warnings = [];
   if (quotaDecision.warning) warnings.push(quotaDecision.warning);
 
+  const coldCacheWarning = evaluateColdCacheIdle({
+    cwd: effectiveCwd,
+    sessionId,
+    threadId,
+    transcriptPath,
+    sessionTokens: quotaDecision.tokens ?? sessionTokens,
+    lastEventTsMs,
+    isSubagent,
+    nowMs: nowMs ?? Date.now(),
+  });
+  if (coldCacheWarning) warnings.push(coldCacheWarning.warning);
+
   const spawnWarning = evaluateSpawnAgentGuard({ toolName, toolInput });
   if (spawnWarning) warnings.push(spawnWarning.warning);
 
@@ -1791,6 +2025,9 @@ export function evaluateToolCall({
         sessionTtlMinutes,
         tier,
         sessionId,
+        threadId,
+        transcriptPath,
+        lastEventTsMs: null,
         isSubagent,
         _skipJsExtract: true,
       });
@@ -1816,7 +2053,12 @@ export function evaluateToolCall({
     const mergedWarning = warnings.length > 0 ? warnings.join("\n") : undefined;
     return {
       ...shellRes,
-      rule: quotaDecision.rule || spawnWarning?.rule || subagentWarning?.rule || shellRes.rule,
+      rule:
+        quotaDecision.rule ||
+        coldCacheWarning?.rule ||
+        spawnWarning?.rule ||
+        subagentWarning?.rule ||
+        shellRes.rule,
       warning: mergedWarning,
       tokens: quotaDecision.tokens,
     };
@@ -1825,7 +2067,11 @@ export function evaluateToolCall({
   const mergedWarning = warnings.length > 0 ? warnings.join("\n") : undefined;
   return {
     blocked: false,
-    rule: spawnWarning?.rule || subagentWarning?.rule || quotaDecision.rule,
+    rule:
+      spawnWarning?.rule ||
+      subagentWarning?.rule ||
+      coldCacheWarning?.rule ||
+      quotaDecision.rule,
     warning: mergedWarning,
     tokens: quotaDecision.tokens,
   };

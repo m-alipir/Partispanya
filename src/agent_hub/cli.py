@@ -11,7 +11,7 @@ import subprocess
 import sys
 import webbrowser
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 from agent_hub import __version__
 from agent_hub.config import (
@@ -21,9 +21,11 @@ from agent_hub.config import (
     PROJECT_HUB_DIR,
     TIER_PRESETS,
     RoleValue,
+    detect_project_tier,
     format_role_value,
     get_hooks_log_path,
     get_hub_home,
+    get_project_roles,
     get_raw_dir,
     get_telemetry_log_path,
     ignore_project,
@@ -41,6 +43,7 @@ from agent_hub.doctor import run_doctor
 from agent_hub.project_graph import init_project, upgrade_all_projects
 from agent_hub.state_manager import (
     load_state,
+    pause_session,
     prepare_handoff,
     render_state_md,
     seal_checkpoint,
@@ -86,7 +89,7 @@ _PLATFORM_MAP: dict[str, str] = {
 }
 
 
-def _parse_yes_no(raw: str, default: bool = True) -> bool:
+def _parse_yes_no_strict(raw: str, default: bool = True) -> bool | None:
     val = raw.strip().lower()
     if not val:
         return default
@@ -94,41 +97,160 @@ def _parse_yes_no(raw: str, default: bool = True) -> bool:
         return True
     if val in {"n", "no", "h", "hayir", "hayır"}:
         return False
-    return default
+    return None
+
+
+def _parse_yes_no(raw: str, default: bool = True) -> bool:
+    parsed = _parse_yes_no_strict(raw, default=default)
+    return default if parsed is None else parsed
+
+
+def _clear_screen(enabled: bool = True) -> None:
+    """Clear interactive TTY screen (enabling Windows VT100 processing when available)."""
+    if not enabled:
+        return
+    try:
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            return
+        if os.name == "nt":
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)
+        sys.stdout.write("\033[2J\033[H")
+        sys.stdout.flush()
+    except Exception:
+        pass
+
+
+def _prompt_choice(
+    prompt: str,
+    validator: Callable[[str], tuple[bool, Any, str]],
+    *,
+    max_attempts: int = 3,
+    default_value: Any = None,
+    fallback_label: str = "",
+    allow_stop_iteration: bool = False,
+) -> tuple[bool, Any]:
+    """Prompt user with validation; retry up to `max_attempts` on TTY or fall back safely."""
+    is_tty = bool(sys.stdin.isatty())
+    attempts = max_attempts if is_tty else 1
+    for attempt in range(attempts):
+        try:
+            raw = input(prompt)
+        except StopIteration:
+            if allow_stop_iteration or attempt > 0:
+                if attempt > 0 and fallback_label:
+                    print(f"  Using default: {fallback_label}.")
+                return True, default_value
+            return False, None
+        except (EOFError, KeyboardInterrupt):
+            return False, None
+
+        ok, value, warn_msg = validator(raw)
+        if ok:
+            return True, value
+
+        print(f"\n  Warning: {warn_msg}")
+        if not is_tty or attempt + 1 >= attempts:
+            if fallback_label:
+                print(f"  Using default: {fallback_label}.")
+            return True, default_value
+    return True, default_value
 
 
 def _run_role_wizard(
     default_platform: str | None = None,
     ask_skill: bool = True,
-) -> tuple[str, dict[str, RoleValue], bool] | None:
-    """Interactive 3-step role & skill wizard for `hub init` / `hub init --configure`."""
-    print("\nSelect platform:")
-    for idx, (_key, label) in enumerate(_PLATFORM_CHOICES, start=1):
-        print(f"  {idx}) {label}")
+    ask_max_workers: bool = False,
+    default_max_workers: int = 3,
+    existing_roles: dict[str, dict[str, RoleValue]] | None = None,
+    existing_installation: bool = False,
+    clear_screen: bool = True,
+) -> tuple[str, dict[str, RoleValue], bool, int | None, bool] | None:
+    """Interactive role, skill & worker wizard for `hub init` / `hub init --configure`."""
+    total_steps = 2 + (1 if ask_skill else 0) + (1 if ask_max_workers else 0)
+    step_num = 0
+    default_plat = default_platform if default_platform in DEFAULT_ROLE_MATRIX else "codex"
+    default_plat_label = dict(_PLATFORM_CHOICES).get(default_plat, default_plat)
 
-    try:
-        raw_plat = input("Platform [1-4] (default 1): ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    # Step 1: Platform
+    step_num += 1
+    _clear_screen(clear_screen)
+    print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
+    if existing_installation:
+        print("  Existing Partispanya installation detected (.agent-hub/manifest.json).\n")
+    print("Select target platform:\n")
+    for idx, (_key, label) in enumerate(_PLATFORM_CHOICES, start=1):
+        print(f"  {idx}. {label}")
+
+    def _validate_platform(raw: str) -> tuple[bool, Any, str]:
+        val = raw.strip().lower()
+        if not val:
+            return True, default_plat, ""
+        mapped = _PLATFORM_MAP.get(val)
+        if mapped in DEFAULT_ROLE_MATRIX:
+            return True, mapped, ""
+        return (
+            False,
+            None,
+            f"Unrecognized platform {raw.strip()!r}; enter 1-{len(_PLATFORM_CHOICES)} or a platform name.",
+        )
+
+    ok, plat_key = _prompt_choice(
+        "\nChoice [1-4, Enter=1] > ",
+        _validate_platform,
+        default_value=default_plat,
+        fallback_label=default_plat_label,
+    )
+    if not ok:
         return None
 
-    plat_key = _PLATFORM_MAP.get(raw_plat) if raw_plat else (default_platform or "codex")
-    if plat_key not in DEFAULT_ROLE_MATRIX:
-        plat_key = default_platform or "codex"
-
+    # Step 2: Role matrix
+    step_num += 1
+    _clear_screen(clear_screen)
     plat_label = dict(_PLATFORM_CHOICES).get(plat_key, plat_key)
-    defaults = DEFAULT_ROLE_MATRIX[plat_key]
-    print(f"\nDefault roles for {plat_label}:")
+    role_source = existing_roles if (existing_installation and existing_roles) else DEFAULT_ROLE_MATRIX
+    defaults = dict(role_source.get(plat_key) or DEFAULT_ROLE_MATRIX[plat_key])
+
+    print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
+    if existing_installation:
+        print("  Existing Partispanya installation detected (.agent-hub/manifest.json).")
+        print(f"  Current roles for {plat_label}:\n")
+    else:
+        print(f"Default roles for {plat_label}:\n")
     print(f"  Orchestrator : {format_role_value(defaults['orchestrator'])}")
     print(f"  Expert       : {format_role_value(defaults['expert'])}")
     print(f"  Worker       : {format_role_value(defaults['worker'])}")
+    print()
+    keep_label = "Keep current" if existing_installation else "Default"
+    print(f"  1. {keep_label} (Enter)")
+    print("  2. Custom")
 
-    try:
-        mode_raw = input("Default kalsın mı, yoksa Custom mı? [1: Default (Enter) / 2: Custom]: ").strip().lower()
-    except (EOFError, KeyboardInterrupt):
+    def _validate_role_mode(raw: str) -> tuple[bool, Any, str]:
+        val = raw.strip().lower()
+        if val in {"", "1", "default", "d", "keep", "k"}:
+            return True, "default", ""
+        if val in {"2", "custom", "c"}:
+            return True, "custom", ""
+        return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1 ({keep_label}) or 2 (Custom)."
+
+    ok, mode_choice = _prompt_choice(
+        "\nChoice [1-2, Enter=1] > ",
+        _validate_role_mode,
+        default_value="default",
+        fallback_label=keep_label,
+    )
+    if not ok:
         return None
 
     selected: dict[str, RoleValue] = dict(defaults)
-    if mode_raw in {"2", "custom", "c"}:
+    kept_existing = mode_choice == "default"
+    if mode_choice == "custom":
+        print("\nEnter model name(s) (comma-separated for multi-model) or press Enter to keep current:\n")
         for role_key, label in (
             ("orchestrator", "Orchestrator"),
             ("expert", "Expert"),
@@ -136,7 +258,7 @@ def _run_role_wizard(
         ):
             default_display = format_role_value(defaults[role_key])
             try:
-                raw_val = input(f"{label} [{default_display}]: ").strip()
+                raw_val = input(f"  {label} [{default_display}] > ").strip()
             except (EOFError, KeyboardInterrupt):
                 return None
             if raw_val:
@@ -144,17 +266,61 @@ def _run_role_wizard(
                 if norm is not None:
                     selected[role_key] = norm
 
+    # Step 3: Skill installation
     install_skill = False
     if ask_skill:
-        try:
-            raw_skill = input(
-                f"[3/3] Install multi-agent-orchestration skill for {plat_key}? [Y/n] (Enter = Yes): "
-            )
-        except (EOFError, KeyboardInterrupt):
-            return None
-        install_skill = _parse_yes_no(raw_skill, default=True)
+        step_num += 1
+        _clear_screen(clear_screen)
+        print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
+        print(f"Install multi-agent-orchestration skill for {plat_label}?\n")
+        print("  1. Yes (Enter)")
+        print("  2. No")
 
-    return plat_key, selected, install_skill
+        def _validate_skill_choice(raw: str) -> tuple[bool, Any, str]:
+            val = raw.strip().lower()
+            if val in {"", "1", "y", "yes", "e", "evet"}:
+                return True, True, ""
+            if val in {"2", "n", "no", "h", "hayir", "hayır"}:
+                return True, False, ""
+            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1/Y (Yes) or 2/N (No)."
+
+        ok, install_skill = _prompt_choice(
+            "\nChoice [1-2, Y/n, Enter=Yes] > ",
+            _validate_skill_choice,
+            default_value=True,
+            fallback_label="Yes",
+        )
+        if not ok:
+            return None
+
+    # Step 4 (--configure only): Max parallel workers
+    chosen_max_workers: int | None = None
+    if ask_max_workers:
+        step_num += 1
+        _clear_screen(clear_screen)
+        print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
+        print(f"Max parallel sub-agent workers [1-16] (default: {default_max_workers}):")
+
+        def _validate_workers(raw: str) -> tuple[bool, Any, str]:
+            val = raw.strip()
+            if not val:
+                return True, None, ""
+            try:
+                return True, validate_max_workers(int(val)), ""
+            except ValueError as exc:
+                return False, None, f"Invalid max workers ({exc}); enter an integer between 1 and 16."
+
+        ok, chosen_max_workers = _prompt_choice(
+            f"\nChoice [1-16, Enter={default_max_workers}] > ",
+            _validate_workers,
+            default_value=None,
+            fallback_label=str(default_max_workers),
+            allow_stop_iteration=True,
+        )
+        if not ok:
+            return None
+
+    return plat_key, selected, bool(install_skill), chosen_max_workers, kept_existing
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -173,14 +339,6 @@ def _cmd_init(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
-
-    result = init_project(
-        root=args.root,
-        archive_bloat=args.archive_bloat,
-        local_only=local_only_opt,
-        upgrade=bool(getattr(args, "upgrade", False)),
-        max_workers=cli_max_workers,
-    )
 
     cli_platform = getattr(args, "platform", None)
     flag_install_skill = bool(getattr(args, "install_skill", False))
@@ -201,39 +359,64 @@ def _cmd_init(args: argparse.Namespace) -> int:
         and (getattr(args, "configure", False) or not has_cli_role_flags)
     )
 
+    root_path = Path(args.root).expanduser().resolve()
+    manifest_exists = (root_path / PROJECT_HUB_DIR / MANIFEST_FILENAME).is_file()
+
     configured_platform: str | None = None
     configured_roles: dict[str, RoleValue] | None = None
     wizard_install_skill: bool | None = None
+    wizard_max_workers: int | None = None
+    kept_existing_roles = False
+    existing_roles: dict[str, dict[str, RoleValue]] | None = None
+
+    if should_run_wizard:
+        ask_skill = not (flag_install_skill or flag_no_skill)
+        ask_max_workers = cli_max_workers is None and bool(getattr(args, "configure", False))
+        if manifest_exists:
+            existing_cfg = load_project_config(root_path)
+            existing_roles = existing_cfg.resolved_roles()
+            default_cap = existing_cfg.limits.max_parallel_workers_cap
+        else:
+            default_cap = detect_project_tier(root_path).limits.max_parallel_workers_cap
+        clear_enabled = not bool(getattr(args, "no_clear", False))
+
+        wizard_res = _run_role_wizard(
+            ask_skill=ask_skill,
+            ask_max_workers=ask_max_workers,
+            default_max_workers=default_cap,
+            existing_roles=existing_roles,
+            existing_installation=manifest_exists,
+            clear_screen=clear_enabled,
+        )
+        if wizard_res is None:
+            print("\nInit cancelled.")
+            return 130
+        (
+            configured_platform,
+            configured_roles,
+            wizard_install_skill,
+            wizard_max_workers,
+            kept_existing_roles,
+        ) = wizard_res
+
+    effective_max_workers = cli_max_workers if cli_max_workers is not None else wizard_max_workers
+    result = init_project(
+        root=args.root,
+        archive_bloat=args.archive_bloat,
+        local_only=local_only_opt,
+        upgrade=bool(getattr(args, "upgrade", False)),
+        max_workers=effective_max_workers,
+    )
 
     if has_cli_role_flags:
         target_plat = (cli_platform or "codex").strip().lower()
         configured_platform = target_plat
         configured_roles = update_platform_roles(args.root, target_plat, cli_overrides)
-    elif should_run_wizard:
-        ask_skill = not (flag_install_skill or flag_no_skill)
-        wizard_res = _run_role_wizard(ask_skill=ask_skill)
-        if wizard_res is not None:
-            target_plat, selected_roles, wizard_install_skill = wizard_res
-            configured_platform = target_plat
-            configured_roles = update_platform_roles(args.root, target_plat, selected_roles)
-            if cli_max_workers is None and getattr(args, "configure", False):
-                default_cap = int(result.get("max_parallel_workers_cap", 3))
-                try:
-                    raw_cap = input(f"Max parallel workers [1-16] (default {default_cap}): ").strip()
-                except (EOFError, KeyboardInterrupt, StopIteration):
-                    raw_cap = ""
-                if raw_cap:
-                    try:
-                        chosen_cap = validate_max_workers(int(raw_cap))
-                        set_project_max_workers(
-                            args.root,
-                            chosen_cap,
-                            sync_codex=True,
-                            local_only=bool(result.get("local_only", False)),
-                        )
-                        result["max_parallel_workers_cap"] = chosen_cap
-                    except ValueError as exc:
-                        print(f"Warning: invalid max workers ({exc}); keeping {default_cap}.")
+    elif configured_platform is not None and configured_roles is not None:
+        if manifest_exists and kept_existing_roles:
+            configured_roles = get_project_roles(args.root).get(configured_platform, configured_roles)
+        else:
+            configured_roles = update_platform_roles(args.root, configured_platform, configured_roles)
 
     if configured_platform is not None and configured_roles is not None:
         result["configured_platform"] = configured_platform
@@ -680,6 +863,30 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_pause(args: argparse.Namespace) -> int:
+    try:
+        result = pause_session(root=args.root, note=getattr(args, "note", None))
+    except FileNotFoundError as exc:
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    print("Session paused.")
+    print(f"  Branch : {result.get('git_branch') or '-'}")
+    print(f"  Dirty  : {result.get('dirty_files_count', 0)} file(s)")
+    print(f"  Status : {result.get('status', 'paused')}")
+    if result.get("pause_note"):
+        print(f"  Note   : {result['pause_note']}")
+    print("STATE.md updated — safe to switch to a new chat.")
+    return 0
+
+
 def _cmd_sync(args: argparse.Namespace) -> int:
     include_agents = [a.strip() for a in args.agents.split(",") if a.strip()] if args.agents else None
 
@@ -827,6 +1034,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     non_interactive = bool(getattr(args, "yes", False)) or as_json
     interactive = not non_interactive
+    clear_enabled = interactive and not bool(getattr(args, "no_clear", False))
     no_skill = bool(getattr(args, "no_skill", False))
     no_ui = bool(getattr(args, "no_ui", False))
 
@@ -843,24 +1051,39 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     selected_mode: str = args.mode or mode_choices[0]
     if interactive and not args.mode:
-        print("[1/4] Where should Partispanya be enabled?")
+        _clear_screen(clear_enabled)
+        print("\nPartispanya Setup  [1/4]\n")
+        print("Where should Partispanya be enabled?\n")
         for idx, name in enumerate(mode_choices, start=1):
             desc = mode_descriptions.get(name, "")
             print(f"  {idx}. {name} — {desc}")
-        try:
-            raw_mode = input(f"Choose [1-{len(mode_choices)}] (Enter = {mode_choices[0]}): ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
+
+        def _validate_mode(raw: str) -> tuple[bool, Any, str]:
+            val = raw.strip().lower()
+            if not val:
+                return True, mode_choices[0], ""
+            if val in mode_map:
+                return True, mode_map[val], ""
+            return (
+                False,
+                None,
+                f"Unrecognized choice {raw.strip()!r}; enter 1-{len(mode_choices)} or a mode name.",
+            )
+
+        ok, selected_mode = _prompt_choice(
+            f"\nChoice [1-{len(mode_choices)}, Enter=1] > ",
+            _validate_mode,
+            default_value=mode_choices[0],
+            fallback_label=mode_choices[0],
+        )
+        if not ok:
             print("\nSetup cancelled.")
             return 130
-        if raw_mode:
-            if raw_mode not in mode_map:
-                print(f"Unrecognized choice {raw_mode!r}; using default {mode_choices[0]}.")
-            else:
-                selected_mode = mode_map[raw_mode]
 
     # Step 2: Detect available agents
     initial_doctor = run_doctor()
     agent_order = ("codex", "claude", "antigravity", "opencode")
+    agent_index_map = {str(idx): name for idx, name in enumerate(agent_order, start=1)}
     agent_probes = initial_doctor.get("agents", {}) if isinstance(initial_doctor, dict) else {}
     detected_agents = [
         name for name in agent_order if str(agent_probes.get(name, {}).get("status", "")).upper() == "AVAILABLE"
@@ -876,54 +1099,91 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     else:
         selected_agents = list(detected_agents)
         if interactive:
-            print("\n[2/4] Which AI coding agents should be configured?")
-            for name in agent_order:
+            _clear_screen(clear_enabled)
+            print("\nPartispanya Setup  [2/4]\n")
+            print("Which AI coding agents should be configured?\n")
+            for idx, name in enumerate(agent_order, start=1):
                 st = str(agent_probes.get(name, {}).get("status", "UNAVAILABLE")).upper()
                 label = "detected" if st == "AVAILABLE" else "not found"
-                print(f"  - {name} ({label})")
+                print(f"  {idx}. {name} ({label})")
             if detected_agents:
-                prompt_text = f"Agents comma-separated (Enter = {','.join(detected_agents)}): "
+                prompt_text = f"\nChoice [comma-separated, Enter={','.join(detected_agents)}] > "
             else:
                 prompt_text = (
-                    "No agents detected automatically. "
-                    "Enter comma-separated list (e.g. codex,claude,antigravity,opencode) or Enter for none: "
+                    "\nNo agents detected automatically — "
+                    "Choice (comma-separated e.g. codex,claude or Enter for none) > "
                 )
-            try:
-                raw_agents = input(prompt_text).strip()
-            except (EOFError, KeyboardInterrupt):
+
+            def _validate_agents(raw: str) -> tuple[bool, Any, str]:
+                val = raw.strip()
+                if not val:
+                    return True, list(detected_agents), ""
+                mapped_parts = [agent_index_map.get(p.strip(), p.strip()) for p in val.split(",")]
+                try:
+                    return True, _parse_agent_list(",".join(mapped_parts)), ""
+                except ValueError as exc:
+                    return False, None, str(exc)
+
+            ok, selected_agents = _prompt_choice(
+                prompt_text,
+                _validate_agents,
+                default_value=list(detected_agents),
+                fallback_label=",".join(detected_agents) if detected_agents else "none",
+            )
+            if not ok:
                 print("\nSetup cancelled.")
                 return 130
-            if raw_agents:
-                try:
-                    selected_agents = _parse_agent_list(raw_agents)
-                except ValueError as exc:
-                    print(f"Error: {exc}", file=sys.stderr)
-                    return 2
 
     # Step 3: Sync profile & orchestration skill
     selected_profile: str = args.profile or DEFAULT_PROFILE
     if interactive and args.profile is None:
-        print("\n[3/4] Choose sync profile and skill:")
+        _clear_screen(clear_enabled)
+        print("\nPartispanya Setup  [3/4]\n")
+        print("Choose sync profile:\n")
         print("  1. safe [Recommended] — MCP tools & hooks only; leaves model/plugin settings untouched")
         print("  2. optimized — also tunes model/plugin settings for extra token savings")
-        try:
-            raw_prof = input(f"Profile [1-2] (Enter = {DEFAULT_PROFILE}): ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
+
+        def _validate_profile(raw: str) -> tuple[bool, Any, str]:
+            val = raw.strip().lower()
+            if val in {"", "1", "safe"}:
+                return True, "safe", ""
+            if val in {"2", "optimized"}:
+                return True, "optimized", ""
+            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1 (safe) or 2 (optimized)."
+
+        ok, selected_profile = _prompt_choice(
+            f"\nChoice [1-2, Enter={DEFAULT_PROFILE}] > ",
+            _validate_profile,
+            default_value=DEFAULT_PROFILE,
+            fallback_label=DEFAULT_PROFILE,
+        )
+        if not ok:
             print("\nSetup cancelled.")
             return 130
-        if raw_prof in {"2", "optimized"}:
-            selected_profile = "optimized"
-        elif raw_prof in {"", "1", "safe"}:
-            selected_profile = "safe"
 
     should_install_skill = not no_skill
     if interactive and not no_skill:
-        try:
-            raw_skill = input("Install multi-agent-orchestration skill for selected agents? [Y/n]: ")
-        except (EOFError, KeyboardInterrupt):
+        print("\nInstall multi-agent-orchestration skill for selected agents?\n")
+        print("  1. Yes (Enter)")
+        print("  2. No")
+
+        def _validate_setup_skill(raw: str) -> tuple[bool, Any, str]:
+            val = raw.strip().lower()
+            if val in {"", "1", "y", "yes", "e", "evet"}:
+                return True, True, ""
+            if val in {"2", "n", "no", "h", "hayir", "hayır"}:
+                return True, False, ""
+            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1/Y (Yes) or 2/N (No)."
+
+        ok, should_install_skill = _prompt_choice(
+            "\nChoice [1-2, Y/n, Enter=Yes] > ",
+            _validate_setup_skill,
+            default_value=True,
+            fallback_label="Yes",
+        )
+        if not ok:
             print("\nSetup cancelled.")
             return 130
-        should_install_skill = _parse_yes_no(raw_skill, default=True)
 
     # Persist global install mode only after all wizard selection prompts succeed.
     try:
@@ -943,7 +1203,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
     # Step 4: Apply sync (with .bak safety) & compact doctor summary
     if interactive:
-        print("\n[4/4] Applying config (existing files are backed up as .bak) and checking health...")
+        _clear_screen(clear_enabled)
+        print("\nPartispanya Setup  [4/4]\n")
+        print("Applying config (existing files are backed up as .bak) and checking health...\n")
     sync_result = apply_sync(profile=selected_profile, include_agents=selected_agents)
     upgrade_summary = upgrade_all_projects()
     final_doctor = run_doctor()
@@ -957,9 +1219,25 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     # Optional background UI launch (interactive only)
     ui_info: dict[str, object] | None = None
     if interactive and not no_ui:
-        try:
-            raw_ui = input("Launch Agent Hub UI in the background now? [y/N]: ")
-        except (EOFError, KeyboardInterrupt):
+        print("Launch Agent Hub UI in the background now?\n")
+        print("  1. No (Enter)")
+        print("  2. Yes")
+
+        def _validate_ui(raw: str) -> tuple[bool, Any, str]:
+            val = raw.strip().lower()
+            if val in {"", "1", "n", "no", "h", "hayir", "hayır"}:
+                return True, False, ""
+            if val in {"2", "y", "yes", "e", "evet"}:
+                return True, True, ""
+            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1/N (No) or 2/Y (Yes)."
+
+        ok, launch_ui = _prompt_choice(
+            "\nChoice [1-2, y/N, Enter=No] > ",
+            _validate_ui,
+            default_value=False,
+            fallback_label="No",
+        )
+        if not ok:
             applied_mode = mode_cfg.get("install_mode", selected_mode)
             agents_text = ", ".join(selected_agents) if selected_agents else "none"
             print(
@@ -967,7 +1245,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
                 f"(mode: {applied_mode}, agents: {agents_text}, profile: {selected_profile})."
             )
             return 130
-        if _parse_yes_no(raw_ui, default=False):
+        if launch_ui:
             pid, url, stop_cmd = _launch_ui_background(host="127.0.0.1", port=8765, open_browser=True)
             ui_info = {"started": True, "pid": pid, "url": url, "stop_command": stop_cmd}
             print(f"Agent Hub UI started in background: {url} (PID: {pid})")
@@ -1173,6 +1451,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Set max parallel sub-agent workers cap (1-16) and sync .codex/config.toml.",
     )
+    p_init.add_argument(
+        "--no-clear",
+        action="store_true",
+        help="Do not clear the terminal screen between wizard steps.",
+    )
     p_init.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_init.set_defaults(func=_cmd_init)
 
@@ -1279,6 +1562,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument("--json", action="store_true", help="Output handoff payload as JSON.")
     p_handoff.set_defaults(func=_cmd_handoff)
 
+    p_pause = sub.add_parser("pause", help="Mark active task as paused, optionally save a note, and seal STATE.md.")
+    p_pause.add_argument("--root", default=".", help="Project root directory (default: current directory).")
+    p_pause.add_argument("--note", default=None, help="Optional pause note to persist in state.json and STATE.md.")
+    p_pause.add_argument("--json", action="store_true", help="Output result as JSON.")
+    p_pause.set_defaults(func=_cmd_pause)
+
     p_sync = sub.add_parser("sync", help="Safely preview, apply (with .bak backups), or rollback agent configs.")
     sync_mode = p_sync.add_mutually_exclusive_group()
     sync_mode.add_argument("--status", action="store_true", help="Show live sync health (default, read-only).")
@@ -1323,6 +1612,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--profile", choices=list(SUPPORTED_PROFILES), default=None, help="Sync profile (safe or optimized).")
     p_setup.add_argument("--no-skill", action="store_true", help="Skip installing the multi-agent-orchestration skill.")
     p_setup.add_argument("--no-ui", action="store_true", help="Skip the prompt to launch Agent Hub UI in background.")
+    p_setup.add_argument("--no-clear", action="store_true", help="Do not clear the terminal screen between wizard steps.")
     p_setup.add_argument("--json", action="store_true", help="Output result as JSON (implies non-interactive).")
     p_setup.set_defaults(func=_cmd_setup)
 
