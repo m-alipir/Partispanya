@@ -317,3 +317,71 @@ def test_sync_codex_top_level_auto_compact_and_rollback(tmp_path: Path, monkeypa
     # Rollback restores exact original bytes
     rollback_sync(res["sync_id"])
     assert cfg.read_text(encoding="utf-8") == original
+
+
+def test_legacy_031_manifest_defaults_to_native_first_without_upgrade(tmp_path: Path) -> None:
+    """Old 0.3.1 manifests lacking compaction_mode default to native_first (no legacy hard-block)."""
+    proj = _make_project(
+        tmp_path / "Legacy031Proj",
+        {
+            "schema_version": 2,
+            "partispanya_version": "0.3.1",
+            "tier": "small",
+            "preset": "balanced",
+        },
+    )
+    fake_home = tmp_path / "home"
+
+    # Codex at 106,215 tokens (repro of omralog legacy warning): native_first checkpoint warn, NOT legacy soft threshold
+    res_codex = _run_codex_hook(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "cwd": str(proj),
+            "model": "gpt-6.3-astra",
+            "session_tokens": 106_215,
+        },
+        fake_home=fake_home,
+    )
+    assert "hookSpecificOutput" not in res_codex
+    msg = res_codex.get("systemMessage", "")
+    assert "approaching native auto-compaction target (120000" in msg
+    assert "switch to a new chat" not in msg
+
+    # Codex at 150k tokens: still warn-only (no legacy 120k hard block)
+    res_codex_150k = _run_codex_hook(
+        {
+            "tool_name": "Bash",
+            "tool_input": {"command": "echo hi"},
+            "cwd": str(proj),
+            "model": "gpt-6.3-astra",
+            "session_tokens": 150_000,
+        },
+        fake_home=fake_home,
+    )
+    assert "hookSpecificOutput" not in res_codex_150k
+
+    # Antigravity at 150k tokens: allow + native_first checkpoint warning
+    env = os.environ.copy()
+    env["AGENT_HUB_HOME"] = str(fake_home / ".agent-hub")
+    env["ANTIGRAVITY_BRAIN_DIR"] = str(fake_home / ".gemini" / "antigravity" / "brain")
+    proc = subprocess.run(
+        [sys.executable, str(AG_HOOK)],
+        input=json.dumps(
+            {
+                "cwd": str(proj),
+                "model": "gemini-4-neon-medium",
+                "session_tokens": 150_000,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}},
+            }
+        ),
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    ag_res = json.loads(proc.stdout.strip())
+    assert ag_res["decision"] == "allow"
+    assert "120000" in ag_res["reason"]
+

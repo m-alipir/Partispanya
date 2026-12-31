@@ -11,6 +11,7 @@ from agent_hub.config import MANIFEST_FILENAME, PROJECT_HUB_DIR
 
 DEFAULT_PRESET = "balanced"
 DEFAULT_CONTEXT_PROFILE = "balanced"
+DEFAULT_COMPACTION_MODE = "native_first"
 VALID_AUTO_HANDOFF_POLICIES = frozenset({"off", "warn_only", "opt_in_auto"})
 VALID_SESSION_START_MODES = frozenset({"passive_brief", "auto_continue"})
 VALID_SELECTION_MODES = frozenset({"manual", "agent_decides"})

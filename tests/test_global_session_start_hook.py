@@ -258,6 +258,8 @@ def test_v2_manifest_does_not_emit_upgrade_notice(tmp_path: Path) -> None:
                 "tier": "small",
                 "preset": "solo",
                 "session_start_mode": "passive_brief",
+                "compaction_mode": "native_first",
+                "context_profile": "balanced",
                 "role_policies": {"researcher": {"model": "fast"}},
             }
         ),

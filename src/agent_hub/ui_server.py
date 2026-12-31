@@ -31,10 +31,12 @@ from agent_hub.config import (
     get_backups_dir,
     get_hooks_log_path,
     get_models_dir,
+    get_orchestrator_lock,
     get_project_roles,
     get_registry_path,
     get_telemetry_log_path,
     load_project_config,
+    set_orchestrator_lock,
     set_project_roles,
     set_project_max_workers,
     set_project_tier,
@@ -179,6 +181,8 @@ def _enrich_project_entry(entry: dict[str, Any]) -> dict[str, Any]:
         out["max_parallel_workers_cap"] = TIER_PRESETS.get(
             tier_name, TIER_PRESETS["small"]  # type: ignore[arg-type]
         ).max_parallel_workers_cap
+    if "strict_orchestrator_lock" not in out:
+        out["strict_orchestrator_lock"] = get_orchestrator_lock(root)
 
     if "tasks_summary" not in out:
         tasks_path = root / PROJECT_HUB_DIR / "tasks.md"
@@ -678,7 +682,43 @@ async def handle_get_project_roles(request: Request) -> JSONResponse:
         )
     try:
         roles = get_project_roles(root_path)
-        return JSONResponse({"ok": True, "root": str(root_path), "roles": roles})
+        strict_lock = get_orchestrator_lock(root_path)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "roles": roles,
+                "strict_orchestrator_lock": strict_lock,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_orchestrator_lock(request: Request) -> JSONResponse:
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    locked = body.get("locked")
+    if not root or not isinstance(locked, bool):
+        return JSONResponse(
+            {"ok": False, "error": "'root' ve boolean 'locked' alanı gerekli."},
+            status_code=400,
+        )
+    root_path = Path(root).expanduser().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
+    try:
+        updated_locked = set_orchestrator_lock(root_path, locked)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "strict_orchestrator_lock": updated_locked,
+            }
+        )
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
@@ -1054,6 +1094,7 @@ def create_app() -> Starlette:
         Route("/api/projects/graphify", handle_refresh_graphify, methods=["POST"]),
         Route("/api/projects/roles", handle_get_project_roles, methods=["GET"]),
         Route("/api/projects/roles", handle_post_project_roles, methods=["POST"]),
+        Route("/api/projects/orchestrator-lock", handle_post_project_orchestrator_lock, methods=["POST"]),
         Route("/api/projects/state", handle_get_project_state, methods=["GET"]),
         Route("/api/projects/state", handle_post_project_state, methods=["POST"]),
         Route("/api/projects/inbox", handle_get_project_inbox, methods=["GET"]),

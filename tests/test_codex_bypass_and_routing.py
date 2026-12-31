@@ -206,7 +206,11 @@ def test_js_wrapper_shell_rules_and_benign_js_allowed(tmp_path: Path) -> None:
 
 def test_marathon_quota_model_tiers_and_backward_compat(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
-    proj = _make_project(tmp_path / "proj", tier="medium")
+    proj = _make_project(
+        tmp_path / "proj",
+        tier="medium",
+        manifest_extra={"compaction_mode": "legacy_hard_block"},
+    )
 
     # Heavy model (gpt-6.3-astra): 65k soft / 120k hard
     d_heavy_ok, r_heavy_ok = _parse_pre_decision(
@@ -302,7 +306,7 @@ def test_marathon_quota_manifest_limit_long_context_and_allowlist(tmp_path: Path
     # quota_hard_limit in manifest overrides heavy 120k limit
     proj_limit = _make_project(
         tmp_path / "proj-limit",
-        manifest_extra={"quota_hard_limit": 180000},
+        manifest_extra={"compaction_mode": "legacy_hard_block", "quota_hard_limit": 180000},
     )
     d1, _ = _parse_pre_decision(
         _run_hook(
@@ -324,7 +328,7 @@ def test_marathon_quota_manifest_limit_long_context_and_allowlist(tmp_path: Path
     # preset: "long_context" doubles heavy limits (120k -> 240k)
     proj_lc = _make_project(
         tmp_path / "proj-lc",
-        manifest_extra={"preset": "long_context"},
+        manifest_extra={"compaction_mode": "legacy_hard_block", "preset": "long_context"},
     )
     d_lc_allow, _ = _parse_pre_decision(
         _run_hook(
@@ -515,7 +519,11 @@ def test_mcp_instructions_docstrings_sync_snippet_and_session_start(tmp_path: Pa
 
 def test_codex_pre_cmd_warning_schema_and_marathon_cooldown(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
-    proj = _make_project(tmp_path / "proj", tier="medium")
+    proj = _make_project(
+        tmp_path / "proj",
+        tier="medium",
+        manifest_extra={"compaction_mode": "legacy_hard_block"},
+    )
     base_payload = {
         "tool_name": "shell",
         "tool_input": {"command": "echo ok"},

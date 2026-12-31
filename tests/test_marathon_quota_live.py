@@ -186,7 +186,11 @@ def test_antigravity_transcript_model_and_orchestrator_lock(tmp_path: Path) -> N
 
 def test_antigravity_marathon_quota_soft_warn_and_hard_block_with_handoff(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
-    proj = _make_managed_project(tmp_path / "proj", tier="medium")
+    proj = _make_managed_project(
+        tmp_path / "proj",
+        tier="medium",
+        extra_manifest={"compaction_mode": "legacy_hard_block"},
+    )
     brain_dir = fake_home / ".gemini" / "antigravity" / "brain"
 
     # 65k tokens -> heavy (gemini-4-neon-medium) soft warning (allow + WARNING)
@@ -247,7 +251,11 @@ def test_antigravity_marathon_quota_soft_warn_and_hard_block_with_handoff(tmp_pa
 def test_codex_rollout_soft_warning_by_tier(tmp_path: Path, tier: str, tokens: int) -> None:
     fake_home = tmp_path / "home"
     sessions_dir = fake_home / ".codex" / "sessions"
-    proj = _make_managed_project(tmp_path / f"proj-{tier}", tier=tier)
+    proj = _make_managed_project(
+        tmp_path / f"proj-{tier}",
+        tier=tier,
+        extra_manifest={"compaction_mode": "legacy_hard_block"},
+    )
     _write_codex_rollout(
         sessions_dir,
         f"2026/12/28/rollout-{tier}.jsonl",
@@ -272,7 +280,11 @@ def test_codex_rollout_soft_warning_by_tier(tmp_path: Path, tier: str, tokens: i
 def test_codex_rollout_hard_block_and_state_md_handoff_and_stop(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
     sessions_dir = fake_home / ".codex" / "sessions"
-    proj = _make_managed_project(tmp_path / "proj-hard", tier="medium")
+    proj = _make_managed_project(
+        tmp_path / "proj-hard",
+        tier="medium",
+        extra_manifest={"compaction_mode": "legacy_hard_block"},
+    )
     _write_codex_rollout(
         sessions_dir,
         "2026/12/28/rollout-hard.jsonl",

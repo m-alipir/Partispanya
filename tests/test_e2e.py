@@ -753,7 +753,7 @@ def test_e2e_10_orchestrator_lock_worker_freedom_and_expert_escalation(tmp_path:
     (proj / "app.py").write_text("print(1)\n", encoding="utf-8")
     (proj / ".agent-hub").mkdir()
     (proj / ".agent-hub" / "manifest.json").write_text(
-        json.dumps({"name": "lock_proj", "tier": "small"}),
+        json.dumps({"name": "lock_proj", "tier": "small", "compaction_mode": "legacy_hard_block"}),
         encoding="utf-8",
     )
 

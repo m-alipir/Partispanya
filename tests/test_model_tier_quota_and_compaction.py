@@ -171,7 +171,11 @@ def test_resolve_quota_limits_tiers_presets_and_env(monkeypatch: pytest.MonkeyPa
 
 def test_worker_tier_never_hard_blocks_and_medium_tier_respects_220k(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
-    proj = _make_managed_project(tmp_path / "proj", tier="medium")
+    proj = _make_managed_project(
+        tmp_path / "proj",
+        tier="medium",
+        extra_manifest={"compaction_mode": "legacy_hard_block"},
+    )
 
     # Worker/low tier at 300k tokens -> soft warning only, NEVER denied
     worker_res = _run_ag_hook(
@@ -215,7 +219,11 @@ def test_worker_tier_never_hard_blocks_and_medium_tier_respects_220k(tmp_path: P
 
 def test_catch22_allowlist_at_hard_quota(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
-    proj = _make_managed_project(tmp_path / "proj", tier="medium")
+    proj = _make_managed_project(
+        tmp_path / "proj",
+        tier="medium",
+        extra_manifest={"compaction_mode": "legacy_hard_block"},
+    )
     readme = proj / "README.md"
     readme.write_text("hello\n", encoding="utf-8")
 

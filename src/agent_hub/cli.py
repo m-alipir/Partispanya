@@ -945,6 +945,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if interactive:
         print("\n[4/4] Applying config (existing files are backed up as .bak) and checking health...")
     sync_result = apply_sync(profile=selected_profile, include_agents=selected_agents)
+    upgrade_summary = upgrade_all_projects()
     final_doctor = run_doctor()
     summary = final_doctor.get("summary", {}) if isinstance(final_doctor, dict) else {}
     health_summary = {
@@ -959,7 +960,12 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         try:
             raw_ui = input("Launch Agent Hub UI in the background now? [y/N]: ")
         except (EOFError, KeyboardInterrupt):
-            print("\nSetup cancelled.")
+            applied_mode = mode_cfg.get("install_mode", selected_mode)
+            agents_text = ", ".join(selected_agents) if selected_agents else "none"
+            print(
+                "\nUI launch skipped (interrupted). Setup changes were already applied "
+                f"(mode: {applied_mode}, agents: {agents_text}, profile: {selected_profile})."
+            )
             return 130
         if _parse_yes_no(raw_ui, default=False):
             pid, url, stop_cmd = _launch_ui_background(host="127.0.0.1", port=8765, open_browser=True)
@@ -984,6 +990,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         "installed_skills": installed_skills,
         "skipped_skills": skipped_skills,
         "sync": sync_result,
+        "upgraded_projects": upgrade_summary,
         "health": health_summary,
         "ui": ui_info or {"started": False},
         "next_steps": next_steps,

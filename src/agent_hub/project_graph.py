@@ -36,7 +36,13 @@ from agent_hub.config import (
     normalize_role_matrix,
     validate_max_workers,
 )
-from agent_hub.presets import DEFAULT_PRESET, DEFAULT_ROLES
+from agent_hub.presets import (
+    CONTEXT_PROFILES,
+    DEFAULT_COMPACTION_MODE,
+    DEFAULT_CONTEXT_PROFILE,
+    DEFAULT_PRESET,
+    DEFAULT_ROLES,
+)
 from agent_hub.skill_loader import list_skills_index, match_skills
 from agent_hub.state_manager import (
     _atomic_write_text,
@@ -173,6 +179,8 @@ REQUIRED_MANIFEST_FIELDS: tuple[str, ...] = (
     "partispanya_version",
     "preset",
     "session_start_mode",
+    "compaction_mode",
+    "context_profile",
     "role_policies",
 )
 
@@ -264,6 +272,17 @@ def _apply_additive_manifest_defaults(manifest_data: dict[str, Any]) -> list[str
     if "session_start_mode" not in manifest_data or not manifest_data.get("session_start_mode"):
         manifest_data["session_start_mode"] = "passive_brief"
         added_fields.append("session_start_mode")
+
+    if "compaction_mode" not in manifest_data or not manifest_data.get("compaction_mode"):
+        manifest_data["compaction_mode"] = DEFAULT_COMPACTION_MODE
+        added_fields.append("compaction_mode")
+
+    if "context_profile" not in manifest_data or not manifest_data.get("context_profile"):
+        preset_candidate = str(manifest_data.get("preset") or "").strip().lower()
+        manifest_data["context_profile"] = (
+            preset_candidate if preset_candidate in CONTEXT_PROFILES else DEFAULT_CONTEXT_PROFILE
+        )
+        added_fields.append("context_profile")
 
     tier_val = str(manifest_data.get("tier") or "small")
     is_game = bool(manifest_data.get("is_game_project", False))
@@ -666,6 +685,12 @@ def _missing_drift_manifest_fields(manifest: dict[str, Any]) -> list[str]:
     ssm = manifest.get("session_start_mode")
     if not isinstance(ssm, str) or not ssm.strip():
         missing.append("session_start_mode")
+    cm = manifest.get("compaction_mode")
+    if not isinstance(cm, str) or not cm.strip():
+        missing.append("compaction_mode")
+    cp = manifest.get("context_profile")
+    if not isinstance(cp, str) or not cp.strip():
+        missing.append("context_profile")
     rp = manifest.get("role_policies")
     if not isinstance(rp, dict) or not rp:
         missing.append("role_policies")

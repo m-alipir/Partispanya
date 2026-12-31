@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 const ARCH_HEAD_LINES = 18;
-const PARTISPANYA_VERSION = "0.3.5";
+const PARTISPANYA_VERSION = "0.3.6";
 const DRIFT_CHECK_TTL_SECONDS = 24 * 60 * 60;
 const SOURCE_EXTENSIONS = new Set([
   ".py",
@@ -521,6 +521,20 @@ function checkProjectDrift(projectRoot, manifestJson, hasStateMd) {
   }
   if (
     !manifestJson ||
+    typeof manifestJson.compaction_mode !== "string" ||
+    !manifestJson.compaction_mode.trim()
+  ) {
+    missing.push("compaction_mode");
+  }
+  if (
+    !manifestJson ||
+    typeof manifestJson.context_profile !== "string" ||
+    !manifestJson.context_profile.trim()
+  ) {
+    missing.push("context_profile");
+  }
+  if (
+    !manifestJson ||
     !manifestJson.role_policies ||
     typeof manifestJson.role_policies !== "object" ||
     Array.isArray(manifestJson.role_policies) ||
@@ -693,7 +707,17 @@ async function main() {
   const directive = buildDirective(stateJson, sessionStartMode);
   const drift = checkProjectDrift(projectRoot, manifestJson, fs.existsSync(path.join(hubDir, "STATE.md")));
 
+  const isOrchestratorLockUnlocked =
+    manifestJson?.role_policies?.orchestrator?.strict_orchestrator_lock === false;
+
   const sections = [];
+  if (isOrchestratorLockUnlocked) {
+    sections.push(
+      "## Orchestrator Lock Bypass Active (INFORM USER)\n" +
+        "Orchestrator Lock (`role_policies.orchestrator.strict_orchestrator_lock`) is currently unlocked (`false`) for this project. " +
+        "You MUST inform the user in your first reply that Orchestrator Lock is unlocked and can be re-locked in Hub UI (`3-Rol Matrisi Editörü`)."
+    );
+  }
   if (updateSection) sections.push(updateSection);
   if (stateMd) sections.push(stateMd);
   if (archHead) sections.push(`## Arch Summary\n${archHead}`);

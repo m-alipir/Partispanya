@@ -1213,14 +1213,16 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
     QUOTA_RECOVERY_TOOL_RE.test(normTool);
   const elapsedMinutes = getSessionElapsedMinutes(options, manifestInfo?.projectRoot);
 
-  const compactionMode = String(
-    options.compactionMode ??
-      process.env.AGENT_HUB_COMPACTION_MODE ??
-      manifestInfo?.data?.compaction_mode ??
-      ""
-  )
-    .trim()
-    .toLowerCase();
+  const compactionMode = (
+    String(
+      options.compactionMode ??
+        process.env.AGENT_HUB_COMPACTION_MODE ??
+        manifestInfo?.data?.compaction_mode ??
+        ""
+    )
+      .trim()
+      .toLowerCase() || "native_first"
+  );
 
   if (compactionMode === "native_first") {
     const profileKey = String(
@@ -1337,6 +1339,10 @@ export function evaluateOrchestratorLock(
   manifestInfo = null
 ) {
   if (isSubagent || !manifestInfo) {
+    return { blocked: false };
+  }
+
+  if (manifestInfo?.data?.role_policies?.orchestrator?.strict_orchestrator_lock === false) {
     return { blocked: false };
   }
 

@@ -1019,7 +1019,10 @@
               <h3 class="card-title">3-Rol Matrisi Editörü</h3>
               <div class="card-sub">Platform → <code>orchestrator</code> / <code>expert</code> / <code>worker</code> modelleri</div>
             </div>
-            <span class="badge badge-muted">manifest.json</span>
+            <div class="row-actions">
+              <span id="orchestrator-lock-badge" class="badge badge-green"><span class="dot"></span>Kilitli</span>
+              <span class="badge badge-muted">manifest.json</span>
+            </div>
           </div>
           <div style="overflow-x:auto;">
             <table class="role-table">
@@ -1061,6 +1064,7 @@
           </div>
           <div class="row-actions mt-16">
             <button id="save-roles-btn" class="btn-primary">Rolleri Kaydet (manifest.json)</button>
+            <button id="toggle-orchestrator-lock-btn" class="btn-sm">Orchestrator Kilidini Aç</button>
           </div>
         </div>
 
@@ -1730,6 +1734,32 @@
     return String(text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
   }
 
+  let selectedOrchestratorLocked = true;
+
+  function renderOrchestratorLockState(locked) {
+    selectedOrchestratorLocked = locked !== false;
+    const badge = $("orchestrator-lock-badge");
+    const btn = $("toggle-orchestrator-lock-btn");
+    if (badge) {
+      if (selectedOrchestratorLocked) {
+        badge.className = "badge badge-green";
+        badge.innerHTML = `<span class="dot"></span>Kilitli`;
+      } else {
+        badge.className = "badge badge-amber";
+        badge.innerHTML = `<span class="dot"></span>Serbest`;
+      }
+    }
+    if (btn) {
+      if (selectedOrchestratorLocked) {
+        btn.textContent = "Orchestrator Kilidini Aç";
+        btn.className = "btn-sm";
+      } else {
+        btn.textContent = "Orchestrator Kilidini Kapat";
+        btn.className = "btn-sm btn-green";
+      }
+    }
+  }
+
   function populateRoleInputs(roles) {
     ROLE_PLATFORMS.forEach((plat) => {
       const pRoles = (roles && roles[plat]) || {};
@@ -1858,6 +1888,7 @@
         api(`/api/projects/inbox?root=${encodeURIComponent(root)}`).catch(() => null),
       ]);
       populateRoleInputs(rolesRes.roles || {});
+      renderOrchestratorLockState(rolesRes.strict_orchestrator_lock !== false);
       populateStateInputs(stateRes.state || {}, stateRes.state_md || "");
       if (inboxRes && inboxRes.ok) renderProjectInbox(inboxRes);
     } catch (err) {
@@ -1913,6 +1944,9 @@
         const graphBadge = p.graph_ready
           ? `<span class="badge badge-green">Graphify hazır</span>`
           : `<span class="badge badge-amber">Graphify eksik</span>`;
+        const lockBadge = p.strict_orchestrator_lock === false
+          ? `<span class="badge badge-amber">Serbest</span>`
+          : "";
         const tasks = Array.isArray(p.tasks_summary) && p.tasks_summary.length
           ? `<ul class="tasks-list">${p.tasks_summary.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>`
           : `<div class="card-sub" style="margin-top:6px;">tasks.md özeti bulunamadı.</div>`;
@@ -1922,7 +1956,7 @@
               <div style="font-weight:700;">${esc(p.name || p.root)}</div>
               <div class="card-sub mono" style="word-break:break-all;">${esc(p.root)}</div>
             </div>
-            ${graphBadge}
+            <div class="row-actions">${lockBadge}${graphBadge}</div>
           </div>
           <div class="row-actions" style="justify-content:space-between;">
             <span class="card-sub">${fmt(p.source_file_count)} kaynak dosya</span>
@@ -2067,6 +2101,27 @@
       toast("3-rol matrisi manifest.json içine kaydedildi.");
     } catch (err) {
       toast("Roller kaydedilemedi: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("toggle-orchestrator-lock-btn").addEventListener("click", async () => {
+    if (!selectedProjectRoot) return;
+    const btn = $("toggle-orchestrator-lock-btn");
+    const nextLocked = !selectedOrchestratorLocked;
+    btn.disabled = true;
+    try {
+      const res = await api("/api/projects/orchestrator-lock", {
+        method: "POST",
+        body: JSON.stringify({ root: selectedProjectRoot, locked: nextLocked }),
+      });
+      const applied = res.strict_orchestrator_lock !== false;
+      renderOrchestratorLockState(applied);
+      toast(applied ? "Orchestrator kilidi kapatıldı (Kilitli)." : "Orchestrator kilidi açıldı (Serbest).");
+      await loadProjects();
+    } catch (err) {
+      toast("Orchestrator kilidi güncellenemedi: " + err.message, true);
     } finally {
       btn.disabled = false;
     }

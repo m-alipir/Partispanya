@@ -703,7 +703,7 @@ def _evaluate_marathon_quota(
     compaction_mode = str(
         os.environ.get("AGENT_HUB_COMPACTION_MODE")
         or (manifest.get("compaction_mode") if isinstance(manifest, dict) else "")
-        or ""
+        or "native_first"
     ).strip().lower()
     if compaction_mode == "native_first":
         profile_map = {"economy": 64_000, "balanced": 120_000, "extended": 240_000, "long_context": 240_000}
@@ -814,14 +814,29 @@ def _normalize_segment_for_lock(raw_seg: str) -> str:
     return _strip_quoted(norm)
 
 
+def _is_orchestrator_lock_enabled(manifest: dict | None) -> bool:
+    if not isinstance(manifest, dict):
+        return True
+    role_policies = manifest.get("role_policies")
+    if not isinstance(role_policies, dict):
+        return True
+    orch = role_policies.get("orchestrator")
+    if not isinstance(orch, dict):
+        return True
+    if orch.get("strict_orchestrator_lock") is False:
+        return False
+    return True
+
+
 def _evaluate_orchestrator_lock(
     tool_name: str,
     command: str,
     model: str,
     target_path: str = "",
     is_managed: bool = True,
+    strict_orchestrator_lock: bool = True,
 ) -> tuple[str, str | None, str | None]:
-    if not is_managed or not _is_orchestrator_model(model):
+    if not is_managed or not strict_orchestrator_lock or not _is_orchestrator_model(model):
         return ("allow", None, None)
 
     if tool_name.lower() in EDIT_TOOL_NAMES:
@@ -851,7 +866,11 @@ def _evaluate_orchestrator_lock(
 
 
 def _evaluate_command(
-    command: str, cwd: str, model: str = "", is_managed: bool = True
+    command: str,
+    cwd: str,
+    model: str = "",
+    is_managed: bool = True,
+    strict_orchestrator_lock: bool | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Returns (decision, rule, reason)."""
     if not command.strip():
@@ -861,8 +880,22 @@ def _evaluate_command(
     if self_mod_decision == "deny":
         return (self_mod_decision, self_mod_rule, self_mod_reason)
 
+    if strict_orchestrator_lock is None:
+        if is_managed:
+            pr = _find_project_root(cwd)
+            manifest = _read_json_safe(pr / ".agent-hub" / "manifest.json") if pr else {}
+            strict_lock = _is_orchestrator_lock_enabled(manifest)
+        else:
+            strict_lock = True
+    else:
+        strict_lock = bool(strict_orchestrator_lock)
+
     lock_decision, lock_rule, lock_reason = _evaluate_orchestrator_lock(
-        "run_command", command, model, is_managed=is_managed
+        "run_command",
+        command,
+        model,
+        is_managed=is_managed,
+        strict_orchestrator_lock=strict_lock,
     )
     if lock_decision == "deny":
         return (lock_decision, lock_rule, lock_reason)
@@ -1635,6 +1668,7 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
     arch_head = _read_text_safe(hub_dir / "arch.md", ARCH_HEAD_LINES)
     state_json = _read_json_safe(hub_dir / "state.json")
     manifest_json = _read_json_safe(hub_dir / "manifest.json")
+    strict_orchestrator_lock = _is_orchestrator_lock_enabled(manifest_json)
     missing_fields = _missing_manifest_fields(manifest_json)
     session_start_mode = _resolve_session_start_mode(manifest_json)
     if session_start_mode == "auto_continue":
@@ -1646,6 +1680,12 @@ def _handle_session_start(payload: dict, cwd: str) -> dict:
         )
 
     sections = []
+    if not strict_orchestrator_lock:
+        sections.append(
+            "## Orchestrator Lock Bypass Active (INFORM USER)\n"
+            "Orchestrator Lock (`role_policies.orchestrator.strict_orchestrator_lock`) is currently unlocked (`false`) for this project. "
+            "You MUST inform the user in your first reply that Orchestrator Lock is unlocked and can be re-locked in Hub UI (`3-Rol Matrisi Editörü`)."
+        )
     if update_directive:
         sections.append(f"## Update Available (ACTION REQUIRED FIRST)\n{update_directive}")
     if state_md:
@@ -1837,6 +1877,8 @@ def main() -> None:
 
     project_root = _find_project_root(cwd)
     is_managed = project_root is not None
+    manifest_data = _read_json_safe(project_root / ".agent-hub" / "manifest.json") if project_root else {}
+    strict_orchestrator_lock = _is_orchestrator_lock_enabled(manifest_data)
     global_cfg = _read_global_config() if not is_managed else {}
     if not is_managed and global_cfg.get("install_mode") == "project_only":
         sys.stdout.write(json.dumps({"decision": "allow"}))
@@ -1876,7 +1918,13 @@ def main() -> None:
         target_summary = (cmd or target_path)[:MAX_LOG_LEN]
     elif tool_name == "run_command":
         target_summary = cmd[:MAX_LOG_LEN]
-        decision, rule, reason = _evaluate_command(cmd, cwd, model=active_model, is_managed=is_managed)
+        decision, rule, reason = _evaluate_command(
+            cmd,
+            cwd,
+            model=active_model,
+            is_managed=is_managed,
+            strict_orchestrator_lock=strict_orchestrator_lock,
+        )
         result = {"decision": decision}
         if reason:
             result["reason"] = reason
@@ -1894,7 +1942,12 @@ def main() -> None:
     elif tool_name.lower() in EDIT_TOOL_NAMES:
         target_summary = target_path[:MAX_LOG_LEN]
         decision, rule, reason = _evaluate_orchestrator_lock(
-            tool_name, "", active_model, target_path=target_path, is_managed=is_managed
+            tool_name,
+            "",
+            active_model,
+            target_path=target_path,
+            is_managed=is_managed,
+            strict_orchestrator_lock=strict_orchestrator_lock,
         )
         result = {"decision": decision}
         if reason:

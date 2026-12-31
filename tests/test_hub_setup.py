@@ -217,3 +217,44 @@ def test_hub_setup_cancel_at_step2_does_not_mutate_global_json(tmp_path: Path, m
     assert global_json.read_bytes() == original_bytes
     mock_sync.assert_not_called()
     assert "Setup cancelled." in capsys.readouterr().out
+
+
+def test_hub_setup_cancel_at_ui_prompt_reports_applied_mode(tmp_path: Path, monkeypatch, capsys) -> None:
+    hub_home = tmp_path / "hub-home"
+    monkeypatch.setenv("AGENT_HUB_HOME", str(hub_home))
+    hub_home.mkdir(parents=True)
+    global_json = hub_home / "global.json"
+    global_json.write_text(
+        json.dumps({"install_mode": "project_only", "ignored_projects": []}, indent=2),
+        encoding="utf-8",
+    )
+
+    responses = iter(["4", "codex", "1", "n"])
+
+    def _cancel_on_ui_prompt(_prompt: str = "") -> str:
+        try:
+            return next(responses)
+        except StopIteration as exc:
+            raise KeyboardInterrupt() from exc
+
+    monkeypatch.setattr("builtins.input", _cancel_on_ui_prompt)
+    mock_sync = MagicMock(return_value={"sync_id": "s5", "profile": "safe", "agents": ["codex"]})
+    mock_doctor = MagicMock(return_value=_fake_doctor_report(("codex",)))
+    mock_launch_ui = MagicMock()
+
+    with (
+        patch.object(cli, "apply_sync", mock_sync),
+        patch.object(cli, "run_doctor", mock_doctor),
+        patch.object(cli, "_launch_ui_background", mock_launch_ui),
+    ):
+        rc = cli.main(["setup"])
+
+    assert rc == 130
+    saved = json.loads(global_json.read_text(encoding="utf-8"))
+    assert saved["install_mode"] == "global_shared"
+    mock_sync.assert_called_once_with(profile="safe", include_agents=["codex"])
+    mock_launch_ui.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Setup changes were already applied" in out
+    assert "mode: global_shared" in out
+    assert "Setup cancelled." not in out

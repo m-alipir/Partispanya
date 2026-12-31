@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  CONTEXT_PROFILES,
   readCodexRolloutMeta,
   resolveQuotaLimits,
 } from "./guard-rules.mjs";
@@ -602,11 +603,34 @@ async function main() {
     { projectRoot, data: manifest }
   );
   const sessionTokens = rolloutMeta.sessionTokens;
-  if (typeof sessionTokens === "number" && hardLimit !== null && sessionTokens >= hardLimit && !sessionWarning) {
-    sessionWarning = `marathon-quota-guard: session tokens (${sessionTokens}) >= hard limit (${hardLimit}). Write a 10-line handoff to .agent-hub/STATE.md and open a new chat.`;
-  } else if (typeof sessionTokens === "number" && sessionTokens >= softLimit && !sessionWarning) {
-    const hardLabel = hardLimit !== null ? String(hardLimit) : "unlimited";
-    sessionWarning = `marathon-quota-guard warning: session tokens (${sessionTokens}) >= soft threshold (${softLimit}/${hardLabel}). Prepare to switch to a new chat.`;
+  const compactionMode = (
+    String(process.env.AGENT_HUB_COMPACTION_MODE || manifest?.compaction_mode || "")
+      .trim()
+      .toLowerCase() || "native_first"
+  );
+  if (typeof sessionTokens === "number" && !sessionWarning) {
+    if (compactionMode === "native_first") {
+      const profileKey = String(manifest?.context_profile || manifest?.preset || "balanced")
+        .trim()
+        .toLowerCase();
+      const customTarget = Number(manifest?.auto_compact_token_limit || manifest?.context_target_tokens || 0);
+      const targetTokens =
+        Number.isFinite(customTarget) && customTarget > 0
+          ? customTarget
+          : CONTEXT_PROFILES[profileKey] ?? CONTEXT_PROFILES.balanced;
+      const checkpointThreshold = Math.round(targetTokens * 0.85);
+      const safetyHard = Number(manifest?.safety_hard_limit || 0);
+      if (Number.isFinite(safetyHard) && safetyHard > 0 && sessionTokens >= safetyHard) {
+        sessionWarning = `marathon-quota-guard: session tokens (${sessionTokens}/${safetyHard}) reached safety hard limit in native_first compaction mode. Update .agent-hub/STATE.md and compact or start a new chat.`;
+      } else if (sessionTokens >= checkpointThreshold) {
+        sessionWarning = `marathon-quota-guard warning: session tokens (${sessionTokens}) approaching native auto-compaction target (${targetTokens}, profile '${profileKey}'). Update .agent-hub/STATE.md so durable state survives compaction.`;
+      }
+    } else if (hardLimit !== null && sessionTokens >= hardLimit) {
+      sessionWarning = `marathon-quota-guard: session tokens (${sessionTokens}) >= hard limit (${hardLimit}). Write a 10-line handoff to .agent-hub/STATE.md and open a new chat.`;
+    } else if (sessionTokens >= softLimit) {
+      const hardLabel = hardLimit !== null ? String(hardLimit) : "unlimited";
+      sessionWarning = `marathon-quota-guard warning: session tokens (${sessionTokens}) >= soft threshold (${softLimit}/${hardLabel}). Prepare to switch to a new chat.`;
+    }
   }
 
   const atForCompaction = state.active_task && typeof state.active_task === "object" ? state.active_task : null;

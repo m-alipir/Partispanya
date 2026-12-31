@@ -301,12 +301,25 @@ def test_hub_upgrade_all_upgrades_existing_and_prunes_missing(
     assert out["pruned_count"] == 1
     assert str(deleted_path) in out["pruned"]
 
-    # Legacy manifest now has partispanya_version and preserves tier/preset
+    # Legacy manifest now has partispanya_version, compaction_mode, context_profile and preserves tier/preset
     upgraded_legacy = json.loads((hub_legacy / MANIFEST_FILENAME).read_text(encoding="utf-8"))
     assert upgraded_legacy["partispanya_version"] == __version__
     assert upgraded_legacy["tier"] == "medium"
     assert upgraded_legacy["preset"] == "economy"
+    assert upgraded_legacy["compaction_mode"] == "native_first"
+    assert upgraded_legacy["context_profile"] == "economy"
     assert upgraded_legacy["schema_version"] == 2
+
+    # Explicit user compaction_mode="legacy_hard_block" is preserved across upgrade
+    (hub_legacy / MANIFEST_FILENAME).write_text(
+        json.dumps({**upgraded_legacy, "compaction_mode": "legacy_hard_block", "partispanya_version": "0.3.1"}),
+        encoding="utf-8",
+    )
+    up_preserve = init_project(proj_legacy, local_only=False, upgrade=True, sync_codex=False)
+    assert up_preserve["upgraded"] is True
+    preserved = json.loads((hub_legacy / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+    assert preserved["compaction_mode"] == "legacy_hard_block"
+    assert preserved["partispanya_version"] == __version__
 
     # Deleted path was pruned from projects.json
     saved_reg = json.loads(registry_path.read_text(encoding="utf-8"))

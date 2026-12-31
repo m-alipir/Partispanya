@@ -44,11 +44,14 @@ def _run_hook(
     )
 
 
-def _make_managed_project(root: Path, tier: str = "small") -> Path:
+def _make_managed_project(root: Path, tier: str = "small", extra_manifest: dict | None = None) -> Path:
     hub = root / ".agent-hub"
     hub.mkdir(parents=True, exist_ok=True)
+    manifest: dict = {"name": "test-proj", "tier": tier}
+    if extra_manifest:
+        manifest.update(extra_manifest)
     (hub / "manifest.json").write_text(
-        json.dumps({"name": "test-proj", "tier": tier}),
+        json.dumps(manifest),
         encoding="utf-8",
     )
     return root
@@ -143,7 +146,11 @@ def test_partispanya_disabled_pass_through(tmp_path: Path) -> None:
 
 def test_r05_quota_guard_missing_null_zero_and_recovery_allowlist(tmp_path: Path) -> None:
     fake_home = tmp_path / "home"
-    proj = _make_managed_project(tmp_path / "proj", tier="small")
+    proj = _make_managed_project(
+        tmp_path / "proj",
+        tier="small",
+        extra_manifest={"compaction_mode": "legacy_hard_block"},
+    )
 
     # Missing, null, and 0 session_tokens must never hard-block (even with --loop and high TTL)
     for token_val in ("__omit__", None, 0):

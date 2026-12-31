@@ -728,12 +728,91 @@ def set_project_roles(
     hub_dir = root_path / PROJECT_HUB_DIR
     hub_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = hub_dir / MANIFEST_FILENAME
+
+    manifest_data: dict[str, Any]
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_data = loaded if isinstance(loaded, dict) else updated.to_manifest_dict()
+        except (OSError, ValueError, TypeError):
+            manifest_data = updated.to_manifest_dict()
+    else:
+        manifest_data = updated.to_manifest_dict()
+
+    manifest_data.setdefault("version", 2)
+    manifest_data.setdefault("root", str(root_path))
+    manifest_data["roles"] = merged_roles
+
     manifest_path.write_text(
-        json.dumps(updated.to_manifest_dict(), indent=2, ensure_ascii=False) + "\n",
+        json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
         newline="\n",
     )
     return updated
+
+
+def get_orchestrator_lock(root: str | Path | None = None) -> bool:
+    """Return whether `role_policies.orchestrator.strict_orchestrator_lock` is enabled (default True)."""
+    root_path = Path(root).expanduser().resolve() if root else Path.cwd().resolve()
+    manifest_path = root_path / PROJECT_HUB_DIR / MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return True
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    role_policies = data.get("role_policies")
+    if not isinstance(role_policies, dict):
+        return True
+    orchestrator = role_policies.get("orchestrator")
+    if not isinstance(orchestrator, dict):
+        return True
+    if orchestrator.get("strict_orchestrator_lock") is False:
+        return False
+    return True
+
+
+def set_orchestrator_lock(root: str | Path, locked: bool) -> bool:
+    """Persist `role_policies.orchestrator.strict_orchestrator_lock` while preserving other manifest fields."""
+    if not isinstance(locked, bool):
+        raise ValueError("locked must be a boolean.")
+    root_path = Path(root).expanduser().resolve()
+    hub_dir = root_path / PROJECT_HUB_DIR
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = hub_dir / MANIFEST_FILENAME
+
+    manifest_data: dict[str, Any]
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_data = loaded if isinstance(loaded, dict) else load_project_config(root_path).to_manifest_dict()
+        except (OSError, ValueError, TypeError):
+            manifest_data = load_project_config(root_path).to_manifest_dict()
+    else:
+        manifest_data = load_project_config(root_path).to_manifest_dict()
+
+    raw_policies = manifest_data.get("role_policies")
+    policies = dict(raw_policies) if isinstance(raw_policies, dict) else {}
+    raw_orch = policies.get("orchestrator")
+    orch = dict(raw_orch) if isinstance(raw_orch, dict) else {}
+    orch["strict_orchestrator_lock"] = locked
+    policies["orchestrator"] = orch
+    manifest_data["role_policies"] = policies
+
+    tmp_path = manifest_path.with_suffix(f"{manifest_path.suffix}.{os.getpid()}.tmp")
+    payload = json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n"
+    try:
+        tmp_path.write_text(payload, encoding="utf-8", newline="\n")
+        os.replace(tmp_path, manifest_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+    return locked
 
 
 def update_platform_roles(
