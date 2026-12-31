@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-TierName = Literal["small", "medium", "large"]
+TierName = Literal["small", "medium", "large", "massive"]
 
 PROJECT_HUB_DIR = ".agent-hub"
 MANIFEST_FILENAME = "manifest.json"
@@ -62,6 +62,7 @@ SESSION_TOKEN_THRESHOLDS: dict[TierName, int] = {
     "small": 45_000,
     "medium": 60_000,
     "large": 80_000,
+    "massive": 100_000,
 }
 
 MODEL_TOKEN_THRESHOLDS: dict[str, dict[str, Any]] = {
@@ -270,6 +271,13 @@ TIER_PRESETS: dict[TierName, TierLimits] = {
         read_max_lines=260,
         exec_max_chars=14_000,
         search_max_chars=14_000,
+        max_parallel_workers_cap=10,
+    ),
+    "massive": TierLimits(
+        tier="massive",
+        read_max_lines=320,
+        exec_max_chars=18_000,
+        search_max_chars=18_000,
         max_parallel_workers_cap=10,
     ),
 }
@@ -957,29 +965,31 @@ def detect_project_tier(root: str | Path) -> ProjectConfig:
                 ext = Path(filename).suffix.lower()
                 if ext in SOURCE_EXTENSIONS:
                     source_count += 1
-                    if source_count > 500:
-                        large_preset = TIER_PRESETS["large"]
-                        large_limits = (
+                    if source_count > 1500:
+                        massive_preset = TIER_PRESETS["massive"]
+                        massive_limits = (
                             TierLimits(
-                                tier="large",
-                                read_max_lines=large_preset.read_max_lines,
-                                exec_max_chars=large_preset.exec_max_chars,
-                                search_max_chars=large_preset.search_max_chars,
-                                max_parallel_workers_cap=resolve_default_workers_cap("large", is_game_project),
+                                tier="massive",
+                                read_max_lines=massive_preset.read_max_lines,
+                                exec_max_chars=massive_preset.exec_max_chars,
+                                search_max_chars=massive_preset.search_max_chars,
+                                max_parallel_workers_cap=resolve_default_workers_cap("massive", is_game_project),
                             )
                             if is_game_project
-                            else large_preset
+                            else massive_preset
                         )
                         return ProjectConfig(
                             root=root_path,
-                            tier="large",
-                            limits=large_limits,
+                            tier="massive",
+                            limits=massive_limits,
                             source_file_count=source_count,
                             is_game_project=is_game_project,
                         )
 
-    if is_game_project or source_count > 500:
-        tier: TierName = "large"
+    if source_count > 1500:
+        tier: TierName = "massive"
+    elif is_game_project or source_count > 500:
+        tier = "large"
     elif source_count >= 50:
         tier = "medium"
     else:

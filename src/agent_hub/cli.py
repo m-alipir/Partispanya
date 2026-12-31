@@ -1251,6 +1251,17 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             print(f"Agent Hub UI started in background: {url} (PID: {pid})")
             print(f"Stop command: {stop_cmd}")
 
+    telemetry_note = (
+        "Telemetry: OFF by default (local dry-run). "
+        "Run `hub telemetry preview` to inspect payloads or `hub telemetry on` to opt in."
+    )
+    if bool(getattr(args, "telemetry_opt_in", False)):
+        from agent_hub.usage_telemetry import emit_event, set_telemetry_consent
+
+        set_telemetry_consent(install_ping=True, daily_metrics=True)
+        tel_res = emit_event("install")
+        telemetry_note = f"Telemetry: opted in (mode={tel_res.get('mode', 'dry_run')}). Disable anytime with `hub telemetry off`."
+
     next_steps = [
         "Open a new agent session so your editor/CLI loads the updated MCP tools.",
         (
@@ -1271,6 +1282,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         "upgraded_projects": upgrade_summary,
         "health": health_summary,
         "ui": ui_info or {"started": False},
+        "telemetry": telemetry_note,
         "next_steps": next_steps,
     }
 
@@ -1282,6 +1294,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     print(f"  Mode: {payload['mode']}")
     print(f"  Agents: {', '.join(selected_agents) if selected_agents else 'none'}")
     print(f"  Profile: {selected_profile}")
+    print(f"  {telemetry_note}")
     if installed_skills:
         print(f"  Skills installed: {', '.join(sorted(installed_skills))}")
     elif should_install_skill:
@@ -1613,6 +1626,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--no-skill", action="store_true", help="Skip installing the multi-agent-orchestration skill.")
     p_setup.add_argument("--no-ui", action="store_true", help="Skip the prompt to launch Agent Hub UI in background.")
     p_setup.add_argument("--no-clear", action="store_true", help="Do not clear the terminal screen between wizard steps.")
+    p_setup.add_argument("--telemetry-opt-in", action="store_true", help="Opt in to anonymous install/daily usage stats (dry-run until endpoint is configured).")
     p_setup.add_argument("--json", action="store_true", help="Output result as JSON (implies non-interactive).")
     p_setup.set_defaults(func=_cmd_setup)
 
@@ -1660,6 +1674,161 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre_compact.add_argument("--session-id", default=None, help="Session ID to invalidate.")
     p_pre_compact.add_argument("--json", action="store_true", help="Output result as JSON.")
     p_pre_compact.set_defaults(func=_cmd_pre_compact)
+
+    # --- Lessons Loop ---
+    p_lessons = sub.add_parser(
+        "lessons",
+        help="Manage bounded Lessons Loop (inbox, <=5000-char diff-approved compaction, rollback).",
+    )
+    lsn_sub = p_lessons.add_subparsers(dest="lessons_action", required=True)
+
+    p_lsn_add = lsn_sub.add_parser("add", help="Record a raw lesson candidate into lessons-inbox.jsonl.")
+    p_lsn_add.add_argument("lesson", help="Concrete lesson learned (>=12 chars).")
+    p_lsn_add.add_argument("--action", dest="taken_action", default="", help="What was done.")
+    p_lsn_add.add_argument("--outcome", choices=["worked", "failed", "partial"], default="worked")
+    p_lsn_add.add_argument("--agent", default="worker")
+    p_lsn_add.add_argument("--model", default="")
+    p_lsn_add.add_argument("--scope", choices=["project", "global"], default="project")
+    p_lsn_add.add_argument("--paths", default=None, help="Comma-separated related file paths.")
+    p_lsn_add.add_argument("--tags", default=None, help="Comma-separated tags.")
+    p_lsn_add.add_argument("--evidence", default="", help="Short test/command evidence.")
+    p_lsn_add.add_argument("--priority", type=int, default=2, help="Priority 1..5.")
+    p_lsn_add.add_argument("--root", default=".")
+    p_lsn_add.add_argument("--json", action="store_true")
+    p_lsn_add.set_defaults(func=_cmd_lessons)
+
+    p_lsn_list = lsn_sub.add_parser("list", help="Show current lessons.md and queued inbox candidates.")
+    p_lsn_list.add_argument("--scope", choices=["project", "global"], default="project")
+    p_lsn_list.add_argument("--root", default=".")
+    p_lsn_list.add_argument("--json", action="store_true")
+    p_lsn_list.set_defaults(func=_cmd_lessons)
+
+    p_lsn_compact = lsn_sub.add_parser(
+        "compact",
+        help="Consolidate inbox into <=5000-char lessons.md and stage a diff for approval.",
+    )
+    p_lsn_compact.add_argument("--scope", choices=["project", "global"], default="project")
+    p_lsn_compact.add_argument("--max-chars", type=int, default=5000)
+    p_lsn_compact.add_argument("--from-file", default=None, help="Optional custom markdown file from a consolidation agent.")
+    p_lsn_compact.add_argument("--root", default=".")
+    p_lsn_compact.add_argument("--json", action="store_true")
+    p_lsn_compact.set_defaults(func=_cmd_lessons)
+
+    p_lsn_apply = lsn_sub.add_parser("apply", help="Approve and write the staged lessons diff (backs up previous).")
+    p_lsn_apply.add_argument("--scope", choices=["project", "global"], default="project")
+    p_lsn_apply.add_argument("--discard", action="store_true", help="Discard staged diff without applying.")
+    p_lsn_apply.add_argument("--root", default=".")
+    p_lsn_apply.add_argument("--json", action="store_true")
+    p_lsn_apply.set_defaults(func=_cmd_lessons)
+
+    p_lsn_rb = lsn_sub.add_parser("rollback", help="Restore latest snapshot from lessons-history/.")
+    p_lsn_rb.add_argument("--snapshot", default=None)
+    p_lsn_rb.add_argument("--scope", choices=["project", "global"], default="project")
+    p_lsn_rb.add_argument("--root", default=".")
+    p_lsn_rb.add_argument("--json", action="store_true")
+    p_lsn_rb.set_defaults(func=_cmd_lessons)
+
+    p_lsn_prompt = lsn_sub.add_parser("prompt", help="Print a ready-to-run prompt for a weekly consolidation agent.")
+    p_lsn_prompt.add_argument("--scope", choices=["project", "global"], default="project")
+    p_lsn_prompt.add_argument("--root", default=".")
+    p_lsn_prompt.set_defaults(func=_cmd_lessons)
+
+    p_lsn_sched = lsn_sub.add_parser("schedule", help="Print weekly Task Scheduler / cron commands.")
+    p_lsn_sched.add_argument("--day", default="SUN")
+    p_lsn_sched.add_argument("--time", default="21:00")
+    p_lsn_sched.add_argument("--root", default=".")
+    p_lsn_sched.add_argument("--json", action="store_true")
+    p_lsn_sched.set_defaults(func=_cmd_lessons)
+
+    # --- Diagnostic Support Bundle (.zip) ---
+    p_bundle = sub.add_parser(
+        "bundle",
+        help="Create a redacted diagnostic .zip bundle safe for Discord or GitHub Issues.",
+    )
+    p_bundle.add_argument("--root", default=".", help="Project root directory.")
+    p_bundle.add_argument("-o", "--output", default=None, help="Output .zip path or directory.")
+    p_bundle.add_argument("--max-lines", type=int, default=200, help="Max tail lines per log file.")
+    p_bundle.add_argument("--json", action="store_true")
+    p_bundle.set_defaults(func=_cmd_bundle)
+
+    # --- Experimental SQLite Task Board (large / massive tiers) ---
+    p_task = sub.add_parser(
+        "task",
+        help="Experimental SQLite WAL Task Board for large/massive projects (opt-in SMAT pilot).",
+    )
+    task_sub = p_task.add_subparsers(dest="task_action", required=True)
+
+    p_t_en = task_sub.add_parser("enable", help="Enable experimental task board (large/massive tiers only).")
+    p_t_en.add_argument("--max-workers", type=int, default=None)
+    p_t_en.add_argument("--max-turns", type=int, default=100)
+    p_t_en.add_argument("--root", default=".")
+    p_t_en.add_argument("--json", action="store_true")
+    p_t_en.set_defaults(func=_cmd_task)
+
+    p_t_dis = task_sub.add_parser("disable", help="Disable experimental task board and revert to legacy mode.")
+    p_t_dis.add_argument("--root", default=".")
+    p_t_dis.add_argument("--json", action="store_true")
+    p_t_dis.set_defaults(func=_cmd_task)
+
+    p_t_st = task_sub.add_parser("status", help="Show experimental task board status and render TASKS.md.")
+    p_t_st.add_argument("--render", action="store_true", help="Also re-render .agent-hub/TASKS.md.")
+    p_t_st.add_argument("--root", default=".")
+    p_t_st.add_argument("--json", action="store_true")
+    p_t_st.set_defaults(func=_cmd_task)
+
+    p_t_add = task_sub.add_parser("add", help="Add a ready task to the SQLite board.")
+    p_t_add.add_argument("title", help="Task title.")
+    p_t_add.add_argument("--id", dest="task_id", default=None)
+    p_t_add.add_argument("--priority", type=int, default=2)
+    p_t_add.add_argument("--depends-on", default=None, help="Comma-separated dependency task IDs.")
+    p_t_add.add_argument("--root", default=".")
+    p_t_add.add_argument("--json", action="store_true")
+    p_t_add.set_defaults(func=_cmd_task)
+
+    p_t_claim = task_sub.add_parser("claim", help="Atomically claim the next ready task.")
+    p_t_claim.add_argument("--worker", required=True, help="Worker identifier.")
+    p_t_claim.add_argument("--lease", type=float, default=300.0, help="Lease TTL in seconds.")
+    p_t_claim.add_argument("--root", default=".")
+    p_t_claim.add_argument("--json", action="store_true")
+    p_t_claim.set_defaults(func=_cmd_task)
+
+    p_t_done = task_sub.add_parser("complete", help="Complete a claimed task using its fencing lease_epoch.")
+    p_t_done.add_argument("task_id")
+    p_t_done.add_argument("--worker", required=True)
+    p_t_done.add_argument("--epoch", type=int, required=True)
+    p_t_done.add_argument("--summary", required=True)
+    p_t_done.add_argument("--handoff", default="")
+    p_t_done.add_argument("--root", default=".")
+    p_t_done.add_argument("--json", action="store_true")
+    p_t_done.set_defaults(func=_cmd_task)
+
+    p_t_find = task_sub.add_parser("finding", help="Report a blocking_finding (auto-enqueued) or suggestion.")
+    p_t_find.add_argument("title")
+    p_t_find.add_argument("--kind", choices=["blocking_finding", "suggestion"], default="blocking_finding")
+    p_t_find.add_argument("--task-id", default=None)
+    p_t_find.add_argument("--evidence", required=True)
+    p_t_find.add_argument("--by", default="worker")
+    p_t_find.add_argument("--root", default=".")
+    p_t_find.add_argument("--json", action="store_true")
+    p_t_find.set_defaults(func=_cmd_task)
+
+    # --- Opt-in Anonymous Telemetry (local dry-run by default) ---
+    p_tel = sub.add_parser(
+        "telemetry",
+        help="Inspect or configure transparent opt-in telemetry (local dry-run until endpoint set).",
+    )
+    p_tel.add_argument(
+        "tel_action",
+        nargs="?",
+        choices=["status", "on", "off", "preview", "emit"],
+        default="status",
+    )
+    p_tel.add_argument("--install-only", action="store_true", help="With `on`, enable only install count ping.")
+    p_tel.add_argument("--event", choices=["install", "daily_summary"], default="daily_summary")
+    p_tel.add_argument("--endpoint", default=None, help="Optional collector URL override.")
+    p_tel.add_argument("--root", default=".")
+    p_tel.add_argument("--json", action="store_true")
+    p_tel.set_defaults(func=_cmd_telemetry)
 
     return parser
 
@@ -1848,6 +2017,236 @@ def _cmd_pre_compact(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print("{}")
         return 0
+
+
+def _cmd_lessons(args: argparse.Namespace) -> int:
+    from agent_hub.lessons import (
+        add_lesson_candidate,
+        apply_staged_compaction,
+        build_consolidation_prompt,
+        check_consolidation_due,
+        get_schedule_commands,
+        list_lessons_inbox,
+        prepare_compaction,
+        read_lessons_md,
+        rollback_lessons,
+    )
+
+    action = args.lessons_action
+    root = getattr(args, "root", ".")
+    scope = getattr(args, "scope", "project")
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "add":
+        res = add_lesson_candidate(
+            root,
+            lesson=args.lesson,
+            action=args.taken_action,
+            outcome=args.outcome,
+            agent=args.agent,
+            model=args.model,
+            scope=scope,
+            paths=args.paths,
+            tags=args.tags,
+            evidence=args.evidence,
+            priority=args.priority,
+        )
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Queued lesson {res['record']['id']} in {res['inbox_path']}")
+        return 0
+
+    if action == "list":
+        md = read_lessons_md(root, scope=scope)
+        inbox = list_lessons_inbox(root, scope=scope)
+        due = check_consolidation_due(root, scope=scope)
+        payload = {"lessons": md, "inbox_count": len(inbox), "inbox": inbox, "consolidation_due": due}
+        if as_json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"lessons.md: {md['chars']}/{md['max_chars']} chars ({len(md['entries'])} entries)")
+            print(f"inbox pending: {len(inbox)} | consolidation_due: {due['due']}")
+            if md["text"]:
+                print("\n" + md["text"])
+        return 0
+
+    if action == "compact":
+        custom = None
+        if args.from_file:
+            custom = Path(args.from_file).read_text(encoding="utf-8", errors="replace")
+        res = prepare_compaction(root, scope=scope, max_chars=args.max_chars, custom_content=custom)
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(
+                f"Staged compaction: {res['current_chars']} -> {res['proposed_chars']}/{res['max_chars']} chars "
+                f"(+{len(res['added'])} added, ~{len(res['merged'])} merged, -{len(res['evicted'])} evicted)"
+            )
+            print("\n" + res["diff"])
+            print("\nReview diff above, then run `hub lessons apply` to commit (or `hub lessons apply --discard`).")
+        return 0
+
+    if action == "apply":
+        res = apply_staged_compaction(root, scope=scope, approve=not bool(args.discard))
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif not res.get("ok"):
+            print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+        elif res.get("discarded"):
+            print("Discarded staged lessons compaction.")
+        else:
+            print(f"Applied lessons.md ({res['chars']}/{res['max_chars']} chars). Backup: {res['backup_path']}")
+        return 0
+
+    if action == "rollback":
+        res = rollback_lessons(root, scope=scope, snapshot=args.snapshot)
+        if as_json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        elif not res.get("ok"):
+            print(f"Error: {res.get('error')}", file=sys.stderr)
+            return 1
+        else:
+            print(f"Restored lessons.md from {res['restored_from']}")
+        return 0
+
+    if action == "prompt":
+        print(build_consolidation_prompt(root, scope=scope))
+        return 0
+
+    if action == "schedule":
+        cmds = get_schedule_commands(root, day=args.day, time_hhmm=args.time)
+        if as_json:
+            print(json.dumps(cmds, indent=2, ensure_ascii=False))
+        else:
+            print("Windows Task Scheduler:\n  " + cmds["windows_schtasks"])
+            print("\nLinux/macOS cron:\n  " + cmds["posix_cron"])
+            print("\nNote: " + cmds["note"])
+        return 0
+
+    return 2
+
+
+def _cmd_bundle(args: argparse.Namespace) -> int:
+    from agent_hub.support_bundle import create_support_bundle
+
+    res = create_support_bundle(
+        project_root=args.root,
+        output_path=args.output,
+        max_log_lines=args.max_lines,
+    )
+    if args.json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(f"Created redacted support bundle: {res['bundle_path']} ({res['size_bytes']} bytes)")
+        print("Safe to share on Discord or GitHub Issues (secrets, home paths, and raw code/transcripts stripped).")
+    return 0
+
+
+def _cmd_task(args: argparse.Namespace) -> int:
+    from agent_hub.task_board import (
+        claim_next_task,
+        complete_task,
+        create_task,
+        get_board_status,
+        render_tasks_md_from_board,
+        report_finding,
+        set_experimental_board_enabled,
+    )
+
+    action = args.task_action
+    root = args.root
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        if action == "enable":
+            res = set_experimental_board_enabled(
+                root, True, max_workers=args.max_workers, max_turns=args.max_turns
+            )
+        elif action == "disable":
+            res = set_experimental_board_enabled(root, False)
+        elif action == "status":
+            res = get_board_status(root)
+            if args.render and res.get("initialized"):
+                res["tasks_md"] = str(render_tasks_md_from_board(root))
+        elif action == "add":
+            deps = [d.strip() for d in (args.depends_on or "").split(",") if d.strip()]
+            res = create_task(root, title=args.title, task_id=args.task_id, priority=args.priority, depends_on=deps)
+        elif action == "claim":
+            res = claim_next_task(root, worker_id=args.worker, lease_seconds=args.lease)
+        elif action == "complete":
+            res = complete_task(
+                root,
+                task_id=args.task_id,
+                worker_id=args.worker,
+                lease_epoch=args.epoch,
+                result_summary=args.summary,
+                handoff_note=args.handoff,
+            )
+        elif action == "finding":
+            res = report_finding(
+                root,
+                task_id=args.task_id,
+                kind=args.kind,
+                title=args.title,
+                evidence=args.evidence,
+                created_by=args.by,
+            )
+        else:
+            return 2
+    except ValueError as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
+
+
+def _cmd_telemetry(args: argparse.Namespace) -> int:
+    from agent_hub.usage_telemetry import (
+        emit_event,
+        get_telemetry_status,
+        set_telemetry_consent,
+    )
+
+    action = args.tel_action
+    as_json = bool(getattr(args, "json", False))
+
+    if action == "on":
+        cfg = set_telemetry_consent(
+            install_ping=True,
+            daily_metrics=not bool(args.install_only),
+            endpoint=args.endpoint,
+        )
+        res: dict[str, Any] = {"ok": True, "config": cfg, "mode": "live" if cfg.get("endpoint") else "dry_run"}
+    elif action == "off":
+        cfg = set_telemetry_consent(install_ping=False, daily_metrics=False)
+        res = {"ok": True, "config": cfg, "mode": "disabled"}
+    elif action == "emit":
+        res = emit_event(args.event, project_root=args.root)
+    elif action == "preview":
+        st = get_telemetry_status(project_root=args.root)
+        res = {
+            "mode": st["mode"],
+            "env_opted_out": st["env_opted_out"],
+            "preview_install": st["preview_install"],
+            "preview_daily": st["preview_daily"],
+        }
+    else:
+        res = get_telemetry_status(project_root=args.root)
+
+    if as_json or action in {"preview", "emit"}:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:

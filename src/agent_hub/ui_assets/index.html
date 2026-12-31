@@ -774,6 +774,7 @@
       <button id="update-badge" type="button" class="badge badge-amber update-badge" style="display:none;" title="Güncelleme ayrıntılarını görüntüle"></button>
       <span id="health-badge" class="badge badge-muted"><span class="dot"></span>bağlanıyor…</span>
       <span id="last-updated">—</span>
+      <button id="download-bundle-btn" class="btn-sm" title="Maskelenmiş tanı paketi (.zip) indir — Discord / GitHub Issue için güvenli">Destek Paketi (.zip)</button>
       <button id="refresh-all-btn" class="btn-sm">Yenile</button>
     </div>
   </div>
@@ -960,7 +961,7 @@
       <div class="card-header">
         <div>
           <h3 class="card-title">Kayıtlı Projeler &amp; Graphify Haritası</h3>
-          <div class="card-sub">Vites (small / medium / large) değiştirildiğinde <code>.agent-hub/manifest.json</code> güncellenir.</div>
+          <div class="card-sub">Vites (small / medium / large / massive) değiştirildiğinde <code>.agent-hub/manifest.json</code> güncellenir.</div>
         </div>
         <button id="reload-projects-btn" class="btn-sm">Listeyi Yenile</button>
       </div>
@@ -1135,6 +1136,58 @@
         </div>
         <pre id="state-md-preview" class="code-preview">Henüz STATE.md içeriği oluşturulmadı. 'State Kaydet' veya 'Kaydet &amp; Mühürle' ile oluşturabilirsiniz.</pre>
       </div>
+
+      <div class="grid grid-2 mt-16">
+        <!-- Bounded Lessons Loop (<=5000 chars) -->
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Ders Defteri (<code>lessons.md</code>)</h3>
+              <div class="card-sub">5.000 karakter limitli, diff onaylı otomatik ders sıkıştırma ve geri alma</div>
+            </div>
+            <span id="lessons-due-badge" class="badge badge-muted">okunuyor…</span>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:6px;">
+            <span id="lessons-budget-label">0 / 5.000 karakter</span>
+            <span id="lessons-inbox-label" class="card-sub">0 bekleyen aday</span>
+          </div>
+          <div class="progress-wrap" style="margin-bottom:10px;">
+            <div class="progress-saved" id="lessons-budget-bar" style="width:0%;"></div>
+          </div>
+          <div class="row-actions" style="margin-bottom:10px;">
+            <button id="lessons-compact-btn" class="btn-primary btn-sm">Diff Hazırla (compact)</button>
+            <button id="lessons-apply-btn" class="btn-green btn-sm" disabled>Onayla &amp; Yaz (apply)</button>
+            <button id="lessons-rollback-btn" class="btn-rose btn-sm">Geri Al (rollback)</button>
+          </div>
+          <pre id="lessons-preview-box" class="code-preview" style="max-height:220px;">Henüz ders kaydı yok.</pre>
+        </div>
+
+        <!-- Experimental SQLite WAL Task Board -->
+        <div class="card" style="background:var(--bg-elev);">
+          <div class="card-header">
+            <div>
+              <h3 class="card-title">Deneysel Otonom Task Board (SQLite WAL)</h3>
+              <div class="card-sub">Yalnızca <code>large</code> ve <code>massive</code> projelerde atomik claim + lease + finding yönetimi</div>
+            </div>
+            <span id="taskboard-status-badge" class="badge badge-muted">kapalı</span>
+          </div>
+          <div class="inbox-grid" style="margin-bottom:10px;">
+            <div class="inbox-box">
+              <div class="pulse-chip-lbl">Ready / In-Progress</div>
+              <div id="taskboard-active-counts" class="pulse-chip-val">0 / 0</div>
+            </div>
+            <div class="inbox-box">
+              <div class="pulse-chip-lbl">Done / Findings</div>
+              <div id="taskboard-done-counts" class="pulse-chip-val">0 / 0</div>
+            </div>
+          </div>
+          <div class="row-actions" style="margin-bottom:10px;">
+            <button id="taskboard-toggle-btn" class="btn-sm btn-primary">Deneysel Modu Aç</button>
+            <span id="taskboard-tier-note" class="card-sub">—</span>
+          </div>
+          <div id="taskboard-tasks-list" class="code-preview" style="max-height:170px;">Task board etkin değil.</div>
+        </div>
+      </div>
     </div>
   </section>
 
@@ -1163,6 +1216,40 @@
         <div id="sync-diff" class="diff-box">Önizleme almak için "Diff Önizle" butonuna basın.</div>
       </div>
     </div>
+
+    <!-- Transparent Opt-in Usage Telemetry & Support Bundle -->
+    <div class="card mt-16">
+      <div class="card-header">
+        <div>
+          <h3 class="card-title">Şeffaf Anonim Telemetri &amp; Destek Paketi</h3>
+          <div class="card-sub">Kod, dosya yolu, repo adı, prompt veya ham log asla toplanmaz. Endpoint tanımlı değilse yalnızca lokal <code>dry_run</code> çalışır.</div>
+        </div>
+        <span id="telemetry-mode-badge" class="badge badge-muted">okunuyor…</span>
+      </div>
+      <div class="grid grid-2">
+        <div>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:12px;">
+            <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;">
+              <input type="checkbox" id="tel-install-ping" style="width:auto;" />
+              <span>İlk kurulum sayacı (<code>install_ping</code> — yalnızca sürüm + OS + Python)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:8px;margin:0;cursor:pointer;">
+              <input type="checkbox" id="tel-daily-metrics" style="width:auto;" />
+              <span>Günlük anonim kullanım özeti (<code>daily_metrics</code> — çağrı ve tasarruf oranı)</span>
+            </label>
+          </div>
+          <div class="row-actions">
+            <button id="save-telemetry-btn" class="btn-primary btn-sm">Tercihi Kaydet</button>
+            <button id="sync-download-bundle-btn" class="btn-sm">Destek Paketi (.zip) İndir</button>
+          </div>
+          <div id="tel-env-note" class="card-sub" style="margin-top:8px;">—</div>
+        </div>
+        <div>
+          <div style="font-size:11px;font-weight:600;color:var(--muted);margin-bottom:6px;">GÖNDERİLECEK ÖRNEK PAYLOAD (DRY-RUN ÖNİZLEME)</div>
+          <pre id="tel-payload-preview" class="code-preview" style="max-height:150px;">—</pre>
+        </div>
+      </div>
+    </div>
   </section>
 
   <!-- TAB 5: Session X-Ray -->
@@ -1171,7 +1258,7 @@
       <div class="card-header">
         <div>
           <h3 class="card-title">Sohbet &amp; Kota Röntgeni (Session X-Ray)</h3>
-          <div class="card-sub">Tier token eşiği (<code>45K</code> / <code>60K</code> / <code>80K</code>), model dağılımı ve maraton oturum tespiti.</div>
+          <div class="card-sub">Tier token eşiği (<code>45K</code> / <code>60K</code> / <code>80K</code> / <code>100K</code>), model dağılımı ve maraton oturum tespiti.</div>
         </div>
         <div class="row-actions">
           <select id="xray-root-select" style="width:auto;padding:5px 8px;font-size:12px;" title="Taranacak proje filtresi">
@@ -1882,18 +1969,120 @@
     });
 
     try {
-      const [rolesRes, stateRes, inboxRes] = await Promise.all([
+      const [rolesRes, stateRes, inboxRes, lessonsRes, tbRes] = await Promise.all([
         api(`/api/projects/roles?root=${encodeURIComponent(root)}`),
         api(`/api/projects/state?root=${encodeURIComponent(root)}`),
         api(`/api/projects/inbox?root=${encodeURIComponent(root)}`).catch(() => null),
+        api(`/api/projects/lessons?root=${encodeURIComponent(root)}`).catch(() => null),
+        api(`/api/projects/task-board?root=${encodeURIComponent(root)}`).catch(() => null),
       ]);
       populateRoleInputs(rolesRes.roles || {});
       renderOrchestratorLockState(rolesRes.strict_orchestrator_lock !== false);
       populateStateInputs(stateRes.state || {}, stateRes.state_md || "");
       if (inboxRes && inboxRes.ok) renderProjectInbox(inboxRes);
+      if (lessonsRes && lessonsRes.ok) renderProjectLessons(lessonsRes);
+      if (tbRes && tbRes.ok) renderProjectTaskBoard(tbRes);
     } catch (err) {
       toast("Proje detayları yüklenemedi: " + err.message, true);
     }
+  }
+
+  function renderProjectLessons(data) {
+    const chars = Number(data.chars || 0);
+    const maxChars = Number(data.max_chars || 5000);
+    const pct = Math.min(100, Math.round((chars / Math.max(1, maxChars)) * 100));
+    $("lessons-budget-label").textContent = `${fmt(chars)} / ${fmt(maxChars)} karakter (%${pct})`;
+    $("lessons-inbox-label").textContent = `${fmt(data.inbox_count || 0)} bekleyen aday`;
+    $("lessons-budget-bar").style.width = `${pct}%`;
+
+    const due = data.consolidation_due || {};
+    const staged = data.staged || {};
+    const badge = $("lessons-due-badge");
+    if (staged.has_staged) {
+      badge.className = "badge badge-amber";
+      badge.textContent = "Diff onay bekliyor";
+    } else if (due.due) {
+      badge.className = "badge badge-amber";
+      badge.textContent = "Sıkıştırma önerilir";
+    } else {
+      badge.className = "badge badge-green";
+      badge.textContent = "Güncel";
+    }
+    $("lessons-apply-btn").disabled = !staged.has_staged;
+
+    const box = $("lessons-preview-box");
+    if (staged.has_staged && staged.diff) {
+      box.textContent = `# ONAY BEKLEYEN DIFF (${staged.proposed_chars || 0}/${maxChars} karakter)\n` + staged.diff;
+    } else if (data.text) {
+      box.textContent = data.text;
+    } else {
+      box.textContent = "Henüz ders kaydı yok. `hub lessons add ...` veya ajanlar tarafından otomatik eklenir.";
+    }
+  }
+
+  function renderProjectTaskBoard(data) {
+    const exp = data.experimental || {};
+    const board = data.board || {};
+    const counts = board.counts || {};
+    const enabled = Boolean(exp.enabled);
+    const eligible = Boolean(exp.eligible_tier);
+    const badge = $("taskboard-status-badge");
+    badge.className = enabled ? "badge badge-green" : (eligible ? "badge badge-amber" : "badge badge-muted");
+    badge.textContent = enabled ? "Aktif (SQLite WAL)" : (eligible ? "Hazır (Kapalı)" : `Tier: ${exp.tier || "small"}`);
+
+    $("taskboard-active-counts").textContent = `${counts.ready || 0} / ${counts.in_progress || 0}`;
+    $("taskboard-done-counts").textContent = `${counts.done || 0} / ${(counts.blocking_findings || 0) + (counts.suggestions || 0)}`;
+
+    const btn = $("taskboard-toggle-btn");
+    btn.dataset.enabled = enabled ? "1" : "0";
+    btn.textContent = enabled ? "Deneysel Modu Kapat" : "Deneysel Modu Aç";
+    btn.disabled = !enabled && !eligible;
+    $("taskboard-tier-note").textContent = eligible
+      ? `Tier '${exp.tier}' uygun (deneysel özellik).`
+      : `Açmak için projeyi 'large' veya 'massive' vitesine alın.`;
+
+    const listEl = $("taskboard-tasks-list");
+    const tasks = board.tasks || [];
+    if (!enabled) {
+      listEl.textContent = "Task board etkin değil. Açıldığında .agent-hub/task_board.db ve tek yönlü TASKS.md yönetilir.";
+    } else if (!tasks.length) {
+      listEl.textContent = "Task board aktif (0 görev). `hub task add \"...\"` ile görev ekleyebilirsiniz.";
+    } else {
+      listEl.textContent = tasks.slice(0, 12).map((t) => `[${t.status}] ${t.id}: ${t.title}`).join("\n");
+    }
+  }
+
+  async function loadTelemetryConfig() {
+    try {
+      const q = selectedProjectRoot ? `?root=${encodeURIComponent(selectedProjectRoot)}` : "";
+      const data = await api(`/api/telemetry/config${q}`);
+      if (!data || !data.ok) return;
+      const badge = $("telemetry-mode-badge");
+      if (data.env_opted_out) {
+        badge.className = "badge badge-amber";
+        badge.textContent = "Env ile kapalı (DNT)";
+      } else if (data.mode === "live") {
+        badge.className = "badge badge-green";
+        badge.textContent = "Canlı Endpoint";
+      } else {
+        badge.className = "badge badge-cyan";
+        badge.textContent = "Lokal Dry-Run";
+      }
+      $("tel-install-ping").checked = Boolean(data.install_ping_consent);
+      $("tel-daily-metrics").checked = Boolean(data.daily_metrics_consent);
+      $("tel-env-note").textContent = data.env_opted_out
+        ? "DO_NOT_TRACK veya PARTISPANYA_NO_TELEMETRY aktif; telemetri gönderilmez."
+        : (data.endpoint_configured
+          ? "Endpoint tanımlı; yalnızca onay verdiğiniz olaylar gönderilir."
+          : "Endpoint tanımlı değil; onay verseniz bile ağa veri çıkmaz, lokal dry-run günlüğüne yazılır.");
+      $("tel-payload-preview").textContent = JSON.stringify(data.preview_daily || {}, null, 2);
+    } catch (_) {}
+  }
+
+  function triggerBundleDownload() {
+    const q = selectedProjectRoot ? `?project=${encodeURIComponent(selectedProjectRoot)}` : "";
+    window.location.href = `/api/bundle${q}`;
+    toast("Maskelenmiş destek paketi (.zip) hazırlanıyor…");
   }
 
   function syncXrayRootOptions(projects) {
@@ -1939,7 +2128,7 @@
       }
       box.innerHTML = projects.map((p) => {
         const tier = p.tier || "small";
-        const maxWorkers = Number.isFinite(Number(p.max_parallel_workers_cap)) ? Number(p.max_parallel_workers_cap) : (tier === "large" ? 10 : (tier === "medium" ? 6 : 3));
+        const maxWorkers = Number.isFinite(Number(p.max_parallel_workers_cap)) ? Number(p.max_parallel_workers_cap) : (tier === "massive" || tier === "large" ? 10 : (tier === "medium" ? 6 : 3));
         const isSel = p.root === selectedProjectRoot;
         const graphBadge = p.graph_ready
           ? `<span class="badge badge-green">Graphify hazır</span>`
@@ -1965,6 +2154,7 @@
                 <option value="small" ${tier === "small" ? "selected" : ""}>small</option>
                 <option value="medium" ${tier === "medium" ? "selected" : ""}>medium</option>
                 <option value="large" ${tier === "large" ? "selected" : ""}>large</option>
+                <option value="massive" ${tier === "massive" ? "selected" : ""}>massive (deneysel)</option>
               </select>
               <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--muted);" title="Maksimum paralel alt ajan (1-16)">
                 <span>Worker:</span>
@@ -2444,9 +2634,112 @@
   $("copy-handoff-prompt-btn").addEventListener("click", () => copyText($("handoff-prompt-box").textContent, "Handoff prompt"));
   $("copy-handoff-state-btn").addEventListener("click", () => copyText($("handoff-state-box").textContent, "STATE.md"));
 
+  // v0.4 feature handlers: Bundle, Lessons, Task Board, Telemetry
+  $("download-bundle-btn").addEventListener("click", triggerBundleDownload);
+  $("sync-download-bundle-btn").addEventListener("click", triggerBundleDownload);
+
+  $("lessons-compact-btn").addEventListener("click", async () => {
+    if (!selectedProjectRoot) return;
+    const btn = $("lessons-compact-btn");
+    btn.disabled = true;
+    try {
+      const res = await api("/api/projects/lessons/compact", {
+        method: "POST",
+        body: JSON.stringify({ root: selectedProjectRoot, scope: "project" }),
+      });
+      toast(res.changed ? "Diff hazırlandı; inceleyip onaylayabilirsiniz." : "Değişiklik yok (lessons.md güncel).");
+      const fresh = await api(`/api/projects/lessons?root=${encodeURIComponent(selectedProjectRoot)}`);
+      if (fresh && fresh.ok) renderProjectLessons(fresh);
+    } catch (err) {
+      toast("Ders diff hazırlanamadı: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("lessons-apply-btn").addEventListener("click", async () => {
+    if (!selectedProjectRoot) return;
+    const btn = $("lessons-apply-btn");
+    btn.disabled = true;
+    try {
+      await api("/api/projects/lessons/apply", {
+        method: "POST",
+        body: JSON.stringify({ root: selectedProjectRoot, scope: "project" }),
+      });
+      toast("lessons.md güncellendi (önceki sürüm lessons-history/ içine yedeklendi).");
+      const fresh = await api(`/api/projects/lessons?root=${encodeURIComponent(selectedProjectRoot)}`);
+      if (fresh && fresh.ok) renderProjectLessons(fresh);
+    } catch (err) {
+      toast("Dersler yazılamadı: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("lessons-rollback-btn").addEventListener("click", async () => {
+    if (!selectedProjectRoot) return;
+    const btn = $("lessons-rollback-btn");
+    btn.disabled = true;
+    try {
+      await api("/api/projects/lessons/rollback", {
+        method: "POST",
+        body: JSON.stringify({ root: selectedProjectRoot, scope: "project" }),
+      });
+      toast("lessons.md son yedeğe geri alındı.");
+      const fresh = await api(`/api/projects/lessons?root=${encodeURIComponent(selectedProjectRoot)}`);
+      if (fresh && fresh.ok) renderProjectLessons(fresh);
+    } catch (err) {
+      toast("Geri alma başarısız: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("taskboard-toggle-btn").addEventListener("click", async () => {
+    if (!selectedProjectRoot) return;
+    const btn = $("taskboard-toggle-btn");
+    const nextEnabled = btn.dataset.enabled !== "1";
+    btn.disabled = true;
+    try {
+      const res = await api("/api/projects/task-board/toggle", {
+        method: "POST",
+        body: JSON.stringify({ root: selectedProjectRoot, enabled: nextEnabled }),
+      });
+      if (res && res.ok) {
+        renderProjectTaskBoard(res);
+        toast(nextEnabled ? "Deneysel SQLite Task Board açıldı." : "Deneysel SQLite Task Board kapatıldı.");
+      }
+    } catch (err) {
+      toast("Task Board değiştirilemedi: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("save-telemetry-btn").addEventListener("click", async () => {
+    const btn = $("save-telemetry-btn");
+    btn.disabled = true;
+    try {
+      await api("/api/telemetry/config", {
+        method: "POST",
+        body: JSON.stringify({
+          install_ping: $("tel-install-ping").checked,
+          daily_metrics: $("tel-daily-metrics").checked,
+          root: selectedProjectRoot || "",
+        }),
+      });
+      await loadTelemetryConfig();
+      toast("Telemetri tercihi kaydedildi.");
+    } catch (err) {
+      toast("Telemetri tercihi kaydedilemedi: " + err.message, true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   // Global refresh & auto-refresh
   async function refreshAll() {
-    const tasks = [loadHealth(), loadStats(), loadProjects(), loadSyncStatus()];
+    const tasks = [loadHealth(), loadStats(), loadProjects(), loadSyncStatus(), loadTelemetryConfig()];
     if ($("tab-xray").classList.contains("active")) {
       tasks.push(loadXray());
     }

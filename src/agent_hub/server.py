@@ -187,7 +187,7 @@ def hub_search(
 
 @mcp.tool()
 def hub_project(
-    action: Literal["status", "arch", "query", "tasks", "skills", "state"],
+    action: Literal["status", "arch", "query", "tasks", "skills", "state", "lessons"],
     query: str | None = None,
     task_update: str | None = None,
     project_root: str | None = None,

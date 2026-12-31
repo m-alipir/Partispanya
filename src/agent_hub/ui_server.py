@@ -20,7 +20,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.routing import Route
 
 from agent_hub import __version__
@@ -1081,6 +1081,250 @@ async def handle_sync_rollback(request: Request) -> JSONResponse:
     )
 
 
+async def handle_support_bundle(request: Request) -> FileResponse | JSONResponse:
+    """Create a redacted diagnostic .zip bundle and serve it for download."""
+    from agent_hub.support_bundle import create_support_bundle
+
+    project_param = (request.query_params.get("project") or ".").strip() or "."
+    try:
+        res = await run_in_threadpool(create_support_bundle, project_param)
+        bundle_path = Path(res["bundle_path"])
+        if request.query_params.get("meta") == "1":
+            return JSONResponse(res)
+        return FileResponse(
+            path=str(bundle_path),
+            filename=bundle_path.name,
+            media_type="application/zip",
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+async def handle_get_project_lessons(request: Request) -> JSONResponse:
+    """Return lessons.md status, inbox count, consolidation due state, and any staged diff."""
+    from agent_hub.lessons import (
+        MAX_LESSONS_CHARS,
+        check_consolidation_due,
+        get_lessons_staged_path,
+        list_lessons_inbox,
+        read_lessons_md,
+    )
+
+    root = (request.query_params.get("root") or "").strip()
+    scope = (request.query_params.get("scope") or "project").strip().lower()
+    if scope not in ("project", "global"):
+        scope = "project"
+    root_path: Path | None = None
+    if scope == "project":
+        if not root:
+            return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
+        root_path = Path(root).expanduser().resolve()
+        if not _is_allowed_project_root(root_path):
+            return JSONResponse(
+                {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+                status_code=403,
+            )
+    try:
+        current = await run_in_threadpool(read_lessons_md, root_path, scope=scope)
+        inbox = await run_in_threadpool(list_lessons_inbox, root_path, scope=scope)
+        due = await run_in_threadpool(check_consolidation_due, root_path, scope=scope)
+        staged_path = get_lessons_staged_path(root_path, scope=scope)
+        staged = _safe_read_json(staged_path, None) if staged_path.is_file() else None
+        return JSONResponse(
+            {
+                "ok": True,
+                "scope": scope,
+                "root": str(root_path) if root_path else "",
+                "max_chars": MAX_LESSONS_CHARS,
+                "chars": current.get("chars", 0),
+                "text": current.get("text", ""),
+                "entries_count": len(current.get("entries") or []),
+                "inbox_count": len(inbox),
+                "inbox_preview": inbox[-10:],
+                "consolidation_due": due,
+                "staged": {
+                    "has_staged": isinstance(staged, dict) and bool(staged.get("proposed_text")),
+                    "diff": (staged.get("diff") or "") if isinstance(staged, dict) else "",
+                    "proposed_chars": (staged.get("proposed_chars") or 0) if isinstance(staged, dict) else 0,
+                    "created_at": (staged.get("created_at") or "") if isinstance(staged, dict) else "",
+                },
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_lessons_compact(request: Request) -> JSONResponse:
+    """Stage a <=5000-char compaction diff for user review without overwriting lessons.md."""
+    from agent_hub.lessons import prepare_compaction
+
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    scope = str(body.get("scope") or "project").strip().lower()
+    if scope not in ("project", "global"):
+        scope = "project"
+    root_path: Path | None = None
+    if scope == "project":
+        if not root:
+            return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
+        root_path = Path(root).expanduser().resolve()
+        if not _is_allowed_project_root(root_path):
+            return JSONResponse(
+                {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+                status_code=403,
+            )
+    try:
+        res = await run_in_threadpool(prepare_compaction, root_path, scope=scope)
+        return JSONResponse({"ok": True, **res})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_lessons_apply(request: Request) -> JSONResponse:
+    """Apply previously staged compaction diff with automatic lessons-history backup."""
+    from agent_hub.lessons import apply_staged_compaction
+
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    scope = str(body.get("scope") or "project").strip().lower()
+    if scope not in ("project", "global"):
+        scope = "project"
+    root_path: Path | None = None
+    if scope == "project":
+        if not root:
+            return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
+        root_path = Path(root).expanduser().resolve()
+        if not _is_allowed_project_root(root_path):
+            return JSONResponse(
+                {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+                status_code=403,
+            )
+    try:
+        res = await run_in_threadpool(apply_staged_compaction, root_path, scope=scope)
+        status = 200 if res.get("ok") else 400
+        return JSONResponse(res, status_code=status)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_lessons_rollback(request: Request) -> JSONResponse:
+    """Restore the most recent lessons-history snapshot."""
+    from agent_hub.lessons import rollback_lessons
+
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    scope = str(body.get("scope") or "project").strip().lower()
+    if scope not in ("project", "global"):
+        scope = "project"
+    root_path: Path | None = None
+    if scope == "project":
+        if not root:
+            return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
+        root_path = Path(root).expanduser().resolve()
+        if not _is_allowed_project_root(root_path):
+            return JSONResponse(
+                {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+                status_code=403,
+            )
+    try:
+        res = await run_in_threadpool(rollback_lessons, root_path, scope=scope)
+        status = 200 if res.get("ok") else 400
+        return JSONResponse(res, status_code=status)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_get_project_task_board(request: Request) -> JSONResponse:
+    """Return experimental SQLite Task Board flag state and current board summary."""
+    from agent_hub.task_board import get_board_status, is_experimental_board_enabled
+
+    root = (request.query_params.get("root") or "").strip()
+    if not root:
+        return JSONResponse({"ok": False, "error": "'root' alanı gerekli."}, status_code=400)
+    root_path = Path(root).expanduser().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
+    try:
+        flag_info = await run_in_threadpool(is_experimental_board_enabled, root_path)
+        board = await run_in_threadpool(get_board_status, root_path)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "experimental": flag_info,
+                "board": board,
+            }
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_project_task_board_toggle(request: Request) -> JSONResponse:
+    """Enable or disable experimental SQLite Task Board (large/massive tiers only)."""
+    from agent_hub.task_board import get_board_status, set_experimental_board_enabled
+
+    body = await _read_json_body(request)
+    root = str(body.get("root") or "").strip()
+    if not root or "enabled" not in body:
+        return JSONResponse({"ok": False, "error": "'root' ve 'enabled' gerekli."}, status_code=400)
+    root_path = Path(root).expanduser().resolve()
+    if not _is_allowed_project_root(root_path):
+        return JSONResponse(
+            {"ok": False, "error": "Root is not registered or initialized with .agent-hub."},
+            status_code=403,
+        )
+    try:
+        flag_info = await run_in_threadpool(set_experimental_board_enabled, root_path, bool(body["enabled"]))
+        board = await run_in_threadpool(get_board_status, root_path)
+        return JSONResponse(
+            {
+                "ok": True,
+                "root": str(root_path),
+                "experimental": flag_info,
+                "board": board,
+            }
+        )
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_get_telemetry_config(request: Request) -> JSONResponse:
+    """Return transparent opt-in usage telemetry status and local dry-run payload preview."""
+    from agent_hub.usage_telemetry import get_telemetry_status
+
+    raw_root = (request.query_params.get("root") or "").strip() or None
+    try:
+        status = await run_in_threadpool(get_telemetry_status, raw_root)
+        return JSONResponse({"ok": True, **status})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+async def handle_post_telemetry_config(request: Request) -> JSONResponse:
+    """Update opt-in usage telemetry consent flags."""
+    from agent_hub.usage_telemetry import get_telemetry_status, set_telemetry_consent
+
+    body = await _read_json_body(request)
+    install_ping = bool(body["install_ping"]) if "install_ping" in body else None
+    daily_metrics = bool(body["daily_metrics"]) if "daily_metrics" in body else None
+    raw_root = str(body.get("root") or "").strip() or None
+    try:
+        await run_in_threadpool(
+            set_telemetry_consent,
+            install_ping=install_ping,
+            daily_metrics=daily_metrics,
+        )
+        status = await run_in_threadpool(get_telemetry_status, raw_root)
+        return JSONResponse({"ok": True, **status})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
 def create_app() -> Starlette:
     """Create and configure the Starlette ASGI application for agent-hub UI."""
     routes = [
@@ -1088,6 +1332,9 @@ def create_app() -> Starlette:
         Route("/api/health", handle_health, methods=["GET"]),
         Route("/api/version", handle_version, methods=["GET"]),
         Route("/api/stats", handle_stats, methods=["GET"]),
+        Route("/api/bundle", handle_support_bundle, methods=["GET"]),
+        Route("/api/telemetry/config", handle_get_telemetry_config, methods=["GET"]),
+        Route("/api/telemetry/config", handle_post_telemetry_config, methods=["POST"]),
         Route("/api/projects", handle_list_projects, methods=["GET"]),
         Route("/api/projects/tier", handle_set_project_tier, methods=["POST"]),
         Route("/api/projects/limits", handle_set_project_limits, methods=["POST"]),
@@ -1098,6 +1345,12 @@ def create_app() -> Starlette:
         Route("/api/projects/state", handle_get_project_state, methods=["GET"]),
         Route("/api/projects/state", handle_post_project_state, methods=["POST"]),
         Route("/api/projects/inbox", handle_get_project_inbox, methods=["GET"]),
+        Route("/api/projects/lessons", handle_get_project_lessons, methods=["GET"]),
+        Route("/api/projects/lessons/compact", handle_post_project_lessons_compact, methods=["POST"]),
+        Route("/api/projects/lessons/apply", handle_post_project_lessons_apply, methods=["POST"]),
+        Route("/api/projects/lessons/rollback", handle_post_project_lessons_rollback, methods=["POST"]),
+        Route("/api/projects/task-board", handle_get_project_task_board, methods=["GET"]),
+        Route("/api/projects/task-board/toggle", handle_post_project_task_board_toggle, methods=["POST"]),
         Route("/api/sessions/xray", handle_sessions_xray, methods=["GET"]),
         Route("/api/sessions/handoff", handle_sessions_handoff, methods=["POST"]),
         Route("/api/sync/status", handle_sync_status, methods=["GET"]),

@@ -238,4 +238,11 @@ pytest tests/test_e2e.py -q
 
 </details>
 
+## Ders Çıkarma Sistemi, Deneysel Devasa Pano, Destek Paketi ve Gizlilik
+
+- **5000 Karakter Kotalı Ders Sistemi (`hub lessons`):** Ajanlar somut hata/düzeltme sinyallerini `hub lessons add` (veya `hub_project(action="lessons")`) ile aday havuzuna yazar. Haftalık veya eşik dolunca `hub lessons compact` tüm adayları **5000 karakter sert tavanı** içinde optimize eder, kısa diff üretir ve onayınızla (`hub lessons apply`) önceki sürümü `.agent-hub/lessons-history/` altına yedekleyerek uygular.
+- **Tek Komutluk Destek Paketi (`hub bundle` / `GET /api/bundle`):** `doctor.json`, `report.json`, maskelenmiş manifest ve son log satırlarını tek `.zip` dosyasında toplar; API anahtarları, `<HOME>`/`<PROJECT_ROOT>` yolları, kaynak kodu ve ham sohbetler tamamen temizlenir — Discord veya GitHub Issue’da güvenle paylaşılabilir.
+- **Deneysel Otonom Görev Panosu (`large` ve `massive` projeler):** Varsayılan kapalı, tek bayrakla açılıp kapanabilen SQLite WAL görev panosu (`hub task enable`). Atomik görev sahiplenme, süreli lease + fencing epoch ve `blocking_finding` / `suggestion` ayrımı sunar.
+- **Şeffaf ve Onaylı Telemetri (`hub telemetry`):** **Varsayılan olarak kapalıdır** ve collector endpoint tanımlanmadıkça lokal `dry_run` modunda çalışır (ücretsiz katman **Cloudflare Worker + D1** şablonu `deploy/telemetry-worker/` içindedir). `DO_NOT_TRACK=1` ve `PARTISPANYA_NO_TELEMETRY=1` değişkenlerine her zaman uyar. `hub telemetry preview` ile dışarı gidecek tam JSON’ı görebilirsiniz; kod, dosya yolu, repo adı, prompt veya kişisel veri asla toplanmaz.
+
 [MIT Lisansı](LICENSE) ile sunulur.

@@ -1488,13 +1488,60 @@ def _handle_state(
     }
 
 
+def _handle_lessons(
+    root: Path,
+    tier: str,
+    query: str | None,
+    task_update: str | None,
+) -> dict[str, Any]:
+    from agent_hub.lessons import (
+        CORE_INJECT_MAX_CHARS,
+        add_lesson_candidate,
+        get_lessons_context,
+    )
+
+    if task_update and task_update.strip():
+        raw_update = task_update.strip()
+        if raw_update.startswith("{"):
+            try:
+                parsed = json.loads(raw_update)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("lesson"):
+                add_lesson_candidate(
+                    root,
+                    lesson=str(parsed["lesson"]),
+                    action=str(parsed.get("action") or ""),
+                    outcome=str(parsed.get("outcome") or "worked"),
+                    agent=str(parsed.get("agent") or "worker"),
+                    model=str(parsed.get("model") or ""),
+                    scope=str(parsed.get("scope") or "project"),
+                    paths=parsed.get("paths"),
+                    tags=parsed.get("tags"),
+                    evidence=str(parsed.get("evidence") or ""),
+                    priority=int(parsed.get("priority") or 1),
+                )
+        else:
+            add_lesson_candidate(root, lesson=raw_update)
+        touch_activity(root)
+
+    ctx = get_lessons_context(root, query=query, max_chars=CORE_INJECT_MAX_CHARS)
+    text = ctx["text"] or "No lessons recorded yet. Add one via `hub lessons add`."
+    return {
+        "text": text,
+        "raw_chars": int(ctx["raw_chars"]),
+        "returned_chars": len(text),
+        "tier": tier,
+    }
+
+
 def hub_project_action(
     action: str,
     query: str | None = None,
     task_update: str | None = None,
     project_root: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Dispatch `hub_project` actions: status, arch, query, tasks, skills, state."""
+    """Dispatch `hub_project` actions: status, arch, query, tasks, skills, state, lessons."""
     root = Path(project_root).expanduser().resolve() if project_root else Path.cwd().resolve()
     cfg = load_project_config(root)
 
@@ -1511,8 +1558,10 @@ def hub_project_action(
         return _handle_skills(cfg.tier, query)
     if normalized == "state":
         return _handle_state(root, cfg.tier, query, task_update)
+    if normalized == "lessons":
+        return _handle_lessons(root, cfg.tier, query, task_update)
 
-    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks, skills, state."
+    msg = f"Unknown action '{action}'. Expected one of: status, arch, query, tasks, skills, state, lessons."
     return {
         "text": msg,
         "raw_chars": len(msg),

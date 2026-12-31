@@ -238,4 +238,11 @@ pytest tests/test_e2e.py -q
 
 </details>
 
+## Lessons Loop, Experimental Massive Board, Support Bundle & Privacy
+
+- **Bounded Lessons Loop (`hub lessons`):** Record concrete mistakes/fixes via `hub lessons add` (or `hub_project(action="lessons")`). Weekly or threshold compaction (`hub lessons compact`) deduplicates and optimizes lessons under a strict **5,000-character hard budget**, stages a unified diff for your review, and backs up previous versions to `.agent-hub/lessons-history/` before `hub lessons apply`.
+- **Redacted Support Bundle (`hub bundle` / `GET /api/bundle`):** Generates a local `.zip` containing `doctor.json`, `report.json`, sanitized config, and redacted log tails (secrets, `<HOME>`, `<PROJECT_ROOT>`, and raw transcripts/code stripped) ready to attach to Discord or GitHub Issues.
+- **Experimental Autonomous Task Board (`massive` & `large` tiers):** Opt-in SQLite WAL task board (`hub task enable`) with atomic claims, timed leases + fencing epochs, and structured `blocking_finding` vs `suggestion` separation. Disabled by default (`task_board_mode: legacy`).
+- **Transparent Opt-In Telemetry (`hub telemetry`):** **Disabled by default** and runs in local `dry_run` mode until an endpoint is configured (free-tier Cloudflare Worker + D1 template included under `deploy/telemetry-worker/`). Always honors `DO_NOT_TRACK=1` and `PARTISPANYA_NO_TELEMETRY=1`. Inspect exact payloads anytime with `hub telemetry preview`. No code, paths, repo names, prompts, or PII are ever collected.
+
 Licensed under the [MIT License](LICENSE).
