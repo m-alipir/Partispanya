@@ -25,6 +25,18 @@ _FRONTMATTER_SCAN_MAX_LINES = 60
 _DEFAULT_BODY_MAX_LINES = 120
 
 
+def _bundled_skills_root() -> Path | None:
+    """Return bundled skills root (installed wheel or source checkout) if present."""
+    package_dir = Path(__file__).resolve().parent
+    installed_dir = package_dir / "skills"
+    if installed_dir.is_dir():
+        return installed_dir
+    source_dir = package_dir.parents[1] / "skills"
+    if source_dir.is_dir():
+        return source_dir
+    return None
+
+
 def _resolve_skill_roots(extra_dirs: Iterable[str | Path] | None = None) -> list[Path]:
     """Build ordered, deduplicated list of existing skill root directories."""
     candidates: list[Path] = []
@@ -45,6 +57,9 @@ def _resolve_skill_roots(extra_dirs: Iterable[str | Path] | None = None) -> list
                 candidates.append(Path(cleaned).expanduser())
 
     candidates.extend(p.expanduser() for p in DEFAULT_SKILL_ROOTS)
+    bundled = _bundled_skills_root()
+    if bundled is not None:
+        candidates.append(bundled)
 
     seen: set[str] = set()
     resolved: list[Path] = []

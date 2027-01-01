@@ -160,7 +160,7 @@ def test_drift_check_detects_all_issue_types(
     hub_dir = proj / PROJECT_HUB_DIR
     hub_dir.mkdir(parents=True)
     # Missing required fields (partispanya_version, preset, session_start_mode, role_policies)
-    (hub_dir / MANIFEST_FILENAME).write_text(json.dumps({"schema_version": 1}), encoding="utf-8")
+    (hub_dir / MANIFEST_FILENAME).write_text(json.dumps({"schema_version": 1, "tier": "large"}), encoding="utf-8")
     # Missing STATE.md and missing graphify-out/graph.json
     hooks_bad = _write_codex_hooks(tmp_path / "codex_bad" / "hooks.json", "Bash|shell|exec")
 
@@ -199,11 +199,26 @@ def test_session_start_briefing_and_codex_hook_emit_drift_nudge(
     tmp_path: Path,
 ) -> None:
     proj = _make_healthy_project(tmp_path / "ss_proj", with_graphify=False)
-    # Python SessionStart briefing emits drift nudge (graphify missing)
+    # Small tier should NOT emit graphify missing drift or advisory
+    small_brief = build_session_start_briefing(proj)
+    assert "graphify missing" not in small_brief
+    assert "Graphify Advisory" not in small_brief
+
+    # Promote to large tier -> emits Graphify Advisory + user-confirmation prompt
+    manifest_path = proj / PROJECT_HUB_DIR / MANIFEST_FILENAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["tier"] = "large"
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    # Clear drift cache so tier change is evaluated fresh
+    drift_cache = isolated_hub_home / DRIFT_CHECK_FILENAME
+    if drift_cache.is_file():
+        drift_cache.unlink()
+
     brief = build_session_start_briefing(proj)
     assert "⚠️ Partispanya drift:" in brief
     assert "graphify missing" in brief
-    assert "hub upgrade --all" in brief
+    assert "Graphify Advisory (large project" in brief
+    assert "Ask the user first" in brief
 
     # Make healthy and verify Node codex-session-start.mjs emits nothing when healthy
     out_dir = proj / "graphify-out"

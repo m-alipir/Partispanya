@@ -127,6 +127,7 @@ def init_task_board(
                 acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
                 depends_on_json TEXT NOT NULL DEFAULT '[]',
                 target_files_json TEXT NOT NULL DEFAULT '[]',
+                exclude_paths_json TEXT NOT NULL DEFAULT '[]',
                 lease_owner TEXT,
                 lease_epoch INTEGER NOT NULL DEFAULT 0,
                 lease_expires_at REAL,
@@ -138,6 +139,13 @@ def init_task_board(
             )
             """
         )
+        existing_cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()
+        }
+        if "exclude_paths_json" not in existing_cols:
+            conn.execute(
+                "ALTER TABLE tasks ADD COLUMN exclude_paths_json TEXT NOT NULL DEFAULT '[]'"
+            )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS findings (
@@ -190,6 +198,8 @@ def init_task_board(
 
 
 def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
+    keys = row.keys()
+    raw_exclude = row["exclude_paths_json"] if "exclude_paths_json" in keys else "[]"
     return {
         "id": row["id"],
         "title": row["title"],
@@ -198,6 +208,7 @@ def _row_to_task(row: sqlite3.Row) -> dict[str, Any]:
         "acceptance_criteria": json.loads(row["acceptance_criteria_json"] or "[]"),
         "depends_on": json.loads(row["depends_on_json"] or "[]"),
         "target_files": json.loads(row["target_files_json"] or "[]"),
+        "exclude_paths": json.loads(raw_exclude or "[]"),
         "lease_owner": row["lease_owner"],
         "lease_epoch": row["lease_epoch"],
         "lease_expires_at": row["lease_expires_at"],
@@ -218,6 +229,7 @@ def create_task(
     acceptance_criteria: Iterable[str] | None = None,
     depends_on: Iterable[str] | None = None,
     target_files: Iterable[str] | None = None,
+    exclude_paths: Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Insert a new ready task into the SQLite board."""
     clean_title = str(title or "").strip()
@@ -234,9 +246,9 @@ def create_task(
             """
             INSERT INTO tasks (
                 id, title, status, priority,
-                acceptance_criteria_json, depends_on_json, target_files_json,
+                acceptance_criteria_json, depends_on_json, target_files_json, exclude_paths_json,
                 created_at, updated_at
-            ) VALUES (?, ?, 'ready', ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, 'ready', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 tid,
@@ -245,6 +257,7 @@ def create_task(
                 json.dumps([str(x).strip() for x in (acceptance_criteria or []) if str(x).strip()]),
                 json.dumps([str(x).strip() for x in (depends_on or []) if str(x).strip()]),
                 json.dumps([str(x).strip() for x in (target_files or []) if str(x).strip()]),
+                json.dumps([str(x).strip() for x in (exclude_paths or []) if str(x).strip()]),
                 now,
                 now,
             ),
@@ -557,9 +570,12 @@ def render_tasks_md_from_board(root: str | Path | None = None) -> Path:
     )
     lines.append("\n## Ready")
     ready = [t for t in tasks if t["status"] == "ready"]
-    lines.extend(
-        [f"- [ ] `{t['id']}` {t['title']} (p={t['priority']})" for t in ready] or ["- (none)"]
-    )
+    ready_lines: list[str] = []
+    for t in ready:
+        skip = t.get("exclude_paths") or []
+        skip_suffix = f" | skip={', '.join(skip[:3])}" if skip else ""
+        ready_lines.append(f"- [ ] `{t['id']}` {t['title']} (p={t['priority']}{skip_suffix})")
+    lines.extend(ready_lines or ["- (none)"])
     lines.append("\n## Completed")
     done = [t for t in tasks if t["status"] == "done"]
     lines.extend(

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
+import locale
 import os
+import sys
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -449,6 +452,49 @@ def get_global_config_path() -> Path:
     return get_hub_home() / GLOBAL_CONFIG_FILENAME
 
 
+SUPPORTED_LANGUAGES: tuple[str, ...] = ("en", "tr")
+VALID_LANGUAGE_SETTINGS: tuple[str, ...] = ("auto", "en", "tr")
+
+
+def _is_turkish_locale_tag(value: str | None) -> bool:
+    if not value:
+        return False
+    norm = str(value).strip().lower().replace("-", "_")
+    return norm == "tr" or norm.startswith("tr_") or "turkish" in norm or "türkçe" in norm
+
+
+def detect_system_language() -> str:
+    """Detect OS UI language: returns 'tr' if Turkish, otherwise 'en'."""
+    for env_key in ("PARTISPANYA_LANG", "AGENT_HUB_LANG"):
+        override = (os.environ.get(env_key) or "").strip().lower()
+        if override in SUPPORTED_LANGUAGES:
+            return override
+
+    for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            return "tr" if _is_turkish_locale_tag(env_val) else "en"
+
+    if sys.platform == "win32":
+        try:
+            lcid = int(ctypes.windll.kernel32.GetUserDefaultUILanguage())
+            # Primary language ID for Turkish is 0x1F (31)
+            if (lcid & 0x3FF) == 0x1F:
+                return "tr"
+            if lcid > 0:
+                return "en"
+        except Exception:
+            pass
+
+    try:
+        loc, _enc = locale.getlocale()
+        if _is_turkish_locale_tag(loc):
+            return "tr"
+    except Exception:
+        pass
+    return "en"
+
+
 def _default_global_config() -> dict[str, Any]:
     mode = "global_prompt"
     meta = INSTALL_MODE_DEFAULTS[mode]
@@ -457,6 +503,7 @@ def _default_global_config() -> dict[str, Any]:
         "install_mode": mode,
         "prompt_uninitialized": bool(meta["prompt_uninitialized"]),
         "default_scope": str(meta["default_scope"]),
+        "language": "auto",
         "ignored_projects": [],
     }
 
@@ -473,6 +520,10 @@ def _normalize_global_config(raw: Any) -> dict[str, Any]:
     default_scope = str(raw.get("default_scope", meta["default_scope"])).strip().lower()
     if default_scope not in {"local_only", "shared"}:
         default_scope = str(meta["default_scope"])
+
+    language = str(raw.get("language", base["language"])).strip().lower()
+    if language not in VALID_LANGUAGE_SETTINGS:
+        language = "auto"
 
     raw_ignored = raw.get("ignored_projects")
     ignored: list[str] = []
@@ -491,6 +542,7 @@ def _normalize_global_config(raw: Any) -> dict[str, Any]:
         "install_mode": mode,
         "prompt_uninitialized": bool(raw.get("prompt_uninitialized", meta["prompt_uninitialized"])),
         "default_scope": default_scope,
+        "language": language,
         "ignored_projects": ignored,
     }
     if isinstance(raw.get("updated_at"), str):
@@ -541,6 +593,27 @@ def set_install_mode(mode: str) -> dict[str, Any]:
     cfg["prompt_uninitialized"] = bool(meta["prompt_uninitialized"])
     cfg["default_scope"] = str(meta["default_scope"])
     return save_global_config(cfg)
+
+
+def set_language(language: str) -> dict[str, Any]:
+    """Persist UI/CLI language preference ('auto', 'en', or 'tr') in global.json."""
+    lang_key = str(language).strip().lower()
+    if lang_key not in VALID_LANGUAGE_SETTINGS:
+        raise ValueError(
+            f"Unsupported language: {language!r}. Expected one of {list(VALID_LANGUAGE_SETTINGS)}."
+        )
+    cfg = load_global_config()
+    cfg["language"] = lang_key
+    return save_global_config(cfg)
+
+
+def get_effective_language(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve effective language ('en' or 'tr') from global config or system locale."""
+    loaded = cfg if isinstance(cfg, dict) else load_global_config()
+    pref = str(loaded.get("language", "auto")).strip().lower()
+    if pref in SUPPORTED_LANGUAGES:
+        return pref
+    return detect_system_language()
 
 
 def ignore_project(root: str | Path) -> dict[str, Any]:

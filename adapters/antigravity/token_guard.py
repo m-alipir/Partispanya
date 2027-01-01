@@ -29,6 +29,36 @@ BINARY_EXTS = frozenset({
     ".mp4", ".webm", ".mkv", ".mov", ".zip", ".bin",
 })
 
+ORCHESTRATOR_IMAGE_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".heif", ".bmp", ".ico",
+})
+ORCHESTRATOR_MD_EXTS = frozenset({".md", ".markdown"})
+ORCHESTRATOR_DENIED_READ_EXTS = frozenset({
+    ".pdf", ".txt", ".log", ".jsonl", ".ndjson",
+    ".csv", ".tsv", ".xml", ".sql", ".har", ".dump", ".out",
+})
+ORCHESTRATOR_STRUCTURED_DATA_EXTS = frozenset({".json", ".yaml", ".yml"})
+ORCHESTRATOR_MD_MAX_BYTES = 48 * 1024  # ~12k tokens
+ORCHESTRATOR_MD_MAX_LINES = 1000
+ORCHESTRATOR_STRUCTURED_MAX_BYTES = 24 * 1024  # ~6k tokens
+ORCHESTRATOR_MD_SAMPLE_BYTES = 12 * 1024
+ORCHESTRATOR_MD_LOG_NAME_RE = re.compile(
+    r"(?:^|[._-])(?:log|logs|transcript|dump|stdout|stderr)\.(?:md|markdown)$",
+    re.I,
+)
+ORCHESTRATOR_MD_LOG_LINE_RE = re.compile(
+    r"^(?:\s*\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"|\s*\d{2}:\d{2}:\d{2}[.,]\d{3}"
+    r"|\s*(?:\[(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|CRITICAL)\]|(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|CRITICAL)\s*[:|\-\]])"
+    r"|\s*\{[^\r\n]*\"(?:ts|timestamp|level|msg|message|event|logger|tool|decision)\"\s*:"
+    r"|\s*(?:Traceback \(most recent call last\):|File \".*\", line \d+|at\s+\S+\s+\([^)]+:\d+:\d+\)|FAILED\s+\S+::))",
+    re.I,
+)
+ORCHESTRATOR_CORE_MD_RE = re.compile(
+    r"(?:^|[\\/])(?:\.agent-hub[\\/](?:STATE|arch|lessons)\.md|HANDOFF\.md)$",
+    re.I,
+)
+
 PLUGIN_CACHE_RE = re.compile(r"(?:^|[\s\"'\\/])\.codex[\\/]plugins[\\/]cache(?=$|[\s\"'\\/])", re.I)
 READ_CMD_RE = re.compile(r"^(?:get-content|gc|type|cat)(?=\s|$)", re.I)
 MULTI_PATH_COMMA_RE = re.compile(r"^(?:get-content|gc)\s+(?:(?:-path|-literalpath)\s+)?[^\s|\-]+,", re.I)
@@ -865,12 +895,144 @@ def _evaluate_orchestrator_lock(
     return ("allow", None, None)
 
 
+def _is_log_like_markdown(resolved: Path) -> tuple[bool, str]:
+    """Fast heuristic (<5ms) to block log/dump files disguised as .md."""
+    if ORCHESTRATOR_MD_LOG_NAME_RE.search(resolved.name):
+        return (True, f"filename '{resolved.name}' matches log/dump pattern")
+    try:
+        with resolved.open("rb") as fh:
+            sample = fh.read(ORCHESTRATOR_MD_SAMPLE_BYTES)
+    except OSError:
+        return (False, "")
+
+    text = sample.decode("utf-8", errors="replace")
+    non_empty = [ln for ln in text.splitlines() if ln.strip()][:80]
+    if not non_empty:
+        return (False, "")
+
+    max_len = max(len(ln) for ln in non_empty)
+    if max_len > 4000:
+        return (True, f"contains single oversized line ({max_len} chars, dump/minified)")
+
+    if len(non_empty) >= 3:
+        avg_len = sum(len(ln) for ln in non_empty) / len(non_empty)
+        if avg_len > 600:
+            return (True, f"average line length too high ({int(avg_len)} chars, dump/minified)")
+
+    if len(non_empty) >= 8:
+        log_hits = sum(1 for ln in non_empty if ORCHESTRATOR_MD_LOG_LINE_RE.match(ln))
+        ratio = log_hits / len(non_empty)
+        if ratio >= 0.35:
+            return (
+                True,
+                f"content looks like a log/dump ({log_hits}/{len(non_empty)} sampled lines match log/trace/JSONL patterns)",
+            )
+
+    return (False, "")
+
+
+def _evaluate_orchestrator_read_policy(
+    target_path: str,
+    cwd: str,
+    model: str,
+    *,
+    is_managed: bool = True,
+    strict_orchestrator_lock: bool = True,
+    manifest: dict | None = None,
+) -> tuple[str, str | None, str | None]:
+    """Restricts orchestrator direct file reads to images and bounded, non-log Markdown."""
+    if (
+        not is_managed
+        or not strict_orchestrator_lock
+        or not _is_orchestrator_model(model)
+        or not target_path
+        or "*" in target_path
+        or "?" in target_path
+    ):
+        return ("allow", None, None)
+
+    p = Path(target_path)
+    resolved = p if p.is_absolute() else (Path(cwd) / p)
+    ext = resolved.suffix.lower()
+
+    if ext in ORCHESTRATOR_IMAGE_EXTS:
+        return ("allow", None, None)
+
+    if ext in ORCHESTRATOR_DENIED_READ_EXTS:
+        return (
+            "deny",
+            "orchestrator-read-policy",
+            f"Blocked by orchestrator-read-policy: active orchestrator '{model}' cannot directly read '{ext}' file '{resolved.name}'. Delegate extraction/indexing to a Worker (Luna/Flash) and consume a concise summary.",
+        )
+
+    if ext in ORCHESTRATOR_STRUCTURED_DATA_EXTS:
+        try:
+            st = resolved.stat()
+            if resolved.is_file() and st.st_size > ORCHESTRATOR_STRUCTURED_MAX_BYTES:
+                kb = round(st.st_size / 1024, 1)
+                return (
+                    "deny",
+                    "orchestrator-read-policy",
+                    f"Blocked by orchestrator-read-policy: structured data file '{resolved.name}' ({kb}KB > {ORCHESTRATOR_STRUCTURED_MAX_BYTES // 1024}KB) is too large for orchestrator direct read. Delegate to a Worker (Luna/Flash).",
+                )
+        except OSError:
+            pass
+        return ("allow", None, None)
+
+    if ext in ORCHESTRATOR_MD_EXTS:
+        if ORCHESTRATOR_CORE_MD_RE.search(str(resolved)):
+            return ("allow", None, None)
+
+        max_md_bytes = ORCHESTRATOR_MD_MAX_BYTES
+        max_md_lines = ORCHESTRATOR_MD_MAX_LINES
+        if isinstance(manifest, dict):
+            orch_cfg = (manifest.get("role_policies") or {}).get("orchestrator")
+            if isinstance(orch_cfg, dict):
+                cfg_bytes = _parse_positive_int(orch_cfg.get("max_md_bytes"))
+                cfg_lines = _parse_positive_int(orch_cfg.get("max_md_lines"))
+                if cfg_bytes:
+                    max_md_bytes = cfg_bytes
+                if cfg_lines:
+                    max_md_lines = cfg_lines
+
+        try:
+            st = resolved.stat()
+            if resolved.is_file():
+                if st.st_size > max_md_bytes:
+                    kb = round(st.st_size / 1024, 1)
+                    return (
+                        "deny",
+                        "orchestrator-read-policy",
+                        f"Blocked by orchestrator-read-policy: Markdown file '{resolved.name}' ({kb}KB > {max_md_bytes // 1024}KB limit) is too large for orchestrator direct read. Delegate indexing/summarization to a Worker (Luna/Flash).",
+                    )
+                is_log, log_reason = _is_log_like_markdown(resolved)
+                if is_log:
+                    return (
+                        "deny",
+                        "orchestrator-read-policy",
+                        f"Blocked by orchestrator-read-policy: Markdown file '{resolved.name}' rejected ({log_reason}). Do not bypass log/dump restrictions via .md; delegate to a Worker (Luna/Flash).",
+                    )
+                line_count = resolved.read_bytes().count(b"\n") + 1
+                if line_count > max_md_lines:
+                    return (
+                        "deny",
+                        "orchestrator-read-policy",
+                        f"Blocked by orchestrator-read-policy: Markdown file '{resolved.name}' ({line_count} lines > {max_md_lines} line limit) is too long for orchestrator direct read. Delegate to a Worker (Luna/Flash).",
+                    )
+        except OSError:
+            pass
+        return ("allow", None, None)
+
+    return ("allow", None, None)
+
+
 def _evaluate_command(
     command: str,
     cwd: str,
     model: str = "",
     is_managed: bool = True,
     strict_orchestrator_lock: bool | None = None,
+    manifest: dict | None = None,
 ) -> tuple[str, str | None, str | None]:
     """Returns (decision, rule, reason)."""
     if not command.strip():
@@ -882,8 +1044,9 @@ def _evaluate_command(
 
     if strict_orchestrator_lock is None:
         if is_managed:
-            pr = _find_project_root(cwd)
-            manifest = _read_json_safe(pr / ".agent-hub" / "manifest.json") if pr else {}
+            if manifest is None:
+                pr = _find_project_root(cwd)
+                manifest = _read_json_safe(pr / ".agent-hub" / "manifest.json") if pr else {}
             strict_lock = _is_orchestrator_lock_enabled(manifest)
         else:
             strict_lock = True
@@ -947,10 +1110,21 @@ def _evaluate_command(
             downstream = [_strip_quoted(s) for s in stages[idx + 1 :]]
 
             if READ_CMD_RE.search(stage_stripped):
+                target = _extract_read_target(stage)
+                if target:
+                    rp_decision, rp_rule, rp_reason = _evaluate_orchestrator_read_policy(
+                        target,
+                        cwd,
+                        model,
+                        is_managed=is_managed,
+                        strict_orchestrator_lock=strict_lock,
+                        manifest=manifest,
+                    )
+                    if rp_decision == "deny":
+                        return (rp_decision, rp_rule, rp_reason)
                 has_inline = bool(LINE_LIMIT_INLINE_RE.search(stage_stripped))
                 has_pipe = any(LINE_LIMIT_PIPE_RE.search(d) for d in downstream)
                 if not has_inline and not has_pipe:
-                    target = _extract_read_target(stage)
                     if _is_large_file(target, cwd):
                         return (
                             "deny",
@@ -1089,11 +1263,30 @@ def _evaluate_subagent_reuse(args: dict, payload: dict, cwd: str) -> tuple[str, 
     return ("allow", None, None)
 
 
-def _evaluate_read_file(args: dict, cwd: str) -> dict:
+def _evaluate_read_file(
+    args: dict,
+    cwd: str,
+    *,
+    model: str = "",
+    is_managed: bool = False,
+    strict_orchestrator_lock: bool = True,
+    manifest: dict | None = None,
+) -> dict:
     """Returns a valid protojson PreToolUse result dict for read_file."""
-    raw_path = args.get("Path")
+    raw_path = args.get("Path") or args.get("TargetFile") or args.get("file_path")
     if not isinstance(raw_path, str) or not raw_path.strip():
         return {"decision": "allow"}
+
+    rp_decision, rp_rule, rp_reason = _evaluate_orchestrator_read_policy(
+        raw_path,
+        cwd,
+        model,
+        is_managed=is_managed,
+        strict_orchestrator_lock=strict_orchestrator_lock,
+        manifest=manifest,
+    )
+    if rp_decision == "deny":
+        return {"decision": "deny", "reason": rp_reason, "_rule": rp_rule}
 
     start_line = args.get("StartLine")
     end_line = args.get("EndLine")
@@ -1102,7 +1295,16 @@ def _evaluate_read_file(args: dict, cwd: str) -> dict:
 
     p = Path(raw_path)
     resolved = p if p.is_absolute() else (Path(cwd) / p)
-    if resolved.suffix.lower() in BINARY_EXTS:
+    ext = resolved.suffix.lower()
+    if ext in BINARY_EXTS:
+        return {"decision": "allow"}
+    # Orchestrator reading a policy-approved Markdown doc (<= 48KB, non-log): allow full read without 120-line truncation.
+    if (
+        is_managed
+        and strict_orchestrator_lock
+        and _is_orchestrator_model(model)
+        and ext in ORCHESTRATOR_MD_EXTS
+    ):
         return {"decision": "allow"}
 
     try:
@@ -1924,14 +2126,25 @@ def main() -> None:
             model=active_model,
             is_managed=is_managed,
             strict_orchestrator_lock=strict_orchestrator_lock,
+            manifest=manifest_data,
         )
         result = {"decision": decision}
         if reason:
             result["reason"] = reason
-    elif tool_name == "read_file":
+    elif tool_name.lower() in READ_ONLY_TOOL_NAMES:
         target_summary = target_path[:MAX_LOG_LEN]
-        result = _evaluate_read_file(args, cwd)
-        if "overwrite" in result:
+        result = _evaluate_read_file(
+            args,
+            cwd,
+            model=active_model,
+            is_managed=is_managed,
+            strict_orchestrator_lock=strict_orchestrator_lock,
+            manifest=manifest_data,
+        )
+        internal_rule = result.pop("_rule", None)
+        if internal_rule:
+            rule = internal_rule
+        elif "overwrite" in result:
             rule = "read-file-overwrite-cap"
     elif _is_send_message_tool(tool_name):
         target_summary = _extract_subagent_recipient(args)[:MAX_LOG_LEN]

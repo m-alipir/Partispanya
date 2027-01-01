@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 const ARCH_HEAD_LINES = 18;
-const PARTISPANYA_VERSION = "0.3.7";
+const PARTISPANYA_VERSION = "0.4.1";
 const DRIFT_CHECK_TTL_SECONDS = 24 * 60 * 60;
 const SOURCE_EXTENSIONS = new Set([
   ".py",
@@ -473,6 +473,38 @@ function hasCodexJsMatcherIssue() {
   return !hasJs;
 }
 
+function buildGraphifyAdvisory(projectRoot, manifestJson) {
+  if (!manifestJson || manifestJson.graphify_opt_out === true) return "";
+  const projectTier = String(manifestJson.tier || "small").trim().toLowerCase();
+  if (projectTier !== "medium" && projectTier !== "large") return "";
+  const graphOutOverride = (process.env.GRAPHIFY_OUT || "").trim();
+  const graphDir = graphOutOverride
+    ? path.isAbsolute(graphOutOverride)
+      ? graphOutOverride
+      : path.join(projectRoot, graphOutOverride)
+    : path.join(projectRoot, "graphify-out");
+  const graphPath = path.join(graphDir, "graph.json");
+  try {
+    if (fs.existsSync(graphPath) && fs.statSync(graphPath).isFile()) {
+      return "";
+    }
+  } catch {
+    // treat as missing
+  }
+  if (projectTier === "large") {
+    return (
+      "## Graphify Advisory (large project — strongly recommended)\n" +
+      "- `graphify-out/graph.json` is missing in this large project. Graphify is strongly recommended for low-token architecture navigation.\n" +
+      '- Ask the user first before installing or indexing: "This is a large project without Graphify — should I install/build Graphify (`graphify-out/graph.json`) now, or set `graphify_opt_out: true` in `.agent-hub/manifest.json`?"'
+    );
+  }
+  return (
+    "## Graphify Advisory (medium project)\n" +
+    "- `graphify-out/graph.json` is not set up yet. If this codebase has multiple interconnected modules, Graphify can reduce exploration tokens.\n" +
+    '- Ask the user before installing or indexing: "Would you like me to set up Graphify for this project, or skip it (`graphify_opt_out: true`)?"'
+  );
+}
+
 function checkProjectDrift(projectRoot, manifestJson, hasStateMd) {
   const nowSec = Date.now() / 1000;
   const manifestVer =
@@ -495,7 +527,7 @@ function checkProjectDrift(projectRoot, manifestJson, hasStateMd) {
   const versionMatches = Boolean(manifestVer && manifestVer === PARTISPANYA_VERSION);
   const withinTtl = lastChecked !== null && nowSec - lastChecked >= 0 && nowSec - lastChecked < DRIFT_CHECK_TTL_SECONDS;
   if (versionMatches && withinTtl) {
-    return { checked: false, issues: [], nudge: "" };
+    return { checked: false, issues: [], nudge: "", graphifyAdvisory: buildGraphifyAdvisory(projectRoot, manifestJson) };
   }
 
   const issues = [];
@@ -556,14 +588,37 @@ function checkProjectDrift(projectRoot, manifestJson, hasStateMd) {
       : path.join(projectRoot, graphOutOverride)
     : path.join(projectRoot, "graphify-out");
   const graphPath = path.join(graphDir, "graph.json");
+  const projectTier = String(manifestJson?.tier || "small").trim().toLowerCase();
+  const graphifyOptOut = manifestJson?.graphify_opt_out === true;
+  let hasGraph = false;
   try {
-    if (!fs.existsSync(graphPath) || !fs.statSync(graphPath).isFile()) {
+    if (fs.existsSync(graphPath) && fs.statSync(graphPath).isFile()) {
+      hasGraph = true;
+      if (isGraphifyStale(projectRoot, fs.statSync(graphPath).mtimeMs)) {
+        issues.push("graphify stale");
+      }
+    } else if ((projectTier === "medium" || projectTier === "large") && !graphifyOptOut) {
       issues.push("graphify missing");
-    } else if (isGraphifyStale(projectRoot, fs.statSync(graphPath).mtimeMs)) {
-      issues.push("graphify stale");
     }
   } catch {
-    issues.push("graphify missing");
+    if ((projectTier === "medium" || projectTier === "large") && !graphifyOptOut) {
+      issues.push("graphify missing");
+    }
+  }
+
+  let graphifyAdvisory = "";
+  if (!hasGraph && !graphifyOptOut) {
+    if (projectTier === "large") {
+      graphifyAdvisory =
+        "## Graphify Advisory (large project — strongly recommended)\n" +
+        "- `graphify-out/graph.json` is missing in this large project. Graphify is strongly recommended for low-token architecture navigation.\n" +
+        '- Ask the user first before installing or indexing: "This is a large project without Graphify — should I install/build Graphify (`graphify-out/graph.json`) now, or set `graphify_opt_out: true` in `.agent-hub/manifest.json`?"';
+    } else if (projectTier === "medium") {
+      graphifyAdvisory =
+        "## Graphify Advisory (medium project)\n" +
+        "- `graphify-out/graph.json` is not set up yet. If this codebase has multiple interconnected modules, Graphify can reduce exploration tokens.\n" +
+        '- Ask the user before installing or indexing: "Would you like me to set up Graphify for this project, or skip it (`graphify_opt_out: true`)?"';
+    }
   }
 
   if (!hasStateMd) {
@@ -591,11 +646,13 @@ function checkProjectDrift(projectRoot, manifestJson, hasStateMd) {
     // Drift cache persistence must never break session start.
   }
 
-  const nudge =
-    issues.length > 0
-      ? `\u26a0\ufe0f Partispanya drift: ${issues.join(", ")} \u2014 run 'hub upgrade --all'`
-      : "";
-  return { checked: true, issues, nudge };
+  let nudge = "";
+  if (issues.length === 1 && issues[0] === "graphify missing") {
+    nudge = "\u26a0\ufe0f Partispanya drift: graphify missing \u2014 ask the user before setting up Graphify";
+  } else if (issues.length > 0) {
+    nudge = `\u26a0\ufe0f Partispanya drift: ${issues.join(", ")} \u2014 run 'hub upgrade --all'`;
+  }
+  return { checked: true, issues, nudge, graphifyAdvisory };
 }
 
 async function main() {
@@ -751,6 +808,9 @@ async function main() {
   }
   if (drift.nudge) {
     sections.push(drift.nudge);
+  }
+  if (drift.graphifyAdvisory) {
+    sections.push(drift.graphifyAdvisory);
   }
   const additionalContext = sections.join("\n\n");
 

@@ -65,6 +65,9 @@ class CacheEntry:
 
 _INITIALIZED_CACHE_DBS: set[str] = set()
 
+LARGE_FILE_STREAM_THRESHOLD_BYTES = 5 * 1024 * 1024  # 5 MiB
+_TAIL_CHUNK_BYTES = 65_536  # 64 KiB
+
 
 class ReadCache:
     """SQLite-backed per-session file read cache (WAL mode, TTL expiry)."""
@@ -326,6 +329,85 @@ def invalidate_on_compact(
         )
 
 
+def _read_tail_lines_bounded(
+    file_path: Path,
+    tail_count: int,
+    chunk_bytes: int = _TAIL_CHUNK_BYTES,
+) -> tuple[list[str], int, bool]:
+    """Read the last ``tail_count`` lines by seeking backward in fixed-size chunks.
+
+    Avoids loading huge files into RAM (bounded memory even on multi-GB logs).
+    Returns ``(lines, file_size, truncated_head)``.
+    """
+    if tail_count <= 0:
+        return [], file_path.stat().st_size, True
+    step = max(4096, int(chunk_bytes))
+    with file_path.open("rb") as fh:
+        fh.seek(0, 2)
+        file_size = fh.tell()
+        if file_size == 0:
+            return [], 0, False
+
+        pos = file_size
+        chunks: list[bytes] = []
+        newlines_seen = 0
+        # Need tail_count + 1 newlines to be sure the first kept line is complete
+        # (plus 1 if the file ends with a trailing newline).
+        target_newlines = tail_count + 2
+        while pos > 0 and newlines_seen < target_newlines:
+            read_len = min(step, pos)
+            pos -= read_len
+            fh.seek(pos)
+            block = fh.read(read_len)
+            chunks.append(block)
+            newlines_seen += block.count(b"\n")
+
+    truncated_head = pos > 0
+    chunks.reverse()
+    raw_bytes = b"".join(chunks)
+    if truncated_head:
+        # Drop any partial first line split across the chunk boundary.
+        nl_idx = raw_bytes.find(b"\n")
+        if nl_idx != -1:
+            raw_bytes = raw_bytes[nl_idx + 1 :]
+    text = raw_bytes.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    if len(all_lines) > tail_count:
+        all_lines = all_lines[-tail_count:]
+        truncated_head = True
+    return all_lines, file_size, truncated_head
+
+
+def _read_range_bounded(
+    file_path: Path,
+    start_line: int,
+    max_lines: int,
+    end_line: int | None = None,
+) -> tuple[list[str], bool]:
+    """Stream lines ``[start_line .. stop_line]`` without loading the entire file.
+
+    Returns ``(lines, has_more)``.
+    """
+    eff_start = max(1, int(start_line))
+    cap_end = eff_start + max(1, int(max_lines)) - 1
+    if end_line is not None:
+        stop_line = min(max(eff_start, int(end_line)), cap_end)
+    else:
+        stop_line = cap_end
+
+    collected: list[str] = []
+    has_more = False
+    with file_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for lineno, raw_line in enumerate(fh, start=1):
+            if lineno < eff_start:
+                continue
+            if lineno > stop_line:
+                has_more = True
+                break
+            collected.append(raw_line.rstrip("\r\n"))
+    return collected, has_more
+
+
 def _format_binary_summary(file_path: Path) -> tuple[str, int]:
     stat = file_path.stat()
     size = stat.st_size
@@ -434,6 +516,59 @@ def hub_read_file(
             "text": summary,
             "raw_chars": raw_size,
             "returned_chars": len(summary),
+            "cache_hit": False,
+            "ref_id": None,
+            "tier": tier,
+        }
+
+    file_size = file_path.stat().st_size
+
+    # Negative start_line requests bounded tail reading (constant memory even on huge files).
+    if start_line is not None and int(start_line) < 0:
+        req_tail = abs(int(start_line))
+        eff_tail = req_tail if force_full else min(req_tail, max_lines)
+        tail_lines, _, truncated_head = _read_tail_lines_bounded(file_path, eff_tail)
+        body = "\n".join(tail_lines)
+        if truncated_head or (not force_full and req_tail > max_lines):
+            notice = (
+                f"[TAIL_READ: showing last {len(tail_lines)} lines of {file_size} bytes"
+                + (f" (capped to tier max_lines={max_lines})" if (not force_full and req_tail > max_lines) else "")
+                + "]"
+            )
+            text = f"{notice}\n{body}" if body else notice
+        else:
+            text = body
+        return {
+            "text": text,
+            "raw_chars": file_size,
+            "returned_chars": len(text),
+            "cache_hit": False,
+            "ref_id": None,
+            "tier": tier,
+        }
+
+    # Bounded streaming path for very large text/log files to prevent RAM/SQLite bloat.
+    if not force_full and file_size > LARGE_FILE_STREAM_THRESHOLD_BYTES:
+        eff_start = max(1, int(start_line) if start_line is not None else 1)
+        eff_end = int(end_line) if end_line is not None else None
+        shown_lines, has_more = _read_range_bounded(
+            file_path, start_line=eff_start, max_lines=max_lines, end_line=eff_end
+        )
+        body = "\n".join(shown_lines)
+        last_shown = eff_start + len(shown_lines) - 1 if shown_lines else eff_start
+        if has_more or not shown_lines:
+            next_start = last_shown + 1
+            notice = (
+                f"[LARGE_FILE_STREAMED: showing lines {eff_start}-{last_shown} of {file_size} bytes — "
+                f"pass start_line={next_start} for next window or start_line=-{max_lines} for tail]"
+            )
+            text = f"{body}\n{notice}" if body else notice
+        else:
+            text = body
+        return {
+            "text": text,
+            "raw_chars": file_size,
+            "returned_chars": len(text),
             "cache_hit": False,
             "ref_id": None,
             "tier": tier,

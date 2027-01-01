@@ -20,9 +20,11 @@ from agent_hub.config import (
     MANIFEST_FILENAME,
     PROJECT_HUB_DIR,
     TIER_PRESETS,
+    VALID_LANGUAGE_SETTINGS,
     RoleValue,
     detect_project_tier,
     format_role_value,
+    get_effective_language,
     get_hooks_log_path,
     get_hub_home,
     get_project_roles,
@@ -33,6 +35,7 @@ from agent_hub.config import (
     load_project_config,
     normalize_role_value,
     set_install_mode,
+    set_language,
     set_project_max_workers,
     set_project_tier,
     unignore_project,
@@ -162,6 +165,10 @@ def _prompt_choice(
     return True, default_value
 
 
+def _msg(lang: str, en: str, tr: str) -> str:
+    return tr if lang == "tr" else en
+
+
 def _run_role_wizard(
     default_platform: str | None = None,
     ask_skill: bool = True,
@@ -172,6 +179,7 @@ def _run_role_wizard(
     clear_screen: bool = True,
 ) -> tuple[str, dict[str, RoleValue], bool, int | None, bool] | None:
     """Interactive role, skill & worker wizard for `hub init` / `hub init --configure`."""
+    lang = get_effective_language()
     total_steps = 2 + (1 if ask_skill else 0) + (1 if ask_max_workers else 0)
     step_num = 0
     default_plat = default_platform if default_platform in DEFAULT_ROLE_MATRIX else "codex"
@@ -182,8 +190,14 @@ def _run_role_wizard(
     _clear_screen(clear_screen)
     print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
     if existing_installation:
-        print("  Existing Partispanya installation detected (.agent-hub/manifest.json).\n")
-    print("Select target platform:\n")
+        print(
+            _msg(
+                lang,
+                "  Existing Partispanya installation detected (.agent-hub/manifest.json).\n",
+                "  Mevcut Partispanya kurulumu algılandı (.agent-hub/manifest.json).\n",
+            )
+        )
+    print(_msg(lang, "Select target platform:\n", "Hedef platformu seçin:\n"))
     for idx, (_key, label) in enumerate(_PLATFORM_CHOICES, start=1):
         print(f"  {idx}. {label}")
 
@@ -197,11 +211,15 @@ def _run_role_wizard(
         return (
             False,
             None,
-            f"Unrecognized platform {raw.strip()!r}; enter 1-{len(_PLATFORM_CHOICES)} or a platform name.",
+            _msg(
+                lang,
+                f"Unrecognized platform {raw.strip()!r}; enter 1-{len(_PLATFORM_CHOICES)} or a platform name.",
+                f"Geçersiz platform {raw.strip()!r}; 1-{len(_PLATFORM_CHOICES)} arası bir sayı veya platform adı girin.",
+            ),
         )
 
     ok, plat_key = _prompt_choice(
-        "\nChoice [1-4, Enter=1] > ",
+        _msg(lang, "\nChoice [1-4, Enter=1] > ", "\nSeçim [1-4, Enter=1] > "),
         _validate_platform,
         default_value=default_plat,
         fallback_label=default_plat_label,
@@ -218,17 +236,40 @@ def _run_role_wizard(
 
     print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
     if existing_installation:
-        print("  Existing Partispanya installation detected (.agent-hub/manifest.json).")
-        print(f"  Current roles for {plat_label}:\n")
+        print(
+            _msg(
+                lang,
+                "  Existing Partispanya installation detected (.agent-hub/manifest.json).",
+                "  Mevcut Partispanya kurulumu algılandı (.agent-hub/manifest.json).",
+            )
+        )
+        print(
+            _msg(
+                lang,
+                f"  Current roles for {plat_label}:\n",
+                f"  {plat_label} için mevcut roller:\n",
+            )
+        )
     else:
-        print(f"Default roles for {plat_label}:\n")
+        print(
+            _msg(
+                lang,
+                f"Default roles for {plat_label}:\n",
+                f"{plat_label} için varsayılan roller:\n",
+            )
+        )
     print(f"  Orchestrator : {format_role_value(defaults['orchestrator'])}")
     print(f"  Expert       : {format_role_value(defaults['expert'])}")
     print(f"  Worker       : {format_role_value(defaults['worker'])}")
     print()
-    keep_label = "Keep current" if existing_installation else "Default"
+    keep_label = (
+        _msg(lang, "Keep current", "Mevcut ayarları koru")
+        if existing_installation
+        else _msg(lang, "Default", "Varsayılan")
+    )
+    custom_label = _msg(lang, "Custom", "Özel")
     print(f"  1. {keep_label} (Enter)")
-    print("  2. Custom")
+    print(f"  2. {custom_label}")
 
     def _validate_role_mode(raw: str) -> tuple[bool, Any, str]:
         val = raw.strip().lower()
@@ -236,10 +277,18 @@ def _run_role_wizard(
             return True, "default", ""
         if val in {"2", "custom", "c"}:
             return True, "custom", ""
-        return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1 ({keep_label}) or 2 (Custom)."
+        return (
+            False,
+            None,
+            _msg(
+                lang,
+                f"Unrecognized choice {raw.strip()!r}; enter 1 ({keep_label}) or 2 (Custom).",
+                f"Geçersiz seçim {raw.strip()!r}; 1 ({keep_label}) veya 2 ({custom_label}) girin.",
+            ),
+        )
 
     ok, mode_choice = _prompt_choice(
-        "\nChoice [1-2, Enter=1] > ",
+        _msg(lang, "\nChoice [1-2, Enter=1] > ", "\nSeçim [1-2, Enter=1] > "),
         _validate_role_mode,
         default_value="default",
         fallback_label=keep_label,
@@ -250,7 +299,13 @@ def _run_role_wizard(
     selected: dict[str, RoleValue] = dict(defaults)
     kept_existing = mode_choice == "default"
     if mode_choice == "custom":
-        print("\nEnter model name(s) (comma-separated for multi-model) or press Enter to keep current:\n")
+        print(
+            _msg(
+                lang,
+                "\nEnter model name(s) (comma-separated for multi-model) or press Enter to keep current:\n",
+                "\nModel adlarını girin (çoklu model için virgülle ayırın) veya korumak için Enter'a basın:\n",
+            )
+        )
         for role_key, label in (
             ("orchestrator", "Orchestrator"),
             ("expert", "Expert"),
@@ -272,9 +327,15 @@ def _run_role_wizard(
         step_num += 1
         _clear_screen(clear_screen)
         print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
-        print(f"Install multi-agent-orchestration skill for {plat_label}?\n")
-        print("  1. Yes (Enter)")
-        print("  2. No")
+        print(
+            _msg(
+                lang,
+                f"Install multi-agent-orchestration skill for {plat_label}?\n",
+                f"{plat_label} için multi-agent-orchestration skill'i kurulsun mu?\n",
+            )
+        )
+        print(_msg(lang, "  1. Yes (Enter)", "  1. Evet (Enter)"))
+        print(_msg(lang, "  2. No", "  2. Hayır"))
 
         def _validate_skill_choice(raw: str) -> tuple[bool, Any, str]:
             val = raw.strip().lower()
@@ -282,13 +343,21 @@ def _run_role_wizard(
                 return True, True, ""
             if val in {"2", "n", "no", "h", "hayir", "hayır"}:
                 return True, False, ""
-            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1/Y (Yes) or 2/N (No)."
+            return (
+                False,
+                None,
+                _msg(
+                    lang,
+                    f"Unrecognized choice {raw.strip()!r}; enter 1/Y (Yes) or 2/N (No).",
+                    f"Geçersiz seçim {raw.strip()!r}; 1/E (Evet) veya 2/H (Hayır) girin.",
+                ),
+            )
 
         ok, install_skill = _prompt_choice(
-            "\nChoice [1-2, Y/n, Enter=Yes] > ",
+            _msg(lang, "\nChoice [1-2, Y/n, Enter=Yes] > ", "\nSeçim [1-2, E/h, Enter=Evet] > "),
             _validate_skill_choice,
             default_value=True,
-            fallback_label="Yes",
+            fallback_label=_msg(lang, "Yes", "Evet"),
         )
         if not ok:
             return None
@@ -299,7 +368,13 @@ def _run_role_wizard(
         step_num += 1
         _clear_screen(clear_screen)
         print(f"\nPartispanya Init  [{step_num}/{total_steps}]\n")
-        print(f"Max parallel sub-agent workers [1-16] (default: {default_max_workers}):")
+        print(
+            _msg(
+                lang,
+                f"Max parallel sub-agent workers [1-16] (default: {default_max_workers}):",
+                f"Maksimum paralel sub-agent worker sayısı [1-16] (varsayılan: {default_max_workers}):",
+            )
+        )
 
         def _validate_workers(raw: str) -> tuple[bool, Any, str]:
             val = raw.strip()
@@ -308,10 +383,22 @@ def _run_role_wizard(
             try:
                 return True, validate_max_workers(int(val)), ""
             except ValueError as exc:
-                return False, None, f"Invalid max workers ({exc}); enter an integer between 1 and 16."
+                return (
+                    False,
+                    None,
+                    _msg(
+                        lang,
+                        f"Invalid max workers ({exc}); enter an integer between 1 and 16.",
+                        f"Geçersiz worker sayısı ({exc}); 1 ile 16 arasında bir tam sayı girin.",
+                    ),
+                )
 
         ok, chosen_max_workers = _prompt_choice(
-            f"\nChoice [1-16, Enter={default_max_workers}] > ",
+            _msg(
+                lang,
+                f"\nChoice [1-16, Enter={default_max_workers}] > ",
+                f"\nSeçim [1-16, Enter={default_max_workers}] > ",
+            ),
             _validate_workers,
             default_value=None,
             fallback_label=str(default_max_workers),
@@ -763,6 +850,22 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         f"  {'graphify_health':20s}: {gh['status']} "
         f"(nodes={gh['node_count']}, edges={gh['edge_count']}, stale={gh['stale']})"
     )
+    ch = report.get("context_hygiene") or {}
+    if ch:
+        warn_count = len(ch.get("warnings") or [])
+        print(
+            f"  {'context_hygiene':20s}: {ch.get('status', 'OK')} "
+            f"(checked={ch.get('checked_files', 0)}, warnings={warn_count})"
+        )
+        for item in ch.get("warnings") or []:
+            print(f"    - {item['path']}: {item['lines']}/{item['limit']} lines — {item['hint']}")
+    timings = report.get("timings_ms") or {}
+    slowest = report.get("slowest_step") or {}
+    if timings:
+        print(
+            f"  {'diagnostics_time':20s}: {timings.get('total', 0.0)} ms "
+            f"(slowest: {slowest.get('name', 'none')} {slowest.get('duration_ms', 0.0)} ms)"
+        )
 
     print("\nBinaries:")
     for name, info in report["binaries"].items():
@@ -1037,14 +1140,34 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     clear_enabled = interactive and not bool(getattr(args, "no_clear", False))
     no_skill = bool(getattr(args, "no_skill", False))
     no_ui = bool(getattr(args, "no_ui", False))
+    cli_lang = getattr(args, "lang", None)
+    if cli_lang:
+        set_language(cli_lang)
+    lang = get_effective_language()
 
     # Step 1: Install mode
     mode_choices = list(INSTALL_MODES)
     mode_descriptions: dict[str, str] = {
-        "global_prompt": "ask once before enabling in a new repo [Recommended]",
-        "project_only": "only active in repos where you run `hub init`",
-        "global_local_only": "private on your machine — never pushed to teammates",
-        "global_shared": "shared with your team via tracked `.agent-hub/` files",
+        "global_prompt": _msg(
+            lang,
+            "ask once before enabling in a new repo [Recommended]",
+            "yeni bir repoda etkinleştirmeden önce bir kez sor [Önerilen]",
+        ),
+        "project_only": _msg(
+            lang,
+            "only active in repos where you run `hub init`",
+            "yalnızca `hub init` çalıştırılan repolarda aktif",
+        ),
+        "global_local_only": _msg(
+            lang,
+            "private on your machine — never pushed to teammates",
+            "yalnızca senin makinende özel — ekip arkadaşlarına push edilmez",
+        ),
+        "global_shared": _msg(
+            lang,
+            "shared with your team via tracked `.agent-hub/` files",
+            "izlenen `.agent-hub/` dosyaları ile ekiple paylaşılır",
+        ),
     }
     mode_map = {str(idx): name for idx, name in enumerate(mode_choices, start=1)}
     mode_map.update({name: name for name in mode_choices})
@@ -1053,7 +1176,13 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if interactive and not args.mode:
         _clear_screen(clear_enabled)
         print("\nPartispanya Setup  [1/4]\n")
-        print("Where should Partispanya be enabled?\n")
+        print(
+            _msg(
+                lang,
+                "Where should Partispanya be enabled?\n",
+                "Partispanya nerede etkinleştirilsin?\n",
+            )
+        )
         for idx, name in enumerate(mode_choices, start=1):
             desc = mode_descriptions.get(name, "")
             print(f"  {idx}. {name} — {desc}")
@@ -1067,17 +1196,25 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             return (
                 False,
                 None,
-                f"Unrecognized choice {raw.strip()!r}; enter 1-{len(mode_choices)} or a mode name.",
+                _msg(
+                    lang,
+                    f"Unrecognized choice {raw.strip()!r}; enter 1-{len(mode_choices)} or a mode name.",
+                    f"Geçersiz seçim {raw.strip()!r}; 1-{len(mode_choices)} veya bir mod adı girin.",
+                ),
             )
 
         ok, selected_mode = _prompt_choice(
-            f"\nChoice [1-{len(mode_choices)}, Enter=1] > ",
+            _msg(
+                lang,
+                f"\nChoice [1-{len(mode_choices)}, Enter=1] > ",
+                f"\nSeçim [1-{len(mode_choices)}, Enter=1] > ",
+            ),
             _validate_mode,
             default_value=mode_choices[0],
             fallback_label=mode_choices[0],
         )
         if not ok:
-            print("\nSetup cancelled.")
+            print(_msg(lang, "\nSetup cancelled.", "\nKurulum iptal edildi."))
             return 130
 
     # Step 2: Detect available agents
@@ -1101,17 +1238,32 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         if interactive:
             _clear_screen(clear_enabled)
             print("\nPartispanya Setup  [2/4]\n")
-            print("Which AI coding agents should be configured?\n")
+            print(
+                _msg(
+                    lang,
+                    "Which AI coding agents should be configured?\n",
+                    "Hangi AI coding ajanları yapılandırılsın?\n",
+                )
+            )
             for idx, name in enumerate(agent_order, start=1):
                 st = str(agent_probes.get(name, {}).get("status", "UNAVAILABLE")).upper()
-                label = "detected" if st == "AVAILABLE" else "not found"
+                label = (
+                    _msg(lang, "detected", "algılandı")
+                    if st == "AVAILABLE"
+                    else _msg(lang, "not found", "bulunamadı")
+                )
                 print(f"  {idx}. {name} ({label})")
             if detected_agents:
-                prompt_text = f"\nChoice [comma-separated, Enter={','.join(detected_agents)}] > "
+                prompt_text = _msg(
+                    lang,
+                    f"\nChoice [comma-separated, Enter={','.join(detected_agents)}] > ",
+                    f"\nSeçim [virgülle ayrılmış, Enter={','.join(detected_agents)}] > ",
+                )
             else:
-                prompt_text = (
-                    "\nNo agents detected automatically — "
-                    "Choice (comma-separated e.g. codex,claude or Enter for none) > "
+                prompt_text = _msg(
+                    lang,
+                    "\nNo agents detected automatically — Choice (comma-separated e.g. codex,claude or Enter for none) > ",
+                    "\nOtomatik ajan algılanmadı — Seçim (virgülle örn. codex,claude veya boş bırakmak için Enter) > ",
                 )
 
             def _validate_agents(raw: str) -> tuple[bool, Any, str]:
@@ -1131,7 +1283,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
                 fallback_label=",".join(detected_agents) if detected_agents else "none",
             )
             if not ok:
-                print("\nSetup cancelled.")
+                print(_msg(lang, "\nSetup cancelled.", "\nKurulum iptal edildi."))
                 return 130
 
     # Step 3: Sync profile & orchestration skill
@@ -1139,9 +1291,21 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if interactive and args.profile is None:
         _clear_screen(clear_enabled)
         print("\nPartispanya Setup  [3/4]\n")
-        print("Choose sync profile:\n")
-        print("  1. safe [Recommended] — MCP tools & hooks only; leaves model/plugin settings untouched")
-        print("  2. optimized — also tunes model/plugin settings for extra token savings")
+        print(_msg(lang, "Choose sync profile:\n", "Sync profilini seçin:\n"))
+        print(
+            _msg(
+                lang,
+                "  1. safe [Recommended] — MCP tools & hooks only; leaves model/plugin settings untouched",
+                "  1. safe [Önerilen] — yalnızca MCP araçları ve hook'lar; model/plugin ayarlarına dokunmaz",
+            )
+        )
+        print(
+            _msg(
+                lang,
+                "  2. optimized — also tunes model/plugin settings for extra token savings",
+                "  2. optimized — ek token tasarrufu için model/plugin ayarlarını da optimize eder",
+            )
+        )
 
         def _validate_profile(raw: str) -> tuple[bool, Any, str]:
             val = raw.strip().lower()
@@ -1149,23 +1313,41 @@ def _cmd_setup(args: argparse.Namespace) -> int:
                 return True, "safe", ""
             if val in {"2", "optimized"}:
                 return True, "optimized", ""
-            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1 (safe) or 2 (optimized)."
+            return (
+                False,
+                None,
+                _msg(
+                    lang,
+                    f"Unrecognized choice {raw.strip()!r}; enter 1 (safe) or 2 (optimized).",
+                    f"Geçersiz seçim {raw.strip()!r}; 1 (safe) veya 2 (optimized) girin.",
+                ),
+            )
 
         ok, selected_profile = _prompt_choice(
-            f"\nChoice [1-2, Enter={DEFAULT_PROFILE}] > ",
+            _msg(
+                lang,
+                f"\nChoice [1-2, Enter={DEFAULT_PROFILE}] > ",
+                f"\nSeçim [1-2, Enter={DEFAULT_PROFILE}] > ",
+            ),
             _validate_profile,
             default_value=DEFAULT_PROFILE,
             fallback_label=DEFAULT_PROFILE,
         )
         if not ok:
-            print("\nSetup cancelled.")
+            print(_msg(lang, "\nSetup cancelled.", "\nKurulum iptal edildi."))
             return 130
 
     should_install_skill = not no_skill
     if interactive and not no_skill:
-        print("\nInstall multi-agent-orchestration skill for selected agents?\n")
-        print("  1. Yes (Enter)")
-        print("  2. No")
+        print(
+            _msg(
+                lang,
+                "\nInstall multi-agent-orchestration skill for selected agents?\n",
+                "\nSeçilen ajanlar için multi-agent-orchestration skill'i kurulsun mu?\n",
+            )
+        )
+        print(_msg(lang, "  1. Yes (Enter)", "  1. Evet (Enter)"))
+        print(_msg(lang, "  2. No", "  2. Hayır"))
 
         def _validate_setup_skill(raw: str) -> tuple[bool, Any, str]:
             val = raw.strip().lower()
@@ -1173,16 +1355,24 @@ def _cmd_setup(args: argparse.Namespace) -> int:
                 return True, True, ""
             if val in {"2", "n", "no", "h", "hayir", "hayır"}:
                 return True, False, ""
-            return False, None, f"Unrecognized choice {raw.strip()!r}; enter 1/Y (Yes) or 2/N (No)."
+            return (
+                False,
+                None,
+                _msg(
+                    lang,
+                    f"Unrecognized choice {raw.strip()!r}; enter 1/Y (Yes) or 2/N (No).",
+                    f"Geçersiz seçim {raw.strip()!r}; 1/E (Evet) veya 2/H (Hayır) girin.",
+                ),
+            )
 
         ok, should_install_skill = _prompt_choice(
-            "\nChoice [1-2, Y/n, Enter=Yes] > ",
+            _msg(lang, "\nChoice [1-2, Y/n, Enter=Yes] > ", "\nSeçim [1-2, E/h, Enter=Evet] > "),
             _validate_setup_skill,
             default_value=True,
-            fallback_label="Yes",
+            fallback_label=_msg(lang, "Yes", "Evet"),
         )
         if not ok:
-            print("\nSetup cancelled.")
+            print(_msg(lang, "\nSetup cancelled.", "\nKurulum iptal edildi."))
             return 130
 
     # Persist global install mode only after all wizard selection prompts succeed.
@@ -1205,7 +1395,13 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     if interactive:
         _clear_screen(clear_enabled)
         print("\nPartispanya Setup  [4/4]\n")
-        print("Applying config (existing files are backed up as .bak) and checking health...\n")
+        print(
+            _msg(
+                lang,
+                "Applying config (existing files are backed up as .bak) and checking health...\n",
+                "Yapılandırma uygulanıyor (mevcut dosyalar .bak olarak yedeklenir) ve sağlık kontrolü yapılıyor...\n",
+            )
+        )
     sync_result = apply_sync(profile=selected_profile, include_agents=selected_agents)
     upgrade_summary = upgrade_all_projects()
     final_doctor = run_doctor()
@@ -1626,6 +1822,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--no-skill", action="store_true", help="Skip installing the multi-agent-orchestration skill.")
     p_setup.add_argument("--no-ui", action="store_true", help="Skip the prompt to launch Agent Hub UI in background.")
     p_setup.add_argument("--no-clear", action="store_true", help="Do not clear the terminal screen between wizard steps.")
+    p_setup.add_argument("--lang", choices=list(VALID_LANGUAGE_SETTINGS), default=None, help="Set UI/CLI language preference (auto, en, or tr).")
     p_setup.add_argument("--telemetry-opt-in", action="store_true", help="Opt in to anonymous install/daily usage stats (dry-run until endpoint is configured).")
     p_setup.add_argument("--json", action="store_true", help="Output result as JSON (implies non-interactive).")
     p_setup.set_defaults(func=_cmd_setup)

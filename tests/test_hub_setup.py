@@ -7,8 +7,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from agent_hub import cli
 from agent_hub.config import load_global_config
+
+
+@pytest.fixture(autouse=True)
+def _force_english_for_legacy_assertions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PARTISPANYA_LANG", "en")
 
 
 def _fake_doctor_report(

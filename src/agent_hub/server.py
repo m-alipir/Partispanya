@@ -143,6 +143,8 @@ def hub_exec(
         exit_code=result.get("exit_code"),
         cmd=command,
         duration_ms=duration_ms,
+        raw_ref=result.get("ref_id"),
+        output_sha256=result.get("output_sha256"),
     )
     _safe_touch_activity()
     return str(result["text"])
@@ -196,6 +198,7 @@ def hub_project(
 
     Pass `project_root` in multi-workspace or Antigravity sessions where the MCP server cwd differs from the target repository.
     Prefer `hub_project(action='arch'|'query')` over broad multi-file exploration when onboarding or tracing module relationships.
+    For on-demand L3 skill instructions, pass `action='skills', query='load:<skill_name>'`.
     """
     t0 = time.perf_counter()
     resolved_root = resolve_project_root(project_root)

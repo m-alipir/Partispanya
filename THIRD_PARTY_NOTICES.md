@@ -15,6 +15,16 @@ This project incorporates concepts, adapted code portions, and optional integrat
 - **License:** Apache License 2.0 (with prior MIT License NOTICE)
 - **Usage in Partispanya:** Integrated as an external local CLI tool for code dependency mapping (`graphify-out/graph.json` and `graphify-out/GRAPH_REPORT.md`) consumed by `src/agent_hub/project_graph.py` and `src/agent_hub/decision_router.py` (`blast_radius`). Prior MIT copyright and permission notices are preserved per the upstream NOTICE.
 
+### Nanolize (`NVlabs/nanolize`)
+- **Repository:** https://github.com/NVlabs/nanolize
+- **License:** Apache License 2.0
+- **Usage in Partispanya:** Lean engineering principles in `skills/nano-coding/SKILL.md` are adapted from `nano-skill/SKILL.md` (with Partispanya E2E/Evidence Gate verification overrides), and verifier-integrity patterns (`output_sha256` evidence binding and out-of-scope test modification signals) are inspired by Nanolize's verification workflows.
+
+### Interpretable Context Methodology (`RinDig/Interpretable-Context-Methodology`)
+- **Repository:** https://github.com/RinDig/Interpretable-Context-Methodology
+- **License:** MIT License
+- **Usage in Partispanya:** Context discipline concepts (negative scope `exclude_paths`, `Docs Over Outputs` L3/L4 separation, and compact doc line-budget hygiene checks in `src/agent_hub/doctor.py`) are adapted as lightweight conventions without runtime dependencies.
+
 ## Optional Integrations
 
 The following projects are referenced or supported as optional external integrations and remain governed by their respective MIT licenses:

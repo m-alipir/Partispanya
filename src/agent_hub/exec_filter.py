@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import os
 import re
@@ -1012,6 +1013,10 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()
+
+
 def _cap_raw_for_store(text: str) -> str:
     if len(text) <= _MAX_RAW_SAVE_CHARS:
         return text
@@ -1120,6 +1125,7 @@ def run_exec(
             "raw_chars": len(stdout_bytes) + len(stderr_bytes),
             "returned_chars": len(msg),
             "ref_id": raw_ref,
+            "output_sha256": _sha256_text(redacted_partial) if redacted_partial else None,
             "used_rtk": used_rtk,
             "tier": config.tier,
             "status": "timeout",
@@ -1163,6 +1169,7 @@ def run_exec(
             "raw_chars": raw_chars,
             "returned_chars": len(combined_raw),
             "ref_id": None,
+            "output_sha256": _sha256_text(combined_raw),
             "used_rtk": False,
             "tier": config.tier,
             "status": status,
@@ -1171,6 +1178,7 @@ def run_exec(
         }
 
     redacted_raw = redact_secrets(combined_raw)
+    output_sha256 = _sha256_text(redacted_raw)
 
     if bypass_filter:
         final_text = redacted_raw
@@ -1185,6 +1193,7 @@ def run_exec(
             "raw_chars": raw_chars,
             "returned_chars": len(final_text),
             "ref_id": None,
+            "output_sha256": output_sha256,
             "used_rtk": False,
             "tier": config.tier,
             "status": status,
@@ -1242,6 +1251,7 @@ def run_exec(
         "raw_chars": raw_chars,
         "returned_chars": len(final_text),
         "ref_id": raw_ref,
+        "output_sha256": output_sha256,
         "used_rtk": used_rtk,
         "tier": config.tier,
         "status": status,

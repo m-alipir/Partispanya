@@ -16,6 +16,11 @@ from agent_hub.config import DEFAULT_ROLE_MATRIX, load_global_config
 from agent_hub.project_graph import init_project
 
 
+@pytest.fixture(autouse=True)
+def _force_english_for_legacy_assertions(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PARTISPANYA_LANG", "en")
+
+
 class _FakeTTY:
     def isatty(self) -> bool:
         return True

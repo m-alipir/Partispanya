@@ -899,6 +899,7 @@ async def handle_get_project_inbox(request: Request) -> JSONResponse:
             or bool(path_collisions)
             or any(
                 bool(b.get("needs_human_review"))
+                or bool(b.get("test_tamper_risk"))
                 or str(b.get("status") or "").strip().lower()
                 in {"needs_review", "needs_human_review", "failed", "blocked"}
                 for b in evidence_bundles
@@ -1325,12 +1326,64 @@ async def handle_post_telemetry_config(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
 
+async def handle_get_preferences(_request: Request) -> JSONResponse:
+    """Return global UI/CLI language preference and detected OS language."""
+    from agent_hub.config import (
+        SUPPORTED_LANGUAGES,
+        detect_system_language,
+        get_effective_language,
+        load_global_config,
+    )
+
+    cfg = await run_in_threadpool(load_global_config)
+    detected = await run_in_threadpool(detect_system_language)
+    effective = get_effective_language(cfg)
+    return JSONResponse(
+        {
+            "ok": True,
+            "language": cfg.get("language", "auto"),
+            "effective_language": effective,
+            "detected_language": detected,
+            "supported_languages": list(SUPPORTED_LANGUAGES),
+        }
+    )
+
+
+async def handle_post_preferences(request: Request) -> JSONResponse:
+    """Update global UI/CLI language preference ('auto', 'en', or 'tr')."""
+    from agent_hub.config import (
+        SUPPORTED_LANGUAGES,
+        detect_system_language,
+        get_effective_language,
+        set_language,
+    )
+
+    body = await _read_json_body(request)
+    lang = str(body.get("language") or "").strip().lower()
+    try:
+        cfg = await run_in_threadpool(set_language, lang)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    detected = await run_in_threadpool(detect_system_language)
+    return JSONResponse(
+        {
+            "ok": True,
+            "language": cfg.get("language", "auto"),
+            "effective_language": get_effective_language(cfg),
+            "detected_language": detected,
+            "supported_languages": list(SUPPORTED_LANGUAGES),
+        }
+    )
+
+
 def create_app() -> Starlette:
     """Create and configure the Starlette ASGI application for agent-hub UI."""
     routes = [
         Route("/", handle_index, methods=["GET"]),
         Route("/api/health", handle_health, methods=["GET"]),
         Route("/api/version", handle_version, methods=["GET"]),
+        Route("/api/preferences", handle_get_preferences, methods=["GET"]),
+        Route("/api/preferences", handle_post_preferences, methods=["POST"]),
         Route("/api/stats", handle_stats, methods=["GET"]),
         Route("/api/bundle", handle_support_bundle, methods=["GET"]),
         Route("/api/telemetry/config", handle_get_telemetry_config, methods=["GET"]),

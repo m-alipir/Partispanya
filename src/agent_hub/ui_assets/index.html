@@ -776,6 +776,11 @@
       <span id="last-updated">—</span>
       <button id="download-bundle-btn" class="btn-sm" title="Maskelenmiş tanı paketi (.zip) indir — Discord / GitHub Issue için güvenli">Destek Paketi (.zip)</button>
       <button id="refresh-all-btn" class="btn-sm">Yenile</button>
+      <select id="lang-select" class="btn-sm" style="width:auto;padding:4px 8px;font-size:12px;" title="Dil / Language">
+        <option value="auto">Auto</option>
+        <option value="en">EN</option>
+        <option value="tr">TR</option>
+      </select>
     </div>
   </div>
   <nav class="tabs" role="tablist">
@@ -2876,6 +2881,300 @@
   });
   $("version-recheck-btn").addEventListener("click", () => loadVersion(true));
 
+  // --- Bilingual EN/TR i18n (OS auto-detect: Turkish -> tr, else -> en; manual override persisted) ---
+  const I18N_TR_TO_EN = {
+    "agent-hub — Kontrol Merkezi": "agent-hub — Control Center",
+    "agent-hub Kontrol Merkezi": "agent-hub Control Center",
+    "Yüklü sürüm": "Installed version",
+    "Güncelleme ayrıntılarını görüntüle": "View update details",
+    "bağlanıyor…": "connecting…",
+    "çevrimiçi": "online",
+    "bağlantı yok": "offline",
+    "Destek Paketi (.zip)": "Support Bundle (.zip)",
+    "Maskelenmiş tanı paketi (.zip) indir — Discord / GitHub Issue için güvenli": "Download redacted diagnostics bundle (.zip) — safe for Discord / GitHub Issues",
+    "Yenile": "Refresh",
+    "Canlı Nabız & Tasarruf": "Live Pulse & Savings",
+    "Projeler & Sağlık": "Projects & Health",
+    "Ajan Bağlantıları (Sync)": "Agent Connections (Sync)",
+    "Sohbet & Kota Röntgeni": "Session & Quota X-Ray",
+    "Partispanya'nın anlık durumu, bağlam koruması ve son müdahaleleri.": "Live Partispanya status, context protection, and recent interventions.",
+    "Kapsam:": "Scope:",
+    "Tümü (Evrensel)": "All (Global)",
+    "Durum okunuyor…": "Reading status…",
+    "Partispanya verileri yükleniyor…": "Loading Partispanya data…",
+    "Telemetri ve kalkan kayıtları okunuyor.": "Reading telemetry and guard logs.",
+    "Son 1 Saat": "Last 1 Hour",
+    "Kalkan Müdahalesi": "Guard Interventions",
+    "Kurtarılan Token (Tahmini)": "Tokens Saved (Est.)",
+    "Bağlam Koruması (Ham → İletilen)": "Context Protection (Raw → Sent)",
+    "Okuma Tasarrufu & Dedup": "Read Savings & Dedup",
+    "Kalkan Denetimleri (Hooks)": "Guard Checks (Hooks)",
+    "hooks.jsonl kayıtları": "hooks.jsonl events",
+    "Token Tasarruf Dengesi": "Token Savings Balance",
+    "Yeşil: kurtarılan karakter · Mavi: ajana iletilen karakter": "Green: saved chars · Blue: chars sent to agent",
+    "Partispanya Az Önce Ne Yaptı?": "What Did Partispanya Just Do?",
+    "Son araç işlemleri ve anlık tasarruf özeti": "Recent tool operations and live savings summary",
+    "canlı akış": "live feed",
+    "Henüz aktivite kaydı yok.": "No activity recorded yet.",
+    "Araç Bazlı Katkı": "Contribution by Tool",
+    "çağrı sayısı · kurtarılan karakter · ort. süre": "call count · saved chars · avg duration",
+    "Henüz telemetri kaydı yok.": "No telemetry recorded yet.",
+    "Kara Delik & Yüksek Maliyetli Çağrılar": "Black Holes & High-Cost Calls",
+    "En yüksek ham çıktı üreten çağrılar ve düşük budama uyarıları": "Highest raw-output calls and low-compression warnings",
+    "en maliyetli 6 çağrı": "top 6 costly calls",
+    "Henüz yüksek maliyetli çağrı yok.": "No high-cost calls yet.",
+    "Canlı Kalkan Akışı (": "Live Guard Stream (",
+    " · Son 50)": " · Last 50)",
+    "Ajan araç çağrılarına uygulanan izin, engelleme, kırpma/dönüştürme ve yönlendirme kararları.": "Allow, deny, truncate/rewrite, and redirect decisions applied to agent tool calls.",
+    "Tümü": "All",
+    "Sadece Müdahaleler": "Interventions Only",
+    "İzin": "Allow",
+    "Engellenen": "Denied",
+    "Kırpılan": "Truncated",
+    "Yönlendirilen": "Redirected",
+    "Otomatik (5s)": "Auto (5s)",
+    "Zaman": "Time",
+    "Proje": "Project",
+    "Araç": "Tool",
+    "Karar": "Decision",
+    "Sebep / Komut": "Reason / Command",
+    "Kayıt bulunamadı.": "No records found.",
+    "Kayıtlı Projeler & Graphify Haritası": "Registered Projects & Graphify Map",
+    "Listeyi Yenile": "Reload List",
+    "Kayıtlı proje bulunamadı. Bir projede ": "No registered projects found. Run ",
+    " çalıştırın.": " in a project.",
+    "Proje Yönetimi: ": "Project Management: ",
+    "Durumu Yenile": "Reload State",
+    "çift yönlü": "two-way",
+    "Proje Sağlık & Müdahale Kutusu (Inbox)": "Project Health & Intervention Inbox",
+    "Riskli dosyalar, ekip çakışmaları, kanıt paketleri ve Net ROI özeti": "Risky files, team collisions, evidence bundles, and Net ROI summary",
+    "kontrol ediliyor…": "checking…",
+    "Aktif Görev": "Active Task",
+    "Net ROI Durumu": "Net ROI Status",
+    "Riskli Dosyalar": "Risky Files",
+    "Çakışma & Kanıtlar": "Collisions & Evidence",
+    "3-Rol Matrisi Editörü": "3-Role Matrix Editor",
+    "Kilitli": "Locked",
+    "Kilit Açık": "Unlocked",
+    "Rolleri Kaydet (manifest.json)": "Save Roles (manifest.json)",
+    "Orchestrator Kilidini Aç": "Unlock Orchestrator Lock",
+    "Orchestrator Kilidini Kapat": "Lock Orchestrator",
+    "Canlı Durum & Görev Kuyruğu": "Live State & Task Queue",
+    "Kilitli Kararlar (her satıra bir karar, maks 10)": "Locked Decisions (one per line, max 10)",
+    "Örn: API uyumluluğu korunacak": "e.g. Preserve API compatibility",
+    "Aktif Görev ID": "Active Task ID",
+    "Durum": "Status",
+    "Aktif Görev Başlığı": "Active Task Title",
+    "Örn: Auth akışı düzeltme": "e.g. Fix auth flow",
+    "Retry Sayısı": "Retry Count",
+    "Kabul Kriterleri (her satıra bir madde)": "Acceptance Criteria (one per line)",
+    "Örn: Unit testler yeşil": "e.g. Unit tests green",
+    "Sıradaki Kuyruk — ": "Next Queue — ",
+    " (her satıra bir madde)": " (one per line)",
+    "Örn: E2E doğrulama": "e.g. E2E verification",
+    "State Kaydet": "Save State",
+    "Kaydet & Mühürle (Git + Test)": "Save & Seal (Git + Test)",
+    "Önizleme: ": "Preview: ",
+    "STATE.md Kopyala": "Copy STATE.md",
+    "Ders Defteri (": "Lessons Log (",
+    "5.000 karakter limitli, diff onaylı otomatik ders sıkıştırma ve geri alma": "5,000-char bounded auto lesson compaction with diff approval & rollback",
+    "okunuyor…": "loading…",
+    "Diff Hazırla (compact)": "Prepare Diff (compact)",
+    "Onayla & Yaz (apply)": "Approve & Apply",
+    "Geri Al (rollback)": "Rollback",
+    "Henüz ders kaydı yok.": "No lessons recorded yet.",
+    "Deneysel Otonom Task Board (SQLite WAL)": "Experimental Autonomous Task Board (SQLite WAL)",
+    "kapalı": "disabled",
+    "açık": "enabled",
+    "Deneysel Modu Aç": "Enable Experimental Mode",
+    "Deneysel Modu Kapat": "Disable Experimental Mode",
+    "Task board etkin değil.": "Task board is not enabled.",
+    "Ajan Bağlantıları (Codex / Antigravity / OpenCode)": "Agent Connections (Codex / Antigravity / OpenCode)",
+    "Diff Önizle": "Preview Diff",
+    "Uygula (Apply)": "Apply",
+    "Yedeğe Geri Dön (Rollback)": "Rollback to Backup",
+    "Durum yükleniyor…": "Loading status…",
+    "Diff Önizleme / İşlem Çıktısı": "Diff Preview / Operation Output",
+    "Önizleme almak için \"Diff Önizle\" butonuna basın.": "Click \"Preview Diff\" to inspect changes.",
+    "Şeffaf Anonim Telemetri & Destek Paketi": "Transparent Anonymous Telemetry & Support Bundle",
+    "Tercihi Kaydet": "Save Preference",
+    "Destek Paketi (.zip) İndir": "Download Support Bundle (.zip)",
+    "GÖNDERİLECEK ÖRNEK PAYLOAD (DRY-RUN ÖNİZLEME)": "SAMPLE PAYLOAD (DRY-RUN PREVIEW)",
+    "Sohbet & Kota Röntgeni (Session X-Ray)": "Session & Quota X-Ray",
+    "Tümü (Tüm Projeler)": "All (All Projects)",
+    "Handoff Hedefi:": "Handoff Target:",
+    "Röntgeni Yenile": "Refresh X-Ray",
+    "Tier & Token Eşiği": "Tier & Token Threshold",
+    "Taranan Oturum": "Scanned Sessions",
+    "JSONL oturum dosyası": "JSONL session files",
+    "Maraton Oturum": "Marathon Sessions",
+    "eşik veya idle > 60dk": "threshold or idle > 60m",
+    "Astra Maraton Uyarısı": "Astra Marathon Alert",
+    "yüksek kota riski": "high quota risk",
+    "Model Dağılımı": "Model Distribution",
+    "Veri yok.": "No data.",
+    "Maraton & Kota Uyarıları": "Marathon & Quota Warnings",
+    "Aktif uyarı yok.": "No active warnings.",
+    "Son Oturumlar": "Recent Sessions",
+    "token / tier eşiği": "tokens / tier threshold",
+    "Oturum ID": "Session ID",
+    "Tahmini Token": "Est. Tokens",
+    "Eşik Doluluğu": "Threshold Usage",
+    "Henüz oturum taranmadı.": "No sessions scanned yet.",
+    "Güncel": "Up to date",
+    "Güncellenebilir": "Update available",
+    "Kurulu Değil": "Not Installed",
+    "Eksik": "Missing",
+    "Yönet": "Manage",
+    "Graphify Yenile": "Refresh Graphify",
+    "Graphify Yok": "No Graphify",
+    "Graphify Hazır": "Graphify Ready",
+    "Graphify Güncel": "Graphify Fresh",
+    "Graphify Eski": "Graphify Stale",
+    "Tekrar Kontrol Et": "Check Again",
+    "Kontrol ediliyor…": "Checking…",
+    "Kopyalandı": "Copied",
+    "Kopyala": "Copy",
+    "Kapat": "Close",
+    "Sürüm notu bulunmuyor.": "No release notes available.",
+    "En güncel sürümü kullanıyorsunuz.": "You are on the latest version.",
+    "Henüz aktif ajan trafiği kaydedilmedi.": "No active agent traffic recorded yet.",
+    "İnsan İncelemesi Gerekli": "Human Review Needed",
+    "Sorunsuz": "Healthy",
+  };
+
+  function translateTextEn(src) {
+    if (!src || typeof src !== "string") return src;
+    const trimmed = src.trim();
+    if (!trimmed) return src;
+    if (Object.prototype.hasOwnProperty.call(I18N_TR_TO_EN, trimmed)) {
+      return src.replace(trimmed, I18N_TR_TO_EN[trimmed]);
+    }
+    let out = src;
+    out = out.replace(/Tasarruf oranı: %([\d.,]+)/g, "Savings ratio: $1%");
+    out = out.replace(/%([\d.,]+) tasarruf/g, "$1% saved");
+    out = out.replace(/([\d.,]+)\s+karakter budandı/g, "$1 chars trimmed");
+    out = out.replace(/([\d.,]+)\s+toplam çağrı/g, "$1 total calls");
+    out = out.replace(/Güncelleme var:\s*/g, "Update available: ");
+    out = out.replace(/Yeni sürüm bulundu:\s*/g, "New version available: ");
+    out = out.replace(/Son kontrol:\s*/g, "Last checked: ");
+    out = out.replace(/Durum:\s*/g, "Status: ");
+    out = out.replace(/(\d[\d.,]*)\s*\/\s*(\d[\d.,]*)\s*karakter/g, "$1 / $2 chars");
+    out = out.replace(/(\d+)\s+bekleyen aday/g, "$1 pending candidates");
+    return out;
+  }
+
+  let currentLangPref = "auto";
+  let currentEffectiveLang = (navigator.language || "en").toLowerCase().startsWith("tr") ? "tr" : "en";
+  const origTextMap = new WeakMap();
+  const origAttrMap = new WeakMap();
+  let i18nApplying = false;
+
+  function applyI18nToNode(rootNode, lang) {
+    if (!rootNode) return;
+    const walker = document.createTreeWalker(rootNode, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const parentTag = node.parentElement ? node.parentElement.tagName : "";
+      if (parentTag === "SCRIPT" || parentTag === "STYLE" || parentTag === "CODE" || parentTag === "PRE") {
+        continue;
+      }
+      if (!origTextMap.has(node)) {
+        origTextMap.set(node, node.nodeValue);
+      }
+      const trVal = origTextMap.get(node);
+      const nextVal = lang === "en" ? translateTextEn(trVal) : trVal;
+      if (node.nodeValue !== nextVal) {
+        node.nodeValue = nextVal;
+      }
+    }
+    if (rootNode.querySelectorAll) {
+      rootNode.querySelectorAll("[title], [placeholder]").forEach((el) => {
+        let saved = origAttrMap.get(el);
+        if (!saved) {
+          saved = {
+            title: el.getAttribute("title"),
+            placeholder: el.getAttribute("placeholder"),
+          };
+          origAttrMap.set(el, saved);
+        }
+        if (saved.title !== null) {
+          const nextTitle = lang === "en" ? translateTextEn(saved.title) : saved.title;
+          if (el.getAttribute("title") !== nextTitle) el.setAttribute("title", nextTitle);
+        }
+        if (saved.placeholder !== null) {
+          const nextPh = lang === "en" ? translateTextEn(saved.placeholder) : saved.placeholder;
+          if (el.getAttribute("placeholder") !== nextPh) el.setAttribute("placeholder", nextPh);
+        }
+      });
+    }
+  }
+
+  function applyLanguage(lang) {
+    currentEffectiveLang = lang === "tr" ? "tr" : "en";
+    document.documentElement.lang = currentEffectiveLang;
+    document.title = currentEffectiveLang === "en"
+      ? "agent-hub — Control Center"
+      : "agent-hub — Kontrol Merkezi";
+    i18nApplying = true;
+    try {
+      applyI18nToNode(document.body, currentEffectiveLang);
+    } finally {
+      i18nApplying = false;
+    }
+  }
+
+  let i18nMutTimer = null;
+  const i18nObserver = new MutationObserver(() => {
+    if (i18nApplying || currentEffectiveLang !== "en") return;
+    if (i18nMutTimer) return;
+    i18nMutTimer = setTimeout(() => {
+      i18nMutTimer = null;
+      i18nApplying = true;
+      try {
+        applyI18nToNode(document.body, currentEffectiveLang);
+      } finally {
+        i18nApplying = false;
+      }
+    }, 30);
+  });
+  i18nObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+
+  async function initLanguage() {
+    const sel = $("lang-select");
+    try {
+      const prefs = await api("/api/preferences");
+      if (prefs && prefs.ok) {
+        currentLangPref = prefs.language || "auto";
+        if (sel) sel.value = currentLangPref;
+        applyLanguage(prefs.effective_language || currentEffectiveLang);
+      } else {
+        applyLanguage(currentEffectiveLang);
+      }
+    } catch {
+      applyLanguage(currentEffectiveLang);
+    }
+    if (sel) {
+      sel.addEventListener("change", async () => {
+        const chosen = sel.value || "auto";
+        try {
+          const res = await api("/api/preferences", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ language: chosen }),
+          });
+          if (res && res.ok) {
+            currentLangPref = res.language || chosen;
+            applyLanguage(res.effective_language || (chosen === "tr" ? "tr" : "en"));
+          }
+        } catch (err) {
+          toast("Language update failed: " + err.message, true);
+        }
+      });
+    }
+  }
+
+  initLanguage();
   refreshAll();
   loadVersion(false);
   setupAutoRefresh();

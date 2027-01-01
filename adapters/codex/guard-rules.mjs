@@ -59,6 +59,51 @@ export const EDIT_TOOLS = new Set([
   "create_file",
 ]);
 
+export const READ_ONLY_TOOLS = new Set([
+  "read_file",
+  "view_file",
+  "view_file_outline",
+  "view_code_item",
+]);
+
+const ORCHESTRATOR_IMAGE_EXTS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".gif",
+  ".heic",
+  ".heif",
+  ".bmp",
+  ".ico",
+]);
+const ORCHESTRATOR_MD_EXTS = new Set([".md", ".markdown"]);
+const ORCHESTRATOR_DENIED_READ_EXTS = new Set([
+  ".pdf",
+  ".txt",
+  ".log",
+  ".jsonl",
+  ".ndjson",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".sql",
+  ".har",
+  ".dump",
+  ".out",
+]);
+const ORCHESTRATOR_STRUCTURED_DATA_EXTS = new Set([".json", ".yaml", ".yml"]);
+export const ORCHESTRATOR_MD_MAX_BYTES = 48 * 1024;
+export const ORCHESTRATOR_MD_MAX_LINES = 1000;
+export const ORCHESTRATOR_STRUCTURED_MAX_BYTES = 24 * 1024;
+const ORCHESTRATOR_MD_SAMPLE_BYTES = 12 * 1024;
+const ORCHESTRATOR_MD_LOG_NAME_RE =
+  /(?:^|[._-])(?:log|logs|transcript|dump|stdout|stderr)\.(?:md|markdown)$/i;
+const ORCHESTRATOR_MD_LOG_LINE_RE =
+  /^(?:\s*\[?\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}|\s*\d{2}:\d{2}:\d{2}[.,]\d{3}|\s*(?:\[(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|CRITICAL)\]|(?:INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL|CRITICAL)\s*[:|\-\]])|\s*\{[^\r\n]*"(?:ts|timestamp|level|msg|message|event|logger|tool|decision)"\s*:|\s*(?:Traceback \(most recent call last\):|File ".*", line \d+|at\s+\S+\s+\([^)]+:\d+:\d+\)|FAILED\s+\S+::))/i;
+const ORCHESTRATOR_CORE_MD_RE =
+  /(?:^|[\\/])(?:\.agent-hub[\\/](?:STATE|arch|lessons)\.md|HANDOFF\.md)$/i;
+
 const HEAVY_TEST_CMD_RE =
   /\b(?:pytest|py\.test|python(?:3)?(?:\.exe)?\s+-m\s+pytest|npm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|pnpm(?:\.cmd|\.exe)?\s+(?:run\s+)?test|yarn(?:\.cmd|\.exe)?\s+test|npx(?:\.cmd|\.exe)?\s+(?:vitest|jest|playwright)|cargo(?:\.exe)?\s+test|go(?:\.exe)?\s+test|dotnet(?:\.exe)?\s+test|mvn(?:\.cmd|\.bat)?\s+test|gradle(?:\.bat)?\s+test|unity(?:\.exe)?\s+[^\r\n]*-batchmode)\b/i;
 const NOISY_TEST_NUDGE_RE =
@@ -1365,6 +1410,189 @@ export function evaluateMarathonQuota(command, options = {}, manifestInfo = null
   return { blocked: false, tokens };
 }
 
+function isLogLikeMarkdown(resolvedPath) {
+  const baseName = path.basename(resolvedPath);
+  if (ORCHESTRATOR_MD_LOG_NAME_RE.test(baseName)) {
+    return { isLog: true, reason: `filename '${baseName}' matches log/dump pattern` };
+  }
+  let sampleText = "";
+  try {
+    const fd = fs.openSync(resolvedPath, "r");
+    try {
+      const buf = Buffer.alloc(ORCHESTRATOR_MD_SAMPLE_BYTES);
+      const bytesRead = fs.readSync(fd, buf, 0, ORCHESTRATOR_MD_SAMPLE_BYTES, 0);
+      sampleText = buf.subarray(0, bytesRead).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return { isLog: false, reason: "" };
+  }
+
+  const nonEmpty = sampleText
+    .split(/\r?\n/)
+    .filter((ln) => ln.trim().length > 0)
+    .slice(0, 80);
+  if (nonEmpty.length === 0) return { isLog: false, reason: "" };
+
+  let maxLen = 0;
+  let totalLen = 0;
+  for (const ln of nonEmpty) {
+    if (ln.length > maxLen) maxLen = ln.length;
+    totalLen += ln.length;
+  }
+  if (maxLen > 4000) {
+    return {
+      isLog: true,
+      reason: `contains single oversized line (${maxLen} chars, dump/minified)`,
+    };
+  }
+  if (nonEmpty.length >= 3) {
+    const avgLen = totalLen / nonEmpty.length;
+    if (avgLen > 600) {
+      return {
+        isLog: true,
+        reason: `average line length too high (${Math.floor(avgLen)} chars, dump/minified)`,
+      };
+    }
+  }
+  if (nonEmpty.length >= 8) {
+    let logHits = 0;
+    for (const ln of nonEmpty) {
+      if (ORCHESTRATOR_MD_LOG_LINE_RE.test(ln)) logHits += 1;
+    }
+    if (logHits / nonEmpty.length >= 0.35) {
+      return {
+        isLog: true,
+        reason: `content looks like a log/dump (${logHits}/${nonEmpty.length} sampled lines match log/trace/JSONL patterns)`,
+      };
+    }
+  }
+  return { isLog: false, reason: "" };
+}
+
+/**
+ * Restricts orchestrator direct file reads to images and bounded, non-log Markdown.
+ */
+export function evaluateOrchestratorReadPolicy(
+  { targetPath = "", cwd = process.cwd(), model = "", isSubagent = false } = {},
+  manifestInfo = null
+) {
+  if (isSubagent || !manifestInfo) {
+    return { blocked: false };
+  }
+  if (manifestInfo?.data?.role_policies?.orchestrator?.strict_orchestrator_lock === false) {
+    return { blocked: false };
+  }
+  if (!targetPath || targetPath.includes("*") || targetPath.includes("?")) {
+    return { blocked: false };
+  }
+
+  const activeModel = (
+    model ||
+    process.env.AGENT_HUB_ACTIVE_MODEL ||
+    process.env.CODEX_MODEL ||
+    ""
+  ).trim();
+  if (!activeModel) return { blocked: false };
+
+  const { orchestrators, workers } = resolveCodexRoles(manifestInfo?.data);
+  const isWorker = modelMatchesAny(activeModel, workers);
+  const isOrchestrator = modelMatchesAny(activeModel, orchestrators);
+  if (!isOrchestrator || isWorker) {
+    return { blocked: false };
+  }
+
+  const resolved = path.isAbsolute(targetPath)
+    ? targetPath
+    : path.resolve(cwd || process.cwd(), targetPath);
+  const ext = path.extname(resolved).toLowerCase();
+  const baseName = path.basename(resolved);
+
+  if (ORCHESTRATOR_IMAGE_EXTS.has(ext)) {
+    return { blocked: false };
+  }
+
+  if (ORCHESTRATOR_DENIED_READ_EXTS.has(ext)) {
+    return {
+      blocked: true,
+      rule: "orchestrator-read-policy",
+      reason: `Blocked by orchestrator-read-policy: active orchestrator '${activeModel}' cannot directly read '${ext}' file '${baseName}'. Delegate extraction/indexing to a Worker (Luna/Flash) and consume a concise summary.`,
+    };
+  }
+
+  if (ORCHESTRATOR_STRUCTURED_DATA_EXTS.has(ext)) {
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isFile() && st.size > ORCHESTRATOR_STRUCTURED_MAX_BYTES) {
+        const kb = Math.round((st.size / 1024) * 10) / 10;
+        return {
+          blocked: true,
+          rule: "orchestrator-read-policy",
+          reason: `Blocked by orchestrator-read-policy: structured data file '${baseName}' (${kb}KB > ${ORCHESTRATOR_STRUCTURED_MAX_BYTES / 1024}KB) is too large for orchestrator direct read. Delegate to a Worker (Luna/Flash).`,
+        };
+      }
+    } catch {
+      // Missing/unreadable file passes through.
+    }
+    return { blocked: false };
+  }
+
+  if (ORCHESTRATOR_MD_EXTS.has(ext)) {
+    if (ORCHESTRATOR_CORE_MD_RE.test(resolved)) {
+      return { blocked: false };
+    }
+    const orchCfg = manifestInfo?.data?.role_policies?.orchestrator || {};
+    const maxMdBytes =
+      Number.isFinite(Number(orchCfg.max_md_bytes)) && Number(orchCfg.max_md_bytes) > 0
+        ? Math.floor(Number(orchCfg.max_md_bytes))
+        : ORCHESTRATOR_MD_MAX_BYTES;
+    const maxMdLines =
+      Number.isFinite(Number(orchCfg.max_md_lines)) && Number(orchCfg.max_md_lines) > 0
+        ? Math.floor(Number(orchCfg.max_md_lines))
+        : ORCHESTRATOR_MD_MAX_LINES;
+
+    try {
+      const st = fs.statSync(resolved);
+      if (st.isFile()) {
+        if (st.size > maxMdBytes) {
+          const kb = Math.round((st.size / 1024) * 10) / 10;
+          return {
+            blocked: true,
+            rule: "orchestrator-read-policy",
+            reason: `Blocked by orchestrator-read-policy: Markdown file '${baseName}' (${kb}KB > ${Math.round(maxMdBytes / 1024)}KB limit) is too large for orchestrator direct read. Delegate indexing/summarization to a Worker (Luna/Flash).`,
+          };
+        }
+        const logCheck = isLogLikeMarkdown(resolved);
+        if (logCheck.isLog) {
+          return {
+            blocked: true,
+            rule: "orchestrator-read-policy",
+            reason: `Blocked by orchestrator-read-policy: Markdown file '${baseName}' rejected (${logCheck.reason}). Do not bypass log/dump restrictions via .md; delegate to a Worker (Luna/Flash).`,
+          };
+        }
+        const rawBuf = fs.readFileSync(resolved);
+        let lineCount = 1;
+        for (let i = 0; i < rawBuf.length; i += 1) {
+          if (rawBuf[i] === 0x0a) lineCount += 1;
+        }
+        if (lineCount > maxMdLines) {
+          return {
+            blocked: true,
+            rule: "orchestrator-read-policy",
+            reason: `Blocked by orchestrator-read-policy: Markdown file '${baseName}' (${lineCount} lines > ${maxMdLines} line limit) is too long for orchestrator direct read. Delegate to a Worker (Luna/Flash).`,
+          };
+        }
+      }
+    } catch {
+      // Missing/unreadable file passes through.
+    }
+    return { blocked: false };
+  }
+
+  return { blocked: false };
+}
+
 /**
  * Evaluates orchestrator lock for both direct edit tools and heavy shell commands.
  */
@@ -1985,6 +2213,15 @@ export function evaluateToolCall({
   );
   if (lockDecision.blocked) return lockDecision;
 
+  const normalizedTool = String(toolName || "").trim().toLowerCase();
+  if (normalizedTool && READ_ONLY_TOOLS.has(normalizedTool) && targetPath) {
+    const readPolicyDecision = evaluateOrchestratorReadPolicy(
+      { targetPath, cwd: effectiveCwd, model, isSubagent },
+      manifestInfo
+    );
+    if (readPolicyDecision.blocked) return readPolicyDecision;
+  }
+
   const warnings = [];
   if (quotaDecision.warning) warnings.push(quotaDecision.warning);
 
@@ -2043,6 +2280,8 @@ export function evaluateToolCall({
   if (typeof command === "string" && command.trim()) {
     const shellRes = evaluateShellCommand(unwrappedCommand, {
       cwd: effectiveCwd,
+      model,
+      isSubagent,
       skipPolicyChecks: true,
       manifestInfo,
     });
@@ -2195,12 +2434,28 @@ export function evaluateShellCommand(command, options = {}) {
       const stageStripped = stripQuotedLiterals(stage);
       const downstream = stages.slice(i + 1).map((s) => stripQuotedLiterals(s));
 
-      // Rule 4 (a): Block unbounded Get-Content/gc/type/cat on Unity YAML (>4KB) or general files (>16KB)
+      // Rule 4 (a): Block orchestrator-read-policy violations and unbounded Get-Content/gc/type/cat
       if (READ_CMD_RE.test(stageStripped)) {
+        const target = extractReadTarget(stage);
+        if (target) {
+          const shellManifestInfo =
+            options.manifestInfo !== undefined ? options.manifestInfo : findProjectManifest(cwd);
+          const readPolicyDecision = evaluateOrchestratorReadPolicy(
+            {
+              targetPath: target,
+              cwd,
+              model: options.model || "",
+              isSubagent: Boolean(options.isSubagent),
+            },
+            shellManifestInfo
+          );
+          if (readPolicyDecision.blocked) {
+            return readPolicyDecision;
+          }
+        }
         const hasInlineLimit = LINE_LIMIT_INLINE_RE.test(stageStripped);
         const hasPipeLimit = downstream.some((s) => LINE_LIMIT_PIPE_RE.test(s));
         if (!hasInlineLimit && !hasPipeLimit) {
-          const target = extractReadTarget(stage);
           if (target && UNITY_YAML_EXT_RE.test(target) && isFileLargerThan(target, cwd, UNITY_YAML_MAX_BYTES)) {
             return {
               blocked: true,

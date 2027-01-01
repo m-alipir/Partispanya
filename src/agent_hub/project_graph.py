@@ -43,7 +43,7 @@ from agent_hub.presets import (
     DEFAULT_PRESET,
     DEFAULT_ROLES,
 )
-from agent_hub.skill_loader import list_skills_index, match_skills
+from agent_hub.skill_loader import list_skills_index, load_skill_body, match_skills
 from agent_hub.state_manager import (
     _atomic_write_text,
     _safe_read_json,
@@ -64,6 +64,7 @@ DEFAULT_ARCH_MAX_CHARS = 4_000
 DEFAULT_QUERY_MAX_CHARS = 3_500
 DEFAULT_TASKS_MAX_CHARS = 3_000
 DEFAULT_SKILLS_MAX_CHARS = 3_500
+DEFAULT_SKILL_BODY_MAX_CHARS = 6_000
 
 GRAPHIFY_BLOCK_START = "<!-- graphify-summary:start -->"
 GRAPHIFY_BLOCK_END = "<!-- graphify-summary:end -->"
@@ -533,8 +534,8 @@ def _save_registry_entries(entries: list[dict[str, Any]]) -> None:
 
 
 def _is_temp_or_pytest_path(path: Path) -> bool:
-    norm = normalize_path(path).lower()
-    temp_root = normalize_path(Path(tempfile.gettempdir())).lower()
+    norm = normalize_path(path).replace("\\", "/").lower()
+    temp_root = normalize_path(Path(tempfile.gettempdir())).replace("\\", "/").lower().rstrip("/")
     if norm == temp_root or norm.startswith(temp_root + "/"):
         return True
     if "/pytest-" in norm or "/appdata/local/temp/" in norm or "/tmp/" in norm:
@@ -580,11 +581,18 @@ def register_project(root: str | Path = ".") -> dict[str, Any]:
 
 def list_registered_projects() -> list[dict[str, Any]]:
     """Return registered projects that exist on disk, sorted by most recent activity first."""
-    entries = [
-        item
-        for item in _load_registry_entries()
-        if isinstance(item.get("root"), str) and Path(item["root"]).is_dir()
-    ]
+    hub_in_temp = _is_temp_or_pytest_path(get_hub_home())
+    entries = []
+    for item in _load_registry_entries():
+        raw_root = item.get("root")
+        if not isinstance(raw_root, str):
+            continue
+        p = Path(raw_root)
+        if not p.is_dir():
+            continue
+        if not hub_in_temp and _is_temp_or_pytest_path(p):
+            continue
+        entries.append(item)
     entries.sort(
         key=lambda item: float(item.get("last_activity_ts") or 0.0),
         reverse=True,
@@ -727,6 +735,39 @@ def _check_codex_hooks_js_matcher(
     return []
 
 
+def build_graphify_advisory(
+    root: str | Path,
+    manifest: dict[str, Any] | None = None,
+    *,
+    has_graph: bool | None = None,
+) -> str:
+    """Return a tier-aware, user-confirmed Graphify recommendation (empty for small or opt-out)."""
+    root_path = Path(root).expanduser().resolve()
+    if manifest is None:
+        loaded = _safe_read_json(_manifest_path(root_path), None)
+        manifest = loaded if isinstance(loaded, dict) else {}
+    if bool(manifest.get("graphify_opt_out", False)):
+        return ""
+    tier = str(manifest.get("tier") or "small").strip().lower()
+    if tier not in {"medium", "large"}:
+        return ""
+    if has_graph is None:
+        has_graph = bool(check_graphify_health(root_path).get("has_graph"))
+    if has_graph:
+        return ""
+    if tier == "large":
+        return (
+            "## Graphify Advisory (large project — strongly recommended)\n"
+            "- `graphify-out/graph.json` is missing in this large project. Graphify is strongly recommended for low-token architecture navigation.\n"
+            '- Ask the user first before installing or indexing: "This is a large project without Graphify — should I install/build Graphify (`graphify-out/graph.json`) now, or set `graphify_opt_out: true` in `.agent-hub/manifest.json`?"'
+        )
+    return (
+        "## Graphify Advisory (medium project)\n"
+        "- `graphify-out/graph.json` is not set up yet. If this codebase has multiple interconnected modules, Graphify can reduce exploration tokens.\n"
+        '- Ask the user before installing or indexing: "Would you like me to set up Graphify for this project, or skip it (`graphify_opt_out: true`)?"'
+    )
+
+
 def check_project_drift(
     root: str | Path = ".",
     *,
@@ -798,12 +839,17 @@ def check_project_drift(
         if manifest_version and manifest_version != __version__:
             issues.append(f"manifest version {manifest_version} != {__version__}")
 
-    # (b) graphify-out/graph.json missing or stale
+    # (b) graphify-out/graph.json missing (medium/large unless opted out) or stale
     gh = check_graphify_health(root_path)
-    if not gh.get("has_graph"):
-        issues.append("graphify missing")
+    tier = str(manifest.get("tier") or "small").strip().lower() if isinstance(manifest, dict) else "small"
+    graphify_opt_out = bool(manifest.get("graphify_opt_out", False)) if isinstance(manifest, dict) else False
+    has_graph = bool(gh.get("has_graph"))
+    if not has_graph:
+        if tier in {"medium", "large"} and not graphify_opt_out:
+            issues.append("graphify missing")
     elif gh.get("stale"):
         issues.append("graphify stale")
+    graphify_advisory = build_graphify_advisory(root_path, manifest if isinstance(manifest, dict) else {}, has_graph=has_graph)
 
     # (c) STATE.md missing
     if not (root_path / PROJECT_HUB_DIR / STATE_MD_FILENAME).is_file():
@@ -826,11 +872,12 @@ def check_project_drift(
     except OSError:
         pass
 
-    nudge = (
-        f"⚠️ Partispanya drift: {', '.join(issues)} — run 'hub upgrade --all'"
-        if issues
-        else ""
-    )
+    if not issues:
+        nudge = ""
+    elif issues == ["graphify missing"]:
+        nudge = "⚠️ Partispanya drift: graphify missing — ask the user before setting up Graphify"
+    else:
+        nudge = f"⚠️ Partispanya drift: {', '.join(issues)} — run 'hub upgrade --all'"
     reason = "force" if force else ("version_mismatch" if not version_matches else "ttl_expired")
     return {
         "checked": True,
@@ -841,6 +888,7 @@ def check_project_drift(
         "manifest_version": manifest_version or None,
         "issues": issues,
         "nudge": nudge,
+        "graphify_advisory": graphify_advisory,
     }
 
 
@@ -1397,22 +1445,67 @@ def _handle_tasks(root: Path, tier: str, task_update: str | None) -> dict[str, A
     }
 
 
+def _parse_skill_load_request(raw_query: str) -> tuple[str, int] | None:
+    """Parse `load:<skill_name>` or `load:<skill_name>:<max_lines>` directives."""
+    stripped = raw_query.strip()
+    if not stripped.lower().startswith("load:"):
+        return None
+    rest = stripped[5:].strip()
+    if not rest:
+        return ("", 120)
+    if ":" in rest:
+        name_part, maybe_lines = rest.rsplit(":", 1)
+        if maybe_lines.strip().isdigit():
+            return (name_part.strip(), max(1, min(400, int(maybe_lines.strip()))))
+    return (rest, 120)
+
+
 def _handle_skills(tier: str, query: str | None) -> dict[str, Any]:
-    if query and query.strip():
-        matches = match_skills(query.strip(), limit=5)
+    cleaned_query = (query or "").strip()
+    if cleaned_query:
+        load_req = _parse_skill_load_request(cleaned_query)
+        if load_req is not None:
+            skill_name, max_lines = load_req
+            loaded = load_skill_body(skill_name, max_lines=max_lines)
+            if not loaded.get("found"):
+                msg = str(loaded.get("error") or f"Skill not found: {skill_name}")
+                return {
+                    "text": f"{msg}\nTip: run `hub_project(action='skills')` to list available skills.",
+                    "raw_chars": len(msg),
+                    "returned_chars": len(msg),
+                    "tier": tier,
+                }
+            header = (
+                f"Skill `{loaded['name']}` "
+                f"({loaded['returned_lines']}/{loaded['total_lines']} lines) | "
+                f"path: {loaded['path']}"
+            )
+            raw_text = f"{header}\n\n{loaded['body']}"
+            text, raw_chars, returned_chars = _cap_text(raw_text, DEFAULT_SKILL_BODY_MAX_CHARS)
+            return {
+                "text": text,
+                "raw_chars": raw_chars,
+                "returned_chars": returned_chars,
+                "tier": tier,
+            }
+
+        matches = match_skills(cleaned_query, limit=5)
         if not matches:
-            msg = f"No skills matched query: {query.strip()}"
+            msg = f"No skills matched query: {cleaned_query}"
             return {
                 "text": msg,
                 "raw_chars": len(msg),
                 "returned_chars": len(msg),
                 "tier": tier,
             }
-        lines = [f"Matched skills for `{query.strip()}` ({len(matches)}):"]
+        lines = [f"Matched skills for `{cleaned_query}` ({len(matches)}):"]
         for item in matches:
             desc = (item.get("description") or "").strip()
             short_desc = desc[:140] + ("..." if len(desc) > 140 else "")
-            lines.append(f"- `{item['name']}` (score={item['score']}): {short_desc}")
+            lines.append(
+                f"- `{item['name']}` (score={item['score']}): {short_desc} [{item['path']}]"
+            )
+        lines.append('Tip: load full skill instructions via `hub_project(action="skills", query="load:<name>")`.')
         raw_text = "\n".join(lines)
     else:
         skills = list_skills_index()
@@ -1424,10 +1517,13 @@ def _handle_skills(tier: str, query: str | None) -> dict[str, Any]:
                 "returned_chars": len(msg),
                 "tier": tier,
             }
-        lines = [f"Available skills ({len(skills)}):"]
+        lines = [
+            f"Available skills ({len(skills)}):",
+            'Tip: load a skill on demand via `hub_project(action="skills", query="load:<name>")`.',
+        ]
         for item in skills:
             desc = (item.get("description") or "").strip()
-            short_desc = desc[:100] + ("..." if len(desc) > 100 else "")
+            short_desc = desc[:72] + ("..." if len(desc) > 72 else "")
             lines.append(f"- `{item['name']}`: {short_desc}")
         raw_text = "\n".join(lines)
 

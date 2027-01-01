@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Literal, Sequence
 
@@ -310,8 +311,77 @@ def fetch_ccusage_daily(timeout_sec: int = 15) -> dict[str, Any]:
     }
 
 
+CONTEXT_HYGIENE_LIMITS: dict[str, int] = {
+    "CLAUDE.md": 80,
+    f"{PROJECT_HUB_DIR}/arch.md": 80,
+    f"{PROJECT_HUB_DIR}/STATE.md": 44,
+}
+CONTEXT_REF_DOC_MAX_LINES = 200
+_HYGIENE_IGNORED_DOCS = frozenset({"legacy-instructions.md"})
+
+
+def _count_file_lines(path: Path) -> int | None:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return None
+
+
+def check_context_hygiene(root: str | Path) -> dict[str, Any]:
+    """Check routing/reference context docs against compact line budgets (read-only)."""
+    root_path = Path(root).expanduser().resolve()
+    warnings: list[dict[str, Any]] = []
+    checked = 0
+
+    for rel_path, max_lines in CONTEXT_HYGIENE_LIMITS.items():
+        candidate = root_path / rel_path
+        if not candidate.is_file():
+            continue
+        line_count = _count_file_lines(candidate)
+        if line_count is None:
+            continue
+        checked += 1
+        if line_count > max_lines:
+            warnings.append(
+                {
+                    "path": rel_path,
+                    "lines": line_count,
+                    "limit": max_lines,
+                    "hint": f"Keep `{rel_path}` <= {max_lines} lines; move detail to `{PROJECT_HUB_DIR}/docs/`.",
+                }
+            )
+
+    docs_dir = root_path / PROJECT_HUB_DIR / "docs"
+    if docs_dir.is_dir():
+        for doc_path in sorted(docs_dir.glob("*.md")):
+            if not doc_path.is_file() or doc_path.name in _HYGIENE_IGNORED_DOCS:
+                continue
+            line_count = _count_file_lines(doc_path)
+            if line_count is None:
+                continue
+            checked += 1
+            if line_count > CONTEXT_REF_DOC_MAX_LINES:
+                rel = f"{PROJECT_HUB_DIR}/docs/{doc_path.name}"
+                warnings.append(
+                    {
+                        "path": rel,
+                        "lines": line_count,
+                        "limit": CONTEXT_REF_DOC_MAX_LINES,
+                        "hint": f"Split `{rel}` into focused files <= {CONTEXT_REF_DOC_MAX_LINES} lines each.",
+                    }
+                )
+
+    return {
+        "status": "WARN" if warnings else "OK",
+        "checked_files": checked,
+        "warnings": warnings,
+    }
+
+
 def run_doctor(project_root: str | Path | None = None) -> dict[str, Any]:
     """Run full read-only diagnostics across binaries, agent configs, and project state."""
+    t_total_start = time.perf_counter()
     root = Path(project_root or ".").expanduser().resolve()
     hub_home = get_hub_home()
     hooks_log = get_hooks_log_path()
@@ -319,9 +389,33 @@ def run_doctor(project_root: str | Path | None = None) -> dict[str, Any]:
     manifest_path = root / PROJECT_HUB_DIR / MANIFEST_FILENAME
     project_tier = load_project_config(root).tier if manifest_path.is_file() else "uninitialized"
 
-    binaries = {name: _probe_binary(name) for name in DOCTOR_BINARIES}
+    step_timings: dict[str, float] = {}
+    binary_timings: dict[str, float] = {}
+    binaries: dict[str, dict[str, Any]] = {}
+    for name in DOCTOR_BINARIES:
+        t0 = time.perf_counter()
+        binaries[name] = _probe_binary(name)
+        dur = round((time.perf_counter() - t0) * 1000.0, 2)
+        binary_timings[name] = dur
+        step_timings[f"binary:{name}"] = dur
+
+    t0 = time.perf_counter()
     agents = probe_agent_configs()
+    agents_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    step_timings["agents"] = agents_ms
+
+    t0 = time.perf_counter()
     graphify_health = check_graphify_health(root)
+    graphify_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    step_timings["graphify_health"] = graphify_ms
+
+    t0 = time.perf_counter()
+    context_hygiene = check_context_hygiene(root)
+    hygiene_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    step_timings["context_hygiene"] = hygiene_ms
+
+    total_ms = round((time.perf_counter() - t_total_start) * 1000.0, 2)
+    slowest_name, slowest_ms = max(step_timings.items(), key=lambda kv: kv[1]) if step_timings else ("none", 0.0)
 
     all_entries = list(binaries.values()) + list(agents.values())
     summary = {
@@ -342,5 +436,17 @@ def run_doctor(project_root: str | Path | None = None) -> dict[str, Any]:
         "binaries": binaries,
         "agents": agents,
         "graphify_health": graphify_health,
+        "context_hygiene": context_hygiene,
+        "timings_ms": {
+            "binaries": binary_timings,
+            "agents": agents_ms,
+            "graphify_health": graphify_ms,
+            "context_hygiene": hygiene_ms,
+            "total": total_ms,
+        },
+        "slowest_step": {
+            "name": slowest_name,
+            "duration_ms": slowest_ms,
+        },
         "summary": summary,
     }

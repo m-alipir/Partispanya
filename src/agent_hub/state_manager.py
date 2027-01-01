@@ -136,6 +136,7 @@ def _default_active_task() -> dict[str, Any]:
         "id": "",
         "title": "",
         "target_files": [],
+        "exclude_paths": [],
         "acceptance_criteria": [],
         "retry_count": 0,
         "status": "idle",
@@ -186,6 +187,11 @@ def _normalize_active_task(raw: Any) -> dict[str, Any]:
     base["title"] = str(raw.get("title", "") or "").strip()
     target_files = raw.get("target_files", [])
     base["target_files"] = _normalize_str_list(target_files) if isinstance(target_files, list) else []
+    exclude_paths = raw.get("exclude_paths", [])
+    if isinstance(exclude_paths, str):
+        base["exclude_paths"] = [p.strip() for p in exclude_paths.split(",") if p.strip()]
+    else:
+        base["exclude_paths"] = _normalize_str_list(exclude_paths) if isinstance(exclude_paths, list) else []
     criteria = raw.get("acceptance_criteria", [])
     if isinstance(criteria, str):
         base["acceptance_criteria"] = [criteria.strip()] if criteria.strip() else []
@@ -308,6 +314,11 @@ def render_state_md(state: dict[str, Any]) -> str:
         lines.append(f"- Target: {files_text}")
     else:
         lines.append("- Target: (none)")
+    if task.get("exclude_paths"):
+        skip_text = ", ".join(_compact_line(p, 50) for p in task["exclude_paths"][:5])
+        if len(task["exclude_paths"]) > 5:
+            skip_text += f", +{len(task['exclude_paths']) - 5} more"
+        lines.append(f"- Skip: {skip_text}")
     if task["acceptance_criteria"]:
         crit_text = "; ".join(_compact_line(c, 80) for c in task["acceptance_criteria"][:4])
         lines.append(f"- Accept: {crit_text}")
@@ -673,12 +684,15 @@ def build_session_start_briefing(root: str | Path | None = None) -> str:
         sections.append("## Architecture Digest (arch.md, first 18 lines)\n" + arch_snippet)
     sections.append("\n".join(directive_parts))
     try:
-        from agent_hub.project_graph import check_project_drift
+        from agent_hub.project_graph import build_graphify_advisory, check_project_drift
 
         drift = check_project_drift(root_path)
         nudge = str(drift.get("nudge") or "").strip()
         if nudge:
             sections.append(nudge)
+        advisory = str(drift.get("graphify_advisory") or "").strip() or build_graphify_advisory(root_path)
+        if advisory:
+            sections.append(advisory)
     except Exception:
         pass
     return "\n\n".join(s for s in sections if s.strip()) + "\n"

@@ -7,9 +7,18 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from agent_hub.config import get_hooks_log_path, get_outcomes_log_path, get_telemetry_log_path
+
+_JSONL_FP_BYTES = 64
+_JSONL_REVERSE_CHUNK_BYTES = 65_536
+_JSONL_MEM_CACHE: dict[str, tuple[int, bytes, bytes, list[dict[str, Any]]]] = {}
+
+
+def clear_jsonl_cache() -> None:
+    """Clear the in-process incremental JSONL read cache."""
+    _JSONL_MEM_CACHE.clear()
 
 
 def _norm_project_root(project_root: str | Path | None) -> str:
@@ -35,25 +44,120 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
+def _read_boundary_fps(fh: Any, covered_size: int) -> tuple[bytes, bytes]:
+    """Read head and tail boundary fingerprints for ``covered_size`` bytes."""
+    head_len = min(_JSONL_FP_BYTES, covered_size)
+    fh.seek(0)
+    head_fp = fh.read(head_len)
+    tail_len = min(_JSONL_FP_BYTES, covered_size)
+    fh.seek(max(0, covered_size - tail_len))
+    tail_fp = fh.read(tail_len)
+    return head_fp, tail_fp
+
+
+def _parse_jsonl_bytes(raw: bytes) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if isinstance(item, dict):
+            records.append(item)
+    return records
+
+
+def _iter_jsonl_reverse(
+    path: Path,
+    chunk_bytes: int = _JSONL_REVERSE_CHUNK_BYTES,
+) -> Iterator[dict[str, Any]]:
+    """Yield parsed JSONL dict entries from end to start in fixed-size chunks.
+
+    Avoids parsing entire multi-MB logs when only the latest entry/tail is needed.
+    """
+    if not path.is_file():
+        return
+    step = max(4096, int(chunk_bytes))
     try:
-        with path.open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
+        with path.open("rb") as fh:
+            fh.seek(0, 2)
+            pos = fh.tell()
+            carry = b""
+            while pos > 0:
+                read_len = min(step, pos)
+                pos -= read_len
+                fh.seek(pos)
+                buf = fh.read(read_len) + carry
+                lines = buf.split(b"\n")
+                # First element may be incomplete unless we reached byte 0.
+                carry = lines[0] if pos > 0 else b""
+                start_idx = 1 if pos > 0 else 0
+                for raw_line in reversed(lines[start_idx:]):
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        item = json.loads(stripped.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if isinstance(item, dict):
+                        yield item
+            if carry.strip():
                 try:
-                    item = json.loads(line)
+                    item = json.loads(carry.strip().decode("utf-8", errors="replace"))
                 except ValueError:
-                    continue
+                    item = None
                 if isinstance(item, dict):
-                    records.append(item)
+                    yield item
+    except OSError:
+        return
+
+
+def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
+    """Read all valid dict records from a JSONL file with verified incremental tail caching."""
+    if not path.is_file():
+        _JSONL_MEM_CACHE.pop(str(path), None)
+        return []
+    key = str(path)
+    try:
+        with path.open("rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            if size == 0:
+                _JSONL_MEM_CACHE[key] = (0, b"", b"", [])
+                return []
+
+            cached = _JSONL_MEM_CACHE.get(key)
+            if cached is not None:
+                c_size, c_head, c_tail, c_records = cached
+                if size == c_size:
+                    head_fp, tail_fp = _read_boundary_fps(fh, size)
+                    if head_fp == c_head and tail_fp == c_tail:
+                        return list(c_records)
+                elif size > c_size and c_size > 0:
+                    head_fp, prev_tail_fp = _read_boundary_fps(fh, c_size)
+                    if head_fp == c_head and prev_tail_fp == c_tail:
+                        fh.seek(c_size)
+                        delta_bytes = fh.read(size - c_size)
+                        new_records = _parse_jsonl_bytes(delta_bytes)
+                        merged = c_records + new_records
+                        _, new_tail_fp = _read_boundary_fps(fh, size)
+                        _JSONL_MEM_CACHE[key] = (size, head_fp, new_tail_fp, merged)
+                        return list(merged)
+
+            # Full parse fallback (first read, truncation, or rewritten file).
+            fh.seek(0)
+            raw_all = fh.read()
+            records = _parse_jsonl_bytes(raw_all)
+            head_fp = raw_all[:_JSONL_FP_BYTES]
+            tail_fp = raw_all[-_JSONL_FP_BYTES:]
+            _JSONL_MEM_CACHE[key] = (size, head_fp, tail_fp, records)
+            return list(records)
     except OSError:
         return []
-    return records
 
 
 def log_telemetry(
@@ -71,6 +175,8 @@ def log_telemetry(
     cmd: str | None = None,
     is_refetch: bool = False,
     duration_ms: float | None = None,
+    raw_ref: str | None = None,
+    output_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Append a single telemetry entry to telemetry.jsonl and return it."""
     raw = max(0, int(raw_chars))
@@ -103,6 +209,10 @@ def log_telemetry(
         record["exit_code"] = int(exit_code)
     if cmd is not None and str(cmd).strip():
         record["cmd"] = str(cmd)[:240]
+    if raw_ref is not None and str(raw_ref).strip():
+        record["raw_ref"] = str(raw_ref).strip()
+    if output_sha256 is not None and str(output_sha256).strip():
+        record["output_sha256"] = str(output_sha256).strip()
     _append_jsonl(get_telemetry_log_path(), record)
     return record
 
@@ -176,8 +286,7 @@ def get_latest_test_status(
         ]
 
     for path, require_root in candidates:
-        entries = _iter_jsonl(path)
-        for entry in reversed(entries):
+        for entry in _iter_jsonl_reverse(path):
             if target_norm and not _matches_project_root(entry, target_norm, require_present=require_root):
                 continue
             tool = str(entry.get("tool") or entry.get("type") or entry.get("event") or "").lower()
@@ -330,10 +439,16 @@ def log_routing_outcome(
 
 def load_routing_outcomes(limit: int = 500) -> list[dict[str, Any]]:
     """Load recent routing outcome records from outcomes.jsonl."""
-    records = _iter_jsonl(get_outcomes_log_path())
-    if limit > 0 and len(records) > limit:
-        return records[-limit:]
-    return records
+    path = get_outcomes_log_path()
+    if limit > 0:
+        recent: list[dict[str, Any]] = []
+        for entry in _iter_jsonl_reverse(path):
+            recent.append(entry)
+            if len(recent) >= limit:
+                break
+        recent.reverse()
+        return recent
+    return _iter_jsonl(path)
 
 
 @functools.lru_cache(maxsize=256)
