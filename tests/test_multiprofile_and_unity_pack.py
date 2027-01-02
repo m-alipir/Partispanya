@@ -452,7 +452,7 @@ def test_guard_rules_unity_pack_rules(tmp_path: Path) -> None:
 def test_version_0_3_0_and_release_workflow() -> None:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == agent_hub.__version__
-    assert agent_hub.__version__ == "0.4.1"
+    assert agent_hub.__version__ == "0.4.2"
     session_start_src = (
         REPO_ROOT / "adapters" / "codex" / "codex-session-start.mjs"
     ).read_text(encoding="utf-8")

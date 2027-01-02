@@ -7,11 +7,13 @@ description: Auto-commit, push, and GitHub release workflow for Partispanya afte
 
 In the Partispanya repository, whenever a feature (`feat`) or bug fix (`fix`) is completed and full verification tests pass (`pytest` + `node --check`), do **not** wait for the user to remind you to commit, push, or cut a release:
 
-1. **Sync Version (4 files):** Bump patch/minor version consistently in:
+1. **Sync Version (6 files):** Bump patch/minor version consistently in:
    - `pyproject.toml` (`version`)
    - `src/agent_hub/__init__.py` (`__version__`)
    - `adapters/codex/codex-session-start.mjs` (`PARTISPANYA_VERSION`)
    - `tests/test_multiprofile_and_unity_pack.py` (`agent_hub.__version__` assertion)
+   - `README.md` (`Version-X.Y.Z` badge)
+   - `README.tr.md` (`Version-X.Y.Z` badge)
 2. **Verify Green Suite:** Run `node --check` on touched `.mjs` files and full `pytest -q` (delegate heavy test runs / git commit+push to a Worker if `orchestrator-lock` is active).
 3. **Commit, Push & Release:**
    - Stage only intentional repo files (never secrets, `.venv`, or temporary dumps).
