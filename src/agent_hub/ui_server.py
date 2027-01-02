@@ -481,7 +481,6 @@ def _build_recent_activity(telemetry_entries: list[dict[str, Any]], limit: int =
 
 def _build_stats_payload(project: str | None = None) -> dict[str, Any]:
     active_project = project.strip() if isinstance(project, str) and project.strip().lower() not in ("", "all") else None
-    summary = summarize_telemetry(project=active_project)
     hooks = _iter_jsonl(get_hooks_log_path())
     if active_project:
         hooks = [h for h in hooks if entry_matches_project(h, active_project)]
@@ -490,6 +489,11 @@ def _build_stats_payload(project: str | None = None) -> dict[str, Any]:
     telemetry_entries = _iter_jsonl(get_telemetry_log_path())
     if active_project:
         telemetry_entries = [e for e in telemetry_entries if entry_matches_project(e, active_project)]
+    summary = summarize_telemetry(
+        project=active_project,
+        _entries=telemetry_entries,
+        _hooks=hooks,
+    )
     sorted_by_cost = sorted(
         telemetry_entries,
         key=lambda e: int(e.get("raw_chars", 0) or 0),
@@ -523,7 +527,7 @@ def _build_stats_payload(project: str | None = None) -> dict[str, Any]:
     total_raw = int(summary.get("total_raw_chars", 0) or 0)
     total_saved = int(summary.get("total_saved_chars", 0) or 0)
     savings_ratio = round((total_saved / total_raw) * 100, 1) if total_raw > 0 else 0.0
-    net_roi = compute_net_roi(project_root=active_project)
+    net_roi = compute_net_roi(project_root=active_project, _entries=telemetry_entries)
     pulse = _build_pulse_summary(
         summary=summary,
         telemetry_entries=telemetry_entries,

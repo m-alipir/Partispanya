@@ -19,16 +19,25 @@ _JSONL_MEM_CACHE: dict[str, tuple[int, bytes, bytes, list[dict[str, Any]]]] = {}
 def clear_jsonl_cache() -> None:
     """Clear the in-process incremental JSONL read cache."""
     _JSONL_MEM_CACHE.clear()
+    _norm_project_root_cached.cache_clear()
+    _cached_git_common_dir.cache_clear()
 
 
-def _norm_project_root(project_root: str | Path | None) -> str:
+@functools.lru_cache(maxsize=4096)
+def _norm_project_root_cached(project_root: str) -> str:
     if not project_root:
         return ""
     try:
         resolved = str(Path(project_root).resolve())
     except OSError:
-        resolved = str(project_root)
+        resolved = project_root
     return os.path.normcase(resolved).rstrip("\\/")
+
+
+def _norm_project_root(project_root: str | Path | None) -> str:
+    if not project_root:
+        return ""
+    return _norm_project_root_cached(str(project_root))
 
 
 def _matches_project_root(entry: dict[str, Any], target_norm: str, require_present: bool = True) -> bool:
@@ -220,13 +229,17 @@ def log_telemetry(
 def compute_net_roi(
     project_root: str | Path | None = None,
     log_path: str | Path | None = None,
+    _entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute gross saved chars, refetch chars, and net ROI from telemetry entries."""
-    path = Path(log_path) if log_path is not None else get_telemetry_log_path()
-    entries = _iter_jsonl(path)
-    if project_root is not None and str(project_root).strip():
-        target_str = str(project_root).strip()
-        entries = [e for e in entries if entry_matches_project(e, target_str)]
+    if _entries is not None:
+        entries = _entries
+    else:
+        path = Path(log_path) if log_path is not None else get_telemetry_log_path()
+        entries = _iter_jsonl(path)
+        if project_root is not None and str(project_root).strip():
+            target_str = str(project_root).strip()
+            entries = [e for e in entries if entry_matches_project(e, target_str)]
 
     gross_saved_chars = 0
     refetch_chars = 0
@@ -474,6 +487,7 @@ def entry_matches_project(entry: dict[str, Any], project: str | None) -> bool:
         return True
     target_raw = project.strip()
     target_norm = _norm_project_root(target_raw)
+    target_slash = target_norm.replace("\\", "/")
     target_low = target_raw.lower()
     target_common = _cached_git_common_dir(target_raw)
     for key in ("project_root", "project", "cwd", "root"):
@@ -481,11 +495,12 @@ def entry_matches_project(entry: dict[str, Any], project: str | None) -> bool:
         if not isinstance(raw_val, str) or not raw_val.strip():
             continue
         val_norm = _norm_project_root(raw_val)
-        if val_norm == target_norm or val_norm.startswith(target_norm + "/"):
+        val_slash = val_norm.replace("\\", "/")
+        if val_slash == target_slash or (target_slash and val_slash.startswith(target_slash + "/")):
             return True
         if raw_val.strip().lower() == target_low:
             return True
-        base_name = val_norm.rsplit("/", 1)[-1]
+        base_name = val_slash.rsplit("/", 1)[-1]
         if base_name == target_low:
             return True
         if target_common is not None and _cached_git_common_dir(raw_val) == target_common:
@@ -493,18 +508,24 @@ def entry_matches_project(entry: dict[str, Any], project: str | None) -> bool:
     return False
 
 
-def summarize_telemetry(project: str | None = None) -> dict[str, Any]:
+def summarize_telemetry(
+    project: str | None = None,
+    _entries: list[dict[str, Any]] | None = None,
+    _hooks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Aggregate telemetry.jsonl and hooks.jsonl for `hub stats`, optionally filtered by project."""
-    raw_entries = _iter_jsonl(get_telemetry_log_path())
-    raw_hooks = _iter_jsonl(get_hooks_log_path())
-
     active_project = project.strip() if isinstance(project, str) and project.strip().lower() not in ("", "all") else None
-    if active_project:
-        entries = [e for e in raw_entries if entry_matches_project(e, active_project)]
-        hooks = [h for h in raw_hooks if entry_matches_project(h, active_project)]
+    if _entries is not None:
+        entries = _entries
     else:
-        entries = raw_entries
-        hooks = raw_hooks
+        raw_entries = _iter_jsonl(get_telemetry_log_path())
+        entries = [e for e in raw_entries if entry_matches_project(e, active_project)] if active_project else raw_entries
+
+    if _hooks is not None:
+        hooks = _hooks
+    else:
+        raw_hooks = _iter_jsonl(get_hooks_log_path())
+        hooks = [h for h in raw_hooks if entry_matches_project(h, active_project)] if active_project else raw_hooks
 
     total_raw = 0
     total_returned = 0

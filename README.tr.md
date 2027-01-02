@@ -37,7 +37,7 @@
 </table>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-0.4.2-ea580c" alt="Version 0.4.2" />
+  <img src="https://img.shields.io/badge/Version-0.4.3-ea580c" alt="Version 0.4.3" />
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-2ea44f" alt="Platforms" />
   <img src="https://img.shields.io/badge/Protocol-MCP-f97316" alt="MCP" />

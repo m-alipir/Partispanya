@@ -2,6 +2,7 @@
 // Seals auto_checkpoint in .agent-hub/state.json and regenerates concise (<45 lines) .agent-hub/STATE.md.
 
 import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -224,6 +225,39 @@ function detectTestFileChanges(statusEntries, targetFiles) {
     unexpectedExistingTestFiles,
     testTamperRisk: unexpectedExistingTestFiles.length > 0,
   };
+}
+
+function computeLessonFingerprint(text) {
+  const tokens = String(text || "")
+    .toLowerCase()
+    .split(/[^a-z0-9ğüşöçı]+/i)
+    .filter((t) => t.length > 1)
+    .slice(0, 16);
+  const canonical = tokens.join(" ");
+  return crypto.createHash("sha1").update(canonical, "utf8").digest("hex").slice(0, 12);
+}
+
+function cleanLessonText(value, maxLen = 260) {
+  const single = String(value || "").replace(/\s+/g, " ").trim();
+  if (single.length > maxLen) {
+    return `${single.slice(0, maxLen - 3).trimEnd()}...`;
+  }
+  return single;
+}
+
+function normalizeLessonList(items, limit = 6) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of items || []) {
+    const val = cleanLessonText(String(raw || "").replace(/\\/g, "/"), 96);
+    const low = val.toLowerCase();
+    if (val && !seen.has(low)) {
+      seen.add(low);
+      out.push(val);
+      if (out.length >= limit) break;
+    }
+  }
+  return out;
 }
 
 function readJson(filePath) {
@@ -580,6 +614,11 @@ async function main() {
   mergeManualStateMd(state, stateJsonPath, stateMdPath);
   const existingCp = state.auto_checkpoint && typeof state.auto_checkpoint === "object" ? state.auto_checkpoint : {};
   let lastOutcomeSig = typeof existingCp.last_outcome_sig === "string" ? existingCp.last_outcome_sig : "";
+  let lastLessonSig = typeof existingCp.last_lesson_sig === "string" ? existingCp.last_lesson_sig : "";
+  const prevTestStatus = String(existingCp.last_test_status || "").trim().toUpperCase();
+  const prevStopBounceCount = Number.isFinite(Number(state.stop_bounce_count))
+    ? Math.max(0, Math.floor(Number(state.stop_bounce_count)))
+    : 0;
   const staleLedgerWarning =
     isDirty && isActiveTaskIdle(state.active_task)
       ? "Dirty working tree with empty/idle active_task: update .agent-hub/STATE.md (and handoff docs) before closing."
@@ -771,6 +810,98 @@ async function main() {
     sessionWarning = bouncePayload.reason;
   }
 
+  try {
+    const at = state.active_task && typeof state.active_task === "object" ? state.active_task : null;
+    const rawTitle = at && typeof at.title === "string" ? at.title.trim() : "";
+    const title = isPlaceholder(rawTitle) ? "" : rawTitle;
+    const taskIdLabel = at && typeof at.id === "string" ? at.id.trim() : "";
+    const status = at ? String(at.status || "").trim().toLowerCase() : "";
+    const retries = at ? Math.max(0, Number(at.retry_count || 0)) : 0;
+    const isCompletedPass = (status === "done" || status === "completed") && normalizedTestStatus === "PASS";
+
+    const isFailToPass = prevTestStatus === "FAIL" && normalizedTestStatus === "PASS";
+    const isRetryLearning = retries >= 1 && (isCompletedPass || retries >= 2);
+    const isBouncePass = prevStopBounceCount >= 1 && normalizedTestStatus === "PASS";
+
+    if (isFailToPass || isRetryLearning || isBouncePass) {
+      const lessonSig = `${taskIdLabel}|${title}|${status}|${retries}|${normalizedTestStatus}|${headSha.slice(0, 12)}`;
+      if (lessonSig !== lastLessonSig) {
+        const rawPaths =
+          at && Array.isArray(at.target_files) && at.target_files.length > 0
+            ? at.target_files.map((p) => normalizeRelPath(p))
+            : changedFiles.map((p) => normalizeRelPath(p));
+        const paths = normalizeLessonList(rawPaths, 6);
+
+        const tags = ["auto-capture"];
+        const signalReasons = [];
+        if (isFailToPass) {
+          tags.push("fail-to-pass");
+          signalReasons.push("Test failure resolved (FAIL->PASS)");
+        }
+        if (isBouncePass) {
+          tags.push("bounce-fix");
+          signalReasons.push("Verification gate bounce resolved with passing tests");
+        }
+        if (isRetryLearning) {
+          tags.push("retry");
+          signalReasons.push(
+            retries >= 2
+              ? `Task required escalation after retry=${retries}`
+              : `Task completed after retry=${retries}`
+          );
+        }
+
+        const taskPrefix = title ? `${taskIdLabel ? `[${taskIdLabel}] ` : ""}${title}: ` : "";
+        const cmdSuffix = lastTest.cmd ? ` (${lastTest.cmd})` : "";
+        const pathSuffix = !title && paths.length > 0 ? ` [${paths.slice(0, 3).join(", ")}]` : "";
+        const lessonText = cleanLessonText(`${taskPrefix}${signalReasons.join("; ")}${pathSuffix}${cmdSuffix}`, 260);
+
+        if (lessonText.length >= 12) {
+          const actionText = cleanLessonText(
+            title || lastTest.cmd || "codex-stop verification",
+            160
+          );
+          const evidenceParts = [`test=${normalizedTestStatus}`];
+          if (lastTest.cmd) evidenceParts.push(`cmd=${lastTest.cmd}`);
+          if (headSha) evidenceParts.push(`sha=${headSha.slice(0, 7)}`);
+          if (retries > 0) evidenceParts.push(`retry=${retries}`);
+          if (prevStopBounceCount > 0) evidenceParts.push(`bounce=${prevStopBounceCount}`);
+          const evidenceText = cleanLessonText(evidenceParts.join(" | "), 160);
+          const outcomeVal =
+            normalizedTestStatus === "PASS"
+              ? "worked"
+              : retries >= 2 && normalizedTestStatus === "FAIL"
+                ? "failed"
+                : "partial";
+          const priority = retries >= 2 || isFailToPass ? 2 : 1;
+
+          const candidate = {
+            id: `lsn_${crypto.randomBytes(5).toString("hex")}`,
+            ts: nowIso,
+            agent: "codex-stop",
+            model: cleanLessonText(activeModel, 64),
+            scope: "project",
+            paths,
+            tags: normalizeLessonList(tags, 6),
+            action: actionText,
+            outcome: outcomeVal,
+            lesson: lessonText,
+            evidence: evidenceText,
+            priority,
+            fingerprint: computeLessonFingerprint(lessonText),
+          };
+
+          const lessonsInboxPath = path.join(hubDir, "lessons-inbox.jsonl");
+          fs.mkdirSync(hubDir, { recursive: true });
+          fs.appendFileSync(lessonsInboxPath, `${JSON.stringify(candidate)}\n`, "utf8");
+          lastLessonSig = lessonSig;
+        }
+      }
+    }
+  } catch {
+    // Automatic lesson capture must never break the Stop hook.
+  }
+
   state.auto_checkpoint = {
     ts: nowIso,
     git_branch: gitBranch,
@@ -784,6 +915,7 @@ async function main() {
     session_warning: sessionWarning,
     stale_ledger_warning: staleLedgerWarning,
     last_outcome_sig: lastOutcomeSig,
+    last_lesson_sig: lastLessonSig,
     source: "codex-stop",
   };
 

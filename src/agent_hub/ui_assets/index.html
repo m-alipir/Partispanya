@@ -208,7 +208,7 @@
     transition: background 0.15s, border-color 0.15s;
   }
   button:hover { background: #1e273a; border-color: #354563; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
   .btn-primary {
     background: rgba(56, 189, 248, 0.18);
     border-color: rgba(56, 189, 248, 0.45);
@@ -1419,6 +1419,10 @@
   let cachedHooks = [];
   let hookFilter = "all";
   let autoTimer = null;
+  let statsAbortController = null;
+  let statsInFlight = false;
+  let statsRequestSeq = 0;
+  let refreshBusyCount = 0;
   let cachedProjects = [];
   let selectedProjectRoot = "";
   let isBackendOnline = null;
@@ -1649,6 +1653,21 @@
     }).join("");
   }
 
+  function syncRefreshControls() {
+    const busy = refreshBusyCount > 0;
+    const btn = $("refresh-all-btn");
+    const sel = $("lens-project-filter");
+    if (btn) {
+      btn.disabled = busy;
+      btn.textContent = busy ? "Yenileniyor…" : "Yenile";
+      btn.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+    if (sel) {
+      sel.disabled = busy;
+      sel.setAttribute("aria-busy", busy ? "true" : "false");
+    }
+  }
+
   function renderHooks() {
     const tbody = $("hooks-tbody");
     const rows = cachedHooks.filter((h) => {
@@ -1666,8 +1685,28 @@
       const projRaw = h.cwd || h.project_root || h.root || "";
       const proj = pathBase(projRaw) || "—";
       const adapter = h.adapter || h.agent || "—";
-      const tool = h.tool || h.rule || "—";
-      const detail = [h.reason, h.raw_command, h.cmd, h.target].filter(Boolean).join(" — ");
+      const tool = h.tool || h.rule || h.hook || "—";
+      let detail = [h.reason, h.raw_command, h.cmd, h.target].filter(Boolean).join(" — ");
+      if (!detail) {
+        const hookName = String(h.hook || tool || "").toLowerCase();
+        if (hookName === "stop") {
+          const parts = [
+            `test=${h.last_test_status || "unknown"}`,
+            `dirty=${h.dirty ? "evet" : "hayır"}`,
+          ];
+          if (Number(h.stop_bounce_count) > 0) parts.push(`bounce=${h.stop_bounce_count}`);
+          if (h.worktree) parts.push(`wt=${h.worktree}`);
+          if (h.duration_ms != null) parts.push(fmtDuration(h.duration_ms));
+          detail = parts.join(" · ");
+        } else if (hookName === "sessionstart") {
+          const parts = [`mode=${h.mode || h.session_start_mode || "passive_brief"}`];
+          if (h.tier) parts.push(`tier=${h.tier}`);
+          if (h.duration_ms != null) parts.push(fmtDuration(h.duration_ms));
+          detail = parts.join(" · ");
+        } else if (h.duration_ms != null) {
+          detail = fmtDuration(h.duration_ms);
+        }
+      }
       return `<tr>
         <td class="mono" style="white-space:nowrap;color:var(--muted);">${esc(ts)}</td>
         <td class="mono" style="white-space:nowrap;" title="${esc(projRaw)}">${esc(proj)}</td>
@@ -1679,13 +1718,30 @@
     }).join("");
   }
 
-  async function loadStats() {
+  async function loadStats(opts = {}) {
+    const background = Boolean(opts && opts.background);
+    if (background && statsInFlight) return;
+
+    if (statsAbortController) {
+      statsAbortController.abort();
+    }
+    const controller = new AbortController();
+    statsAbortController = controller;
+    statsInFlight = true;
+    const reqSeq = ++statsRequestSeq;
+    const trackBusy = !background;
+    if (trackBusy) {
+      refreshBusyCount += 1;
+      syncRefreshControls();
+    }
+
     try {
       const projVal = $("lens-project-filter") ? $("lens-project-filter").value : "all";
       const statsUrl = projVal && projVal !== "all"
         ? `/api/stats?project=${encodeURIComponent(projVal)}`
         : "/api/stats";
-      const s = await api(statsUrl);
+      const s = await api(statsUrl, { signal: controller.signal });
+      if (reqSeq !== statsRequestSeq) return;
       setBackendStatus(true);
       const fallbackPulse = s.pulse || (() => {
         const decs = s.hook_decisions || {};
@@ -1800,8 +1856,20 @@
       cachedHooks = s.recent_hooks || [];
       renderHooks();
       $("last-updated").textContent = new Date().toLocaleTimeString("tr-TR");
-    } catch {
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        return;
+      }
       setBackendStatus(false);
+    } finally {
+      if (reqSeq === statsRequestSeq) {
+        statsAbortController = null;
+        statsInFlight = false;
+      }
+      if (trackBusy) {
+        refreshBusyCount = Math.max(0, refreshBusyCount - 1);
+        syncRefreshControls();
+      }
     }
   }
 
@@ -2115,7 +2183,7 @@
     }
   }
 
-  $("lens-project-filter").addEventListener("change", loadStats);
+  $("lens-project-filter").addEventListener("change", () => loadStats());
 
   // Projects
   async function loadProjects() {
@@ -2744,11 +2812,18 @@
 
   // Global refresh & auto-refresh
   async function refreshAll() {
-    const tasks = [loadHealth(), loadStats(), loadProjects(), loadSyncStatus(), loadTelemetryConfig()];
-    if ($("tab-xray").classList.contains("active")) {
-      tasks.push(loadXray());
+    refreshBusyCount += 1;
+    syncRefreshControls();
+    try {
+      const tasks = [loadHealth(), loadStats(), loadProjects(), loadSyncStatus(), loadTelemetryConfig()];
+      if ($("tab-xray").classList.contains("active")) {
+        tasks.push(loadXray());
+      }
+      await Promise.all(tasks);
+    } finally {
+      refreshBusyCount = Math.max(0, refreshBusyCount - 1);
+      syncRefreshControls();
     }
-    await Promise.all(tasks);
   }
   $("refresh-all-btn").addEventListener("click", refreshAll);
   $("reload-projects-btn").addEventListener("click", loadProjects);
@@ -2757,7 +2832,9 @@
     if (autoTimer) clearInterval(autoTimer);
     if ($("auto-refresh-toggle").checked) {
       autoTimer = setInterval(() => {
-        if ($("tab-lens").classList.contains("active")) loadStats();
+        if ($("tab-lens").classList.contains("active") && !statsInFlight) {
+          loadStats({ background: true });
+        }
       }, 5000);
     }
   }
