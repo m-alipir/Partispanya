@@ -67,6 +67,7 @@ _INITIALIZED_CACHE_DBS: set[str] = set()
 
 LARGE_FILE_STREAM_THRESHOLD_BYTES = 5 * 1024 * 1024  # 5 MiB
 _TAIL_CHUNK_BYTES = 65_536  # 64 KiB
+_TAIL_MAX_SCAN_BYTES = 2 * 1024 * 1024  # 2 MiB cap for non-forced tail scans
 
 
 class ReadCache:
@@ -333,15 +334,18 @@ def _read_tail_lines_bounded(
     file_path: Path,
     tail_count: int,
     chunk_bytes: int = _TAIL_CHUNK_BYTES,
+    max_scan_bytes: int | None = _TAIL_MAX_SCAN_BYTES,
 ) -> tuple[list[str], int, bool]:
     """Read the last ``tail_count`` lines by seeking backward in fixed-size chunks.
 
-    Avoids loading huge files into RAM (bounded memory even on multi-GB logs).
+    Stops as soon as ``tail_count`` complete lines are covered and bounds total
+    scanned bytes via ``max_scan_bytes`` so anomalously long lines cannot spike RAM.
     Returns ``(lines, file_size, truncated_head)``.
     """
     if tail_count <= 0:
         return [], file_path.stat().st_size, True
     step = max(4096, int(chunk_bytes))
+    scan_limit = max(step, int(max_scan_bytes)) if max_scan_bytes is not None else None
     with file_path.open("rb") as fh:
         fh.seek(0, 2)
         file_size = fh.tell()
@@ -350,24 +354,54 @@ def _read_tail_lines_bounded(
 
         pos = file_size
         chunks: list[bytes] = []
+        bytes_scanned = 0
         newlines_seen = 0
-        # Need tail_count + 1 newlines to be sure the first kept line is complete
-        # (plus 1 if the file ends with a trailing newline).
-        target_newlines = tail_count + 2
-        while pos > 0 and newlines_seen < target_newlines:
+        trailing_eol_len = 0
+        found_boundary = False
+        first_chunk = True
+
+        while pos > 0 and (scan_limit is None or bytes_scanned < scan_limit):
             read_len = min(step, pos)
+            if scan_limit is not None:
+                read_len = min(read_len, scan_limit - bytes_scanned)
             pos -= read_len
             fh.seek(pos)
             block = fh.read(read_len)
-            chunks.append(block)
-            newlines_seen += block.count(b"\n")
+            bytes_scanned += len(block)
 
-    truncated_head = pos > 0
+            if first_chunk:
+                first_chunk = False
+                if block.endswith(b"\r\n"):
+                    trailing_eol_len = 2
+                elif block.endswith(b"\n"):
+                    trailing_eol_len = 1
+                scan_block = block[:-trailing_eol_len] if trailing_eol_len else block
+            else:
+                scan_block = block
+
+            search_end = len(scan_block)
+            found_idx = -1
+            while newlines_seen < tail_count:
+                idx = scan_block.rfind(b"\n", 0, search_end)
+                if idx == -1:
+                    break
+                newlines_seen += 1
+                found_idx = idx
+                search_end = idx
+
+            if newlines_seen == tail_count:
+                chunks.append(block[found_idx + 1 :])
+                found_boundary = True
+                break
+            chunks.append(block)
+
+    truncated_head = found_boundary or pos > 0
     chunks.reverse()
     raw_bytes = b"".join(chunks)
-    if truncated_head:
-        # Drop any partial first line split across the chunk boundary.
-        nl_idx = raw_bytes.find(b"\n")
+    if not found_boundary and pos > 0:
+        # Hit scan_limit mid-file: drop any partial first line when another line follows.
+        search_limit = max(0, len(raw_bytes) - trailing_eol_len)
+        nl_idx = raw_bytes.find(b"\n", 0, search_limit)
         if nl_idx != -1:
             raw_bytes = raw_bytes[nl_idx + 1 :]
     text = raw_bytes.decode("utf-8", errors="replace")
@@ -527,7 +561,11 @@ def hub_read_file(
     if start_line is not None and int(start_line) < 0:
         req_tail = abs(int(start_line))
         eff_tail = req_tail if force_full else min(req_tail, max_lines)
-        tail_lines, _, truncated_head = _read_tail_lines_bounded(file_path, eff_tail)
+        tail_lines, _, truncated_head = _read_tail_lines_bounded(
+            file_path,
+            eff_tail,
+            max_scan_bytes=None if force_full else _TAIL_MAX_SCAN_BYTES,
+        )
         body = "\n".join(tail_lines)
         if truncated_head or (not force_full and req_tail > max_lines):
             notice = (

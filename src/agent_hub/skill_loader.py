@@ -22,6 +22,7 @@ DEFAULT_SKILL_ROOTS: tuple[Path, ...] = (
 )
 
 _FRONTMATTER_SCAN_MAX_LINES = 60
+_HEADER_LINE_MAX_CHARS = 4096
 _DEFAULT_BODY_MAX_LINES = 120
 
 
@@ -85,74 +86,129 @@ def _strip_quotes(value: str) -> str:
     return val
 
 
+def _read_bounded_line(fh: Any, max_chars: int = _HEADER_LINE_MAX_CHARS) -> tuple[str, bool, bool]:
+    """Read up to ``max_chars`` characters from the next line without buffering huge lines.
+
+    Returns ``(line_text, eof, truncated)`` with trailing CR/LF stripped.
+    When ``truncated`` is True, the caller decides whether to discard the remainder.
+    """
+    chunk = fh.readline(max_chars + 1)
+    if chunk == "":
+        return "", True, False
+    if chunk.endswith("\n") or len(chunk) <= max_chars:
+        return chunk.rstrip("\r\n"), False, False
+    return chunk[:max_chars].rstrip("\r\n"), False, True
+
+
+def _discard_line_remainder(fh: Any, chunk_chars: int = _HEADER_LINE_MAX_CHARS) -> None:
+    """Consume the rest of an oversized line in bounded chunks."""
+    while True:
+        discard = fh.readline(chunk_chars)
+        if discard == "" or discard.endswith("\n"):
+            return
+
+
+def _parse_frontmatter_lines(fm_lines: list[str]) -> tuple[str, str]:
+    """Extract ``(name, description)`` from collected YAML frontmatter lines."""
+    name = ""
+    description = ""
+    i = 0
+    while i < len(fm_lines):
+        line = fm_lines[i]
+        stripped = line.strip()
+        if ":" in stripped and not line.startswith((" ", "\t")):
+            key, raw_val = stripped.split(":", 1)
+            key = key.strip().lower()
+            val = raw_val.strip()
+            if key == "name" and val:
+                name = _strip_quotes(val)
+            elif key == "description":
+                if val in {">", "|", ">-", "|-", ">+", "|+"}:
+                    collected: list[str] = []
+                    j = i + 1
+                    while j < len(fm_lines) and (
+                        fm_lines[j].startswith((" ", "\t")) or not fm_lines[j].strip()
+                    ):
+                        piece = fm_lines[j].strip()
+                        if piece:
+                            collected.append(piece)
+                        j += 1
+                    description = " ".join(collected)
+                    i = j - 1
+                else:
+                    description = _strip_quotes(val)
+        i += 1
+    return name, description
+
+
+def _extract_body_description(line: str) -> str:
+    stripped = line.strip()
+    if not stripped:
+        return ""
+    if stripped.startswith("#"):
+        return stripped.lstrip("#").strip()
+    return stripped
+
+
 def _parse_skill_header(skill_md: Path) -> tuple[str, str]:
-    """Read only the header/frontmatter of SKILL.md to extract (name, description)."""
+    """Read only the bounded header/frontmatter of SKILL.md to extract (name, description)."""
     fallback_name = skill_md.parent.name
     name = ""
     description = ""
 
-    head_lines: list[str] = []
     try:
         with skill_md.open("r", encoding="utf-8", errors="replace") as fh:
-            for idx, line in enumerate(fh):
-                if idx >= _FRONTMATTER_SCAN_MAX_LINES:
-                    break
-                head_lines.append(line.rstrip("\r\n"))
+            first_line, eof, first_truncated = _read_bounded_line(fh)
+            if eof:
+                return fallback_name, ""
+
+            if not first_truncated and first_line.strip() == "---":
+                fm_lines: list[str] = []
+                closed = False
+                lines_read = 1
+                while lines_read < _FRONTMATTER_SCAN_MAX_LINES:
+                    line, eof, truncated = _read_bounded_line(fh)
+                    if eof:
+                        break
+                    lines_read += 1
+                    if not truncated and line.strip() == "---":
+                        closed = True
+                        name, description = _parse_frontmatter_lines(fm_lines)
+                        break
+                    fm_lines.append(line)
+                    if truncated:
+                        _discard_line_remainder(fh)
+
+                if closed:
+                    if not description:
+                        while lines_read < _FRONTMATTER_SCAN_MAX_LINES:
+                            line, eof, truncated = _read_bounded_line(fh)
+                            if eof:
+                                break
+                            lines_read += 1
+                            description = _extract_body_description(line)
+                            if description:
+                                break
+                            if truncated:
+                                _discard_line_remainder(fh)
+                else:
+                    # Match legacy behavior when frontmatter lacks a closing delimiter.
+                    description = _extract_body_description(first_line)
+            else:
+                description = _extract_body_description(first_line)
+                lines_read = 1
+                if not description and first_truncated:
+                    _discard_line_remainder(fh)
+                while not description and lines_read < _FRONTMATTER_SCAN_MAX_LINES:
+                    line, eof, truncated = _read_bounded_line(fh)
+                    if eof:
+                        break
+                    lines_read += 1
+                    description = _extract_body_description(line)
+                    if not description and truncated:
+                        _discard_line_remainder(fh)
     except OSError:
         return fallback_name, ""
-
-    if not head_lines:
-        return fallback_name, ""
-
-    body_start = 0
-    if head_lines[0].strip() == "---":
-        end_idx = None
-        for idx in range(1, len(head_lines)):
-            if head_lines[idx].strip() == "---":
-                end_idx = idx
-                break
-        if end_idx is not None:
-            fm_lines = head_lines[1:end_idx]
-            body_start = end_idx + 1
-            i = 0
-            while i < len(fm_lines):
-                line = fm_lines[i]
-                stripped = line.strip()
-                if ":" in stripped and not line.startswith((" ", "\t")):
-                    key, raw_val = stripped.split(":", 1)
-                    key = key.strip().lower()
-                    val = raw_val.strip()
-                    if key == "name" and val:
-                        name = _strip_quotes(val)
-                    elif key == "description":
-                        if val in {">", "|", ">-", "|-", ">+", "|+"}:
-                            collected: list[str] = []
-                            j = i + 1
-                            while j < len(fm_lines) and (
-                                fm_lines[j].startswith((" ", "\t")) or not fm_lines[j].strip()
-                            ):
-                                piece = fm_lines[j].strip()
-                                if piece:
-                                    collected.append(piece)
-                                j += 1
-                            description = " ".join(collected)
-                            i = j - 1
-                        else:
-                            description = _strip_quotes(val)
-                i += 1
-
-    if not description:
-        for line in head_lines[body_start:]:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            if stripped.startswith("#"):
-                description = stripped.lstrip("#").strip()
-                if description:
-                    break
-            else:
-                description = stripped
-                break
 
     if not name:
         name = fallback_name
